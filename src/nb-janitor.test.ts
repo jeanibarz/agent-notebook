@@ -12,7 +12,8 @@ import { execFileSync } from 'node:child_process';
 // runs it — not an in-process import of refactored internals.
 const here = dirname(fileURLToPath(import.meta.url));
 const janitor = join(here, '..', 'examples', 'nb-janitor.mjs');
-const TS = '2026-10-31T12:00:00.000Z'; // fixed, recent enough to be in every window
+// A day before the run, so the rows stay inside every window (a fixed date fell out of the 30-day window on 2026-11-30).
+const TS = new Date(Date.now() - 86_400_000).toISOString();
 
 // One usage-log row. Columns (see logUsage): ts, shelf, command, status, ms,
 // session, … — co-access only needs the first six.
