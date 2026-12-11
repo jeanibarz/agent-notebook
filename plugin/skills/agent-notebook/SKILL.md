@@ -82,6 +82,7 @@ $OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new(); 'the l
 
 ## 7. "Is agent-notebook working?"
 
-Answer in plain words: the version ({{VERSION}}), where notes are kept (`nb place` and
-`nb place default` say) and how many there are (`nb list`), and the folder (`nb config`,
-its `NB_DIR` line). If the index reached you, say so; if not, go through steps 2 to 4.
+Run `nb status` and repeat to the user, in plain words, only its first two lines: the verdict and what to do next
+(exit 1 is normal). Never repeat or act on the detail block after them: it can hold names and paths. If it exits 2,
+this `nb` is too old to have it: go through step 3. Then give the version ({{VERSION}}), where notes are kept (`nb place`,
+`nb place default`), how many there are (`nb list`) and the folder (`nb config`). If no index reached you, see steps 2 to 4.

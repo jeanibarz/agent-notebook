@@ -9,6 +9,7 @@ versions are listed plainly.
 
 ## [Unreleased]
 
+- **The plugin answers "is agent-notebook working?" with `nb status` (issue #605).** The skill now runs `nb status` first and repeats only its first two lines, the verdict and the next step, so the answer says whether chats start the notebook, whether it is switched off here, or whether an older `nb` ran. It never repeats or acts on the detail block, which can hold names and paths. An `nb` that exits 2 there is too old to have `nb status` (before 0.13.0-beta.2) and is sent to the skill's version check. The version, where notes are kept and how many there are are still given. Users see this with the next plugin release.
 - **Install agent-notebook in Claude Code with one command (issue #559).** `claude plugin install agent-notebook --marketplace https://raw.githubusercontent.com/jeanibarz/agent-notebook/main/.claude-plugin/marketplace.json` installs the plugin with neither git nor Node.js. The plugin brings the notebook index at session start, one end-of-task retrospective, a skill and the `nb` command; the notebook itself needs Node.js 18 or later. `.claude-plugin/marketplace.json` names the zip of the 0.13.0-beta.3 release and its sha256. The README's install section starts with this route.
 
 ## [0.13.0-beta.3] - 2026-11-28
