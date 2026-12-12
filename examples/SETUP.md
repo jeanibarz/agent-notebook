@@ -26,7 +26,7 @@ If the user works in Claude Code, offer the agent-notebook plugin before anythin
    claude plugin list --json | node -e 'const p = JSON.parse(require("fs").readFileSync(0, "utf8")).find((x) => x.id === "agent-notebook@agent-notebook"); console.log(p ? p.version + "\n" + p.installPath : "not installed")'
    ```
 
-   Check: it prints two lines, the version (for example `0.13.0-beta.3`) and the plugin's folder (for example `<home>/.claude/plugins/cache/agent-notebook/agent-notebook/0.13.0-beta.3`). Note both: section 1 step 2 needs the version, and path B step 6 needs the folder. If it prints `not installed`, step 1 failed (go back to it) or the user declined it. If the user declined, skip the paragraph below and follow the rest of this guide without the plugin. If `node` is not found, do section 1 step 1 now, then repeat this step.
+   Check: it prints two lines, the version (for example `0.13.0-beta.3`) and the plugin's folder (for example `<home>/.claude/plugins/cache/agent-notebook/agent-notebook/0.13.0-beta.3`). Note both: section 1 step 2 needs the version, and path B step 6 needs the folder. If it prints `not installed`, step 1 failed (go back to it) or the user declined it. If the user declined, skip the list below and follow the rest of this guide without the plugin. If `node` is not found, do section 1 step 1 now, then repeat this step.
 
 With the plugin installed, change these steps:
 
@@ -259,7 +259,7 @@ The design is the accepted [RFC 0530](https://github.com/jeanibarz/agent-noteboo
    Restart Claude Code. Then verify. Send a Stop payload whose `cwd` is a git repository, with a temporary folder for the sentinel. The `node -pe` filter keeps the end of the reason. Without the plugin, run this:
 
    ```sh
-   T=$(mktemp -d)
+   T=$(mktemp -d); echo "T=$T" >&2
    echo '{"session_id":"test-1","hook_event_name":"Stop","cwd":"'"$PWD"'"}' | NB_RETRO_EXTRA_PROMPT="$HOME/.agent-notebook/hooks/ideas-end-prompt.txt" NB_DIR=$T bash ~/.agent-notebook/hooks/nb-retrospective.sh | node -pe 'JSON.parse(require("fs").readFileSync(0)).reason.split("\n").slice(-9).join("\n")'
    ```
 
@@ -267,11 +267,11 @@ The design is the accepted [RFC 0530](https://github.com/jeanibarz/agent-noteboo
 
    ```sh
    R="<plugin folder>"
-   T=$(mktemp -d)
+   T=$(mktemp -d); echo "T=$T" >&2
    echo '{"session_id":"test-1","hook_event_name":"Stop","cwd":"'"$PWD"'"}' | NB_RETRO_EXTRA_PROMPT="$HOME/.agent-notebook/hooks/ideas-end-prompt.txt" NB_DIR=$T CLAUDE_PLUGIN_ROOT="$R" node "$R/examples/hooks/claude-code/nb-hook-entry.cjs" stop | node -pe 'JSON.parse(require("fs").readFileSync(0)).reason.split("\n").slice(-9).join("\n")'
    ```
 
-   Check, for either command: it prints the end of the nudge, starting with an empty line, then `One more check before you stop, on the project acme-my-app (not the notebooks):`, where `acme-my-app` stands for the name `nb project` prints in that repository (here for an `origin` of `git@github.com:acme/my-app.git`; `my-app` for a repository without a remote). One line names the add command, with the project and the session filled in: `NB_SESSION=test-1 nb-ideas add <category>@acme-my-app "<file or command>: <problem> -> <change> (keeps: <behaviour that must keep working>)"`. The last line is `Do not read the ideas shelves first.` Run only the `echo … | …` line again, without the `T=$(mktemp -d)` line, so that `T` is unchanged: the hook prints nothing, because the sentinel `.retro-test-1` now exists in `T` (if you kept a `| node …` filter on the end, it then fails on the empty input; that is expected).
+   Check, for either command: it prints the end of the nudge, starting with an empty line, then `One more check before you stop, on the project acme-my-app (not the notebooks):`, where `acme-my-app` stands for the name `nb project` prints in that repository (here for an `origin` of `git@github.com:acme/my-app.git`; `my-app` for a repository without a remote). One line names the add command, with the project and the session filled in: `NB_SESSION=test-1 nb-ideas add <category>@acme-my-app "<file or command>: <problem> -> <change> (keeps: <behaviour that must keep working>)"`. The last line is `Do not read the ideas shelves first.` Then check that the hook asks only once. The block first prints `T=<folder>` on stderr. Run the block again in one shell call, with its `T=$(mktemp -d); echo "T=$T" >&2` line replaced by `T="<folder>"` (keep the `R=` line of the plugin block), and without the `| node -pe …` filter at the end: it prints nothing and exits 0, because the sentinel `.retro-test-1` now exists in `T`. An error such as `Cannot find module` means `R` or `T` is wrong: fix it and run both commands again.
 
    How the hook fills the placeholders:
 

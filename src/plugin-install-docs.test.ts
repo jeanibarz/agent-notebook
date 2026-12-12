@@ -102,7 +102,7 @@ describe('examples/SETUP.md with the plugin (#612)', () => {
     for (const text of [project, addLine, lastLine]) expect(step6).toContain(text);
     const stop = JSON.parse(read('plugin', 'hooks', 'hooks.json')).hooks.Stop[0].hooks[0];
     const entry = `"${stop.args[0].replace('${CLAUDE_PLUGIN_ROOT}', '$R')}"`;
-    expect(check).toContain(`${stop.command} ${entry} ${stop.args[1]} |`);
+    expect(check).toContain(`CLAUDE_PLUGIN_ROOT="$R" ${stop.command} ${entry} ${stop.args[1]} |`);
 
     // Run the documented command with this checkout as the plugin folder (it has the same
     // examples/ and dist/ layout as the plugin zip), in a git repository, with a scratch HOME.
@@ -115,22 +115,28 @@ describe('examples/SETUP.md with the plugin (#612)', () => {
       mkdirSync(join(home, '.agent-notebook', 'hooks'), { recursive: true });
       mkdirSync(repo);
       copyFileSync(join(root, 'examples', 'hooks', 'ideas-end-prompt.txt'), join(home, '.agent-notebook', 'hooks', 'ideas-end-prompt.txt'));
-      const env = cleanEnv({ HOME: home, PLUGIN_ROOT: root, SENTINEL_DIR: join(tmp, 't'), NB_ENABLED: '1' });
+      const env = cleanEnv({ HOME: home, PLUGIN_ROOT: root, TMPDIR: tmp, NB_ENABLED: '1' });
       execFileSync('git', ['init', '-q'], { cwd: repo, env });
       execFileSync('git', ['remote', 'add', 'origin', 'git@github.com:acme/my-app.git'], { cwd: repo, env });
-      expect(check.split('\n').slice(0, 2)).toEqual(['R="<plugin folder>"', 'T=$(mktemp -d)']);
-      const script = check.replace('R="<plugin folder>"', 'R="$PLUGIN_ROOT"').replace('T=$(mktemp -d)', 'T="$SENTINEL_DIR"');
-      mkdirSync(join(tmp, 't'));
-      const out = execFileSync('bash', ['-c', script], { cwd: repo, env, encoding: 'utf-8' });
+      const tLine = 'T=$(mktemp -d); echo "T=$T" >&2';
+      expect(check.split('\n').slice(0, 2)).toEqual(['R="<plugin folder>"', tLine]);
+      // The first run is the block as written, with the plugin folder filled in (mktemp lands under TMPDIR).
+      const script = check.replace('R="<plugin folder>"', 'R="$PLUGIN_ROOT"');
+      const first = spawnSync('bash', ['-c', script], { cwd: repo, env, encoding: 'utf-8' });
+      expect(first.status).toBe(0);
+      const tDir = /^T=(.+)$/m.exec(first.stderr)?.[1] ?? '';
+      expect(tDir.startsWith(tmp)).toBe(true);
+      const out = first.stdout;
       const lines = out.split('\n');
       expect(lines[0]).toBe('');
       expect(lines[1]).toBe(project);
       expect(out).toContain(`  ${addLine}\n`);
       expect(out.trimEnd().split('\n').pop()).toBe(lastLine);
       // Asked once per session: the sentinel is in T, and the hook itself prints nothing the second time.
-      expect(existsSync(join(tmp, 't', '.retro-test-1'))).toBe(true);
-      const hookOnly = script.slice(0, script.lastIndexOf(' | node -pe'));
-      const again = spawnSync('bash', ['-c', hookOnly], { cwd: repo, env, encoding: 'utf-8' });
+      expect(existsSync(join(tDir, '.retro-test-1'))).toBe(true);
+      // The second run as the Check says: in one shell call, T set to the printed folder, no node filter.
+      const rerun = script.replace(tLine, `T="${tDir}"`);
+      const again = spawnSync('bash', ['-c', rerun.slice(0, rerun.lastIndexOf(' | node -pe'))], { cwd: repo, env, encoding: 'utf-8' });
       expect(again.status).toBe(0);
       expect(again.stdout).toBe('');
       expect(again.stderr).toBe('');
