@@ -57,7 +57,7 @@ Codex CLI has lifecycle hooks. Registered under `SessionStart` and `Stop`, the
 Claude Code adapter [`nb-claude-hook.mjs`](../claude-code/nb-claude-hook.mjs) runs
 unchanged under Codex: it injects `nb brief` (the notebook index) at the start
 and asks once per session for the `nb retro` retrospective. It needs
-agent-notebook 0.13.0-beta.1 or later. The steps, checked with Codex CLI 0.171.0
+agent-notebook 0.13.0 or later. The steps, checked with Codex CLI 0.171.0
 on Linux, are in the
 [harness guide](https://github.com/jeanibarz/agent-notebook/blob/main/docs/harness-setup.md#optional-codex-hooks).
 In short:
