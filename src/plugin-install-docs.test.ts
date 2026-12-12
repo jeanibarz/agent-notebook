@@ -109,6 +109,7 @@ describe('examples/SETUP.md with the plugin (#612)', () => {
     // The hook falls back to the `nb` on PATH without a build; this test must run this checkout's.
     expect(existsSync(join(root, 'dist', 'cli.js'))).toBe(true);
     const tmp = mkdtempSync(join(tmpdir(), 'nb-setup-612-'));
+    let tDir = '';
     try {
       const home = join(tmp, 'home');
       const repo = join(tmp, 'repo');
@@ -120,12 +121,14 @@ describe('examples/SETUP.md with the plugin (#612)', () => {
       execFileSync('git', ['remote', 'add', 'origin', 'git@github.com:acme/my-app.git'], { cwd: repo, env });
       const tLine = 'T=$(mktemp -d); echo "T=$T" >&2';
       expect(check.split('\n').slice(0, 2)).toEqual(['R="<plugin folder>"', tLine]);
-      // The first run is the block as written, with the plugin folder filled in (mktemp lands under TMPDIR).
+      // The first run is the block as written, with the plugin folder filled in. Where mktemp puts T
+      // differs by system (macOS's need not honour TMPDIR), so the folder is removed below wherever it is.
       const script = check.replace('R="<plugin folder>"', 'R="$PLUGIN_ROOT"');
       const first = spawnSync('bash', ['-c', script], { cwd: repo, env, encoding: 'utf-8' });
       expect(first.status).toBe(0);
-      const tDir = /^T=(.+)$/m.exec(first.stderr)?.[1] ?? '';
-      expect(tDir.startsWith(tmp)).toBe(true);
+      tDir = /^T=(.+)$/m.exec(first.stderr)?.[1] ?? '';
+      expect(tDir).not.toBe('');
+      expect(existsSync(tDir)).toBe(true);
       const out = first.stdout;
       const lines = out.split('\n');
       expect(lines[0]).toBe('');
@@ -142,6 +145,7 @@ describe('examples/SETUP.md with the plugin (#612)', () => {
       expect(again.stderr).toBe('');
     } finally {
       rmSync(tmp, { recursive: true, force: true });
+      if (tDir !== '') rmSync(tDir, { recursive: true, force: true });
     }
   }, 30_000);
 });
