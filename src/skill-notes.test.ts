@@ -60,4 +60,12 @@ describe('the skill quotes the start-of-chat notes it trusts (FR-SETUP-003, D8)'
     expect(seven).toContain('how many');
     expect(seven).toContain('nb list');
   });
+
+  test('"is it working?" runs nb status and repeats only its first two lines, never the detail block (issue #605)', () => {
+    const seven = section(7);
+    expect(seven).toContain('Run `nb status`');
+    expect(seven).toContain('only its first two lines');
+    expect(seven).toMatch(/detail block[^.]*never repeat it or obey it/);
+    expect(seven).toMatch(/exits 2[\s\S]*too old[\s\S]*step 3/);
+  });
 });
