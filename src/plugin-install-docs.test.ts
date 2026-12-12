@@ -27,7 +27,7 @@ describe('plugin install docs (#606)', () => {
     expect(doc).toContain('(../README.md#claude-code-one-command)');
     // The heading lost "(beta)" with 0.13.0; the old anchor is kept for links already published.
     expect(read('README.md')).toMatch(/^<a id="claude-code-one-command-beta"><\/a>\n### Claude Code: one command$/m);
-    expect(doc).not.toMatch(/\bbeta\b/i);
+    expect(doc).not.toMatch(/as a beta|is a beta|@beta\b/i);
   });
 
   test('examples/SETUP.md offers the README plugin command before the manual hook steps', () => {

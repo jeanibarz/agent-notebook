@@ -6,6 +6,7 @@ Every command is for macOS, Linux, WSL or Git Bash. Run the commands in the user
 
 Background, when you need it: [README](https://github.com/jeanibarz/agent-notebook), [two use cases: lessons and ideas](https://github.com/jeanibarz/agent-notebook/blob/main/docs/ideas-store.md), [harness setup](https://github.com/jeanibarz/agent-notebook/blob/main/docs/harness-setup.md).
 
+<a id="claude-code-offer-the-plugin-first-beta"></a>
 ## Claude Code: offer the plugin first
 
 If the user works in Claude Code, offer the agent-notebook plugin before anything else. One command installs the hooks of path A (start-of-session index, subagent index, end-of-task retrospective), a skill and its own `nb`, with no script to copy and no hooks block to merge. For Codex CLI or another harness, skip this section.
