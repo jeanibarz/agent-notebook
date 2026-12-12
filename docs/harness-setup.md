@@ -45,13 +45,16 @@ The package holds the default words an agent is told at the start and at the end
 task, and the rule that the end-of-task text is said once per session (`nb brief`,
 `nb retro`, [requirements §4.17](requirements.md#fr-brief-001)). It stays harness-blind:
 it never reads a hook payload or prints a vendor's reply format. What knows a harness
-(which event fires, its payload, its reply format) stays in an adapter: `examples/` today,
-a plugin later. The Claude Code hooks below are such an adapter
+(which event fires, its payload, its reply format) stays in an adapter: `examples/` or the
+Claude Code plugin. The Claude Code hooks below are such an adapter
 ([`nb-claude-hook.mjs`](../examples/hooks/claude-code/nb-claude-hook.mjs)): the index and
 the retrospective text they inject come from `nb brief` and `nb retro`.
 
-**A Claude Code plugin is coming** (issue #559): the same hooks, a skill and an `nb` launcher in
-one zip, with nothing to copy by hand. It is not released yet. To try the build from a clone
+**The Claude Code plugin is released, as a beta** (issue #559): the same hooks, a skill and an
+`nb` launcher in one zip, with nothing to copy by hand. Install it with the one command in the
+README's [Claude Code install section](../README.md#claude-code-one-command-beta), then start a
+new chat. It is a beta, newer than the stable npm release. If you copied the hooks below by
+hand before, see [Moving to the plugin](#moving-to-the-plugin). To try a build from a clone instead
 (after `npm ci && npm run build`): `node scripts/build-plugin.mjs`, then
 `claude --plugin-dir build/plugin/agent-notebook-plugin-<version>`.
 
