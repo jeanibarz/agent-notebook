@@ -20,7 +20,15 @@ If the user works in Claude Code, offer the agent-notebook plugin before anythin
 
 2. If the user copied the hook scripts by hand before (`ls ~/.agent-notebook/hooks` lists `nb-session-start.sh`, or a settings file runs `nb-session-start.sh`, `nb-claude-hook.mjs` or `nb-hook-entry.cjs`), the index now appears twice. Point the user to [Moving to the plugin](https://github.com/jeanibarz/agent-notebook/blob/main/docs/harness-setup.md#moving-to-the-plugin). Do not remove those entries yourself.
 
-With the plugin installed, skip the hook steps below: path A step 4 (copy the scripts and merge the hooks block), path A step 5 (it tests the copied scripts), and in path B step 6 the "register `nb-retrospective.sh`" part and the hook check after the restart. The rest of the guide still applies.
+3. Print the plugin's version and folder. Later steps use both.
+
+   ```sh
+   claude plugin list --json | node -e 'const p = JSON.parse(require("fs").readFileSync(0, "utf8")).find((x) => x.id === "agent-notebook@agent-notebook"); console.log(p ? p.version + "\n" + p.installPath : "not installed")'
+   ```
+
+   Check: it prints two lines, the version (for example `0.13.0-beta.3`) and the plugin's folder (for example `<home>/.claude/plugins/cache/agent-notebook/agent-notebook/0.13.0-beta.3`). Note both. If it prints `not installed`, step 1 did not work: go back to it.
+
+With the plugin installed, the guide changes in three places. In section 1 step 2, install the npm package at the plugin's version, so that the `nb` on `PATH` is the same version as the plugin's own `nb`. Skip path A step 4 (copy the scripts and merge the hooks block) and path A step 5 (it tests the copied scripts). In path B step 6, skip the "register `nb-retrospective.sh`" part, and after the restart run the check for the plugin's Stop hook instead of the one for the copied script. Everything else still applies: the global `nb` is still needed for path A step 3 and for the `nb-ideas` command of path B.
 
 Last, once the rest of this guide is done, tell the user to start a new chat: the plugin loads only at the start of a session. In that new chat they should see the notebook index at the start (the heading `## Your agent-notebook index`), and they can ask "is agent-notebook working?". If the index is missing, the plugin's skill tells the assistant why, for example Node.js is missing or the computer allows only company hooks.
 
@@ -51,6 +59,14 @@ Everyone does section 1. Then do section 2 (A), section 3 (B), or both (C).
    ```
 
    Check: `nb --version` prints `nb (agent-notebook) ` followed by a version number, for example `nb (agent-notebook) 0.12.0`.
+
+   With the [plugin](#claude-code-offer-the-plugin-first-beta), run this command instead of the one above. Replace `<version>` with the version printed in step 3 of the plugin section, for example `0.13.0-beta.3`. The plain command installs the stable release, which is older than the plugin, and the plugin's skill then reports that another `nb` comes first.
+
+   ```sh
+   npm install -g agent-notebook@<version>
+   ```
+
+   Check: `nb --version` prints `nb (agent-notebook) ` followed by the plugin's version, for example `nb (agent-notebook) 0.13.0-beta.3`. After a later plugin update, run this step again with the new version.
 
 3. Check that the shipped files are where this guide says.
 
@@ -213,7 +229,7 @@ The design is the accepted [RFC 0530](https://github.com/jeanibarz/agent-noteboo
 
 6. Ask for an idea at the end of a task. Choose by harness.
 
-   **Claude Code.** The Stop hook that sends the lessons retrospective can append a second text to the same nudge. There is one hook and one nudge per session. Register `nb-retrospective.sh` as in path A, step 4 (copy it, merge the printed hooks block, restart). With the [plugin](#claude-code-offer-the-plugin-first-beta), skip that: its Stop hook reads `NB_RETRO_EXTRA_PROMPT` too, so only the prompt file and the `env` entry below are needed, and the hook check after the restart does not apply (it runs the copied script). Then copy the ideas prompt next to it:
+   **Claude Code.** The Stop hook that sends the lessons retrospective can append a second text to the same nudge. There is one hook and one nudge per session. Register `nb-retrospective.sh` as in path A, step 4 (copy it, merge the printed hooks block, restart). With the [plugin](#claude-code-offer-the-plugin-first-beta), skip that: its Stop hook reads `NB_RETRO_EXTRA_PROMPT` too, so only the prompt file and the `env` entry below are needed, and the check after the restart runs the plugin's hook instead of the copied script. Then copy the ideas prompt next to it:
 
    ```sh
    mkdir -p ~/.agent-notebook/hooks
@@ -240,7 +256,15 @@ The design is the accepted [RFC 0530](https://github.com/jeanibarz/agent-noteboo
    echo '{"session_id":"test-1","hook_event_name":"Stop","cwd":"'"$PWD"'"}' | NB_RETRO_EXTRA_PROMPT="$HOME/.agent-notebook/hooks/ideas-end-prompt.txt" NB_DIR=$T bash ~/.agent-notebook/hooks/nb-retrospective.sh | node -pe 'JSON.parse(require("fs").readFileSync(0)).reason.split("\n").slice(-9).join("\n")'
    ```
 
-   Check: it prints the end of the nudge, starting with an empty line, then `One more check before you stop, on the project acme-my-app (not the notebooks):`, where `acme-my-app` stands for the name `nb project` prints in that repository (here for an `origin` of `git@github.com:acme/my-app.git`; `my-app` for a repository without a remote). One line names the add command, with the project and the session filled in: `NB_SESSION=test-1 nb-ideas add <category>@acme-my-app "<file or command>: <problem> -> <change> (keeps: <behaviour that must keep working>)"`. The last line is `Do not read the ideas shelves first.` Run the same command again with the same `T`: the hook prints nothing, because the sentinel `.retro-test-1` now exists in `T` (if you kept a `| node …` filter on the end, it then fails on the empty input; that is expected).
+   With the plugin, run the plugin's own Stop hook instead: the command its `hooks.json` registers. Replace `<plugin folder>` with the folder printed in step 3 of the plugin section.
+
+   ```sh
+   R="<plugin folder>"
+   T=$(mktemp -d)
+   echo '{"session_id":"test-1","hook_event_name":"Stop","cwd":"'"$PWD"'"}' | NB_RETRO_EXTRA_PROMPT="$HOME/.agent-notebook/hooks/ideas-end-prompt.txt" NB_DIR=$T CLAUDE_PLUGIN_ROOT="$R" node "$R/examples/hooks/claude-code/nb-hook-entry.cjs" stop | node -pe 'JSON.parse(require("fs").readFileSync(0)).reason.split("\n").slice(-9).join("\n")'
+   ```
+
+   Check, for either command: it prints the end of the nudge, starting with an empty line, then `One more check before you stop, on the project acme-my-app (not the notebooks):`, where `acme-my-app` stands for the name `nb project` prints in that repository (here for an `origin` of `git@github.com:acme/my-app.git`; `my-app` for a repository without a remote). One line names the add command, with the project and the session filled in: `NB_SESSION=test-1 nb-ideas add <category>@acme-my-app "<file or command>: <problem> -> <change> (keeps: <behaviour that must keep working>)"`. The last line is `Do not read the ideas shelves first.` Run the same command again with the same `T`: the hook prints nothing, because the sentinel `.retro-test-1` now exists in `T` (if you kept a `| node …` filter on the end, it then fails on the empty input; that is expected).
 
    How the hook fills the placeholders:
 
