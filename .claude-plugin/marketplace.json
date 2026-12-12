@@ -9,8 +9,8 @@
       "homepage": "https://github.com/jeanibarz/agent-notebook",
       "source": {
         "source": "archive",
-        "url": "https://github.com/jeanibarz/agent-notebook/releases/download/v0.13.0-beta.3/agent-notebook-plugin-0.13.0-beta.3.zip",
-        "sha256": "c4d2beed5e5d99975573ca9f2cddeb8117b75d71be85c0d0ed3936783a69186e"
+        "url": "https://github.com/jeanibarz/agent-notebook/releases/download/v0.13.0/agent-notebook-plugin-0.13.0.zip",
+        "sha256": "824e6a1970ca76d344869d927c24d94ce9a66a1a67175d4a40ccf54bb5eb95d3"
       }
     }
   ]
