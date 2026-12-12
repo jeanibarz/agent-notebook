@@ -164,7 +164,7 @@ hooks leaves no row, so `nb status` reads "not seen" there, not "blocked"
 
 *For the IT administrator who decides whether the plugin may be installed, and for the security reviewer who reads what it does.* The plugin is the same `nb` as the npm package, packed with Claude Code's hooks and a skill, so a person can install it with one command and no `npm`. Nothing here changes the answers in [Why this is easy to approve](#why-this-is-easy-to-approve): `nb` and the hooks make no network call and have no dependencies. This section is about what is new: the files Claude Code downloads, and the commands it runs for you at the start of a session.
 
-The plugin is a beta (`0.13.0-beta.x`) until a stable release is named in the marketplace file. It was tested with Claude Code 2.1.332.
+The plugin is released with each version of the npm package, and the marketplace file names the one version that users receive. It was tested with Claude Code 2.1.332.
 
 ### What runs at session start
 

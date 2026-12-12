@@ -6,9 +6,9 @@ Every command is for macOS, Linux, WSL or Git Bash. Run the commands in the user
 
 Background, when you need it: [README](https://github.com/jeanibarz/agent-notebook), [two use cases: lessons and ideas](https://github.com/jeanibarz/agent-notebook/blob/main/docs/ideas-store.md), [harness setup](https://github.com/jeanibarz/agent-notebook/blob/main/docs/harness-setup.md).
 
-## Claude Code: offer the plugin first (beta)
+## Claude Code: offer the plugin first
 
-If the user works in Claude Code, offer the agent-notebook plugin before anything else. It is a beta, newer than the stable npm release. One command installs the hooks of path A (start-of-session index, subagent index, end-of-task retrospective), a skill and its own `nb`, with no script to copy and no hooks block to merge. For Codex CLI or another harness, or if the user does not want a beta, skip this section.
+If the user works in Claude Code, offer the agent-notebook plugin before anything else. One command installs the hooks of path A (start-of-session index, subagent index, end-of-task retrospective), a skill and its own `nb`, with no script to copy and no hooks block to merge. For Codex CLI or another harness, skip this section.
 
 1. Tell the user what the command does, and run it only if they agree: it installs the plugin, and Claude Code adds its own entries to `~/.claude/settings.json`. You edit no settings file yourself.
 
@@ -16,7 +16,7 @@ If the user works in Claude Code, offer the agent-notebook plugin before anythin
    claude plugin install agent-notebook --marketplace https://raw.githubusercontent.com/jeanibarz/agent-notebook/main/.claude-plugin/marketplace.json
    ```
 
-   Check: the command ends without an error. It is the command in the README's [Claude Code install section](https://github.com/jeanibarz/agent-notebook#claude-code-one-command-beta), which also covers updating and removing the plugin.
+   Check: the command ends without an error. It is the command in the README's [Claude Code install section](https://github.com/jeanibarz/agent-notebook#claude-code-one-command), which also covers updating and removing the plugin.
 
 2. If the user copied the hook scripts by hand before (`ls ~/.agent-notebook/hooks` lists `nb-session-start.sh`, or a settings file runs `nb-session-start.sh`, `nb-claude-hook.mjs` or `nb-hook-entry.cjs`), the index now appears twice. Point the user to [Moving to the plugin](https://github.com/jeanibarz/agent-notebook/blob/main/docs/harness-setup.md#moving-to-the-plugin). Do not remove those entries yourself.
 
@@ -26,7 +26,7 @@ If the user works in Claude Code, offer the agent-notebook plugin before anythin
    claude plugin list --json | node -e 'const p = JSON.parse(require("fs").readFileSync(0, "utf8")).find((x) => x.id === "agent-notebook@agent-notebook"); console.log(p ? p.version + "\n" + p.installPath : "not installed")'
    ```
 
-   Check: it prints two lines, the version (for example `0.13.0-beta.3`) and the plugin's folder (for example `<home>/.claude/plugins/cache/agent-notebook/agent-notebook/0.13.0-beta.3`). Note both: section 1 step 2 needs the version, and path B step 6 needs the folder. If it prints `not installed`, step 1 failed (go back to it) or the user declined it. If the user declined, skip the list below and follow the rest of this guide without the plugin. If `node` is not found, do section 1 step 1 now, then repeat this step.
+   Check: it prints two lines, the version (for example `0.13.0`) and the plugin's folder (for example `<home>/.claude/plugins/cache/agent-notebook/agent-notebook/0.13.0`). Note both: section 1 step 2 needs the version, and path B step 6 needs the folder. If it prints `not installed`, step 1 failed (go back to it) or the user declined it. If the user declined, skip the list below and follow the rest of this guide without the plugin. If `node` is not found, do section 1 step 1 now, then repeat this step.
 
 With the plugin installed, change these steps:
 
@@ -65,15 +65,15 @@ Everyone does section 1. Then do section 2 (A), section 3 (B), or both (C).
    npm install -g agent-notebook
    ```
 
-   Check: `nb --version` prints `nb (agent-notebook) ` followed by a version number, for example `nb (agent-notebook) 0.12.0`.
+   Check: `nb --version` prints `nb (agent-notebook) ` followed by a version number, for example `nb (agent-notebook) 0.13.0`.
 
-   With the [plugin](#claude-code-offer-the-plugin-first-beta), run this instead, and not the command above. Replace `<version>` with the version printed in step 3 of the plugin section, for example `0.13.0-beta.3`. The plain command installs the stable release, which is older than the plugin, and the plugin's skill then reports that another `nb` comes first.
+   With the [plugin](#claude-code-offer-the-plugin-first), run this instead, and not the command above. Replace `<version>` with the version printed in step 3 of the plugin section, for example `0.13.0`. The plain command installs the latest release, which can differ from the plugin's version, and the plugin's skill then reports that another `nb` comes first.
 
    ```sh
    npm install -g agent-notebook@<version>
    ```
 
-   Check: `nb --version` prints `nb (agent-notebook) ` followed by the plugin's version, for example `nb (agent-notebook) 0.13.0-beta.3`. If the plugin is updated later, repeat step 3 of the plugin section and then this step: `nb --version` must again print the plugin's version.
+   Check: `nb --version` prints `nb (agent-notebook) ` followed by the plugin's version, for example `nb (agent-notebook) 0.13.0`. If the plugin is updated later, repeat step 3 of the plugin section and then this step: `nb --version` must again print the plugin's version.
 
 3. Check that the shipped files are where this guide says.
 
@@ -120,7 +120,7 @@ Lessons use the default folder, `~/.agent-notebook/notebooks`. Set `NB_DIR` to u
 
    Check (use the file you wrote to): `grep -n '^## Memory' CLAUDE.md` prints ``2:## Memory: agent-notebook (`nb`)``. The line number can differ. Running the command a second time must not add a second block: `grep -c '^## Memory' CLAUDE.md` prints `1`.
 
-4. (Optional.) Add the hooks. With the [plugin](#claude-code-offer-the-plugin-first-beta) installed, skip this step and the next: the plugin has them. They inject the notebook index at session start, hand it to each subagent, and ask for the retrospective at the first stop. The steps below are for Claude Code. For Codex CLI, follow [Codex hooks](https://github.com/jeanibarz/agent-notebook/blob/main/docs/harness-setup.md#optional-codex-hooks) instead, or skip this step.
+4. (Optional.) Add the hooks. With the [plugin](#claude-code-offer-the-plugin-first) installed, skip this step and the next: the plugin has them. They inject the notebook index at session start, hand it to each subagent, and ask for the retrospective at the first stop. The steps below are for Claude Code. For Codex CLI, follow [Codex hooks](https://github.com/jeanibarz/agent-notebook/blob/main/docs/harness-setup.md#optional-codex-hooks) instead, or skip this step.
 
    Copy the scripts somewhere stable. The three `.sh` scripts run `nb-claude-hook.mjs`, so copy the four files together.
 
@@ -236,7 +236,7 @@ The design is the accepted [RFC 0530](https://github.com/jeanibarz/agent-noteboo
 
 6. Ask for an idea at the end of a task. Choose by harness.
 
-   **Claude Code.** The Stop hook that sends the lessons retrospective can append a second text to the same nudge. There is one hook and one nudge per session. Register `nb-retrospective.sh` as in path A, step 4 (copy it, merge the printed hooks block, restart). With the [plugin](#claude-code-offer-the-plugin-first-beta), skip that: its Stop hook reads `NB_RETRO_EXTRA_PROMPT` too, so only the prompt file and the `env` entry below are needed, and the check after the restart runs the plugin's hook instead of the copied script. Then copy the ideas prompt next to it:
+   **Claude Code.** The Stop hook that sends the lessons retrospective can append a second text to the same nudge. There is one hook and one nudge per session. Register `nb-retrospective.sh` as in path A, step 4 (copy it, merge the printed hooks block, restart). With the [plugin](#claude-code-offer-the-plugin-first), skip that: its Stop hook reads `NB_RETRO_EXTRA_PROMPT` too, so only the prompt file and the `env` entry below are needed, and the check after the restart runs the plugin's hook instead of the copied script. Then copy the ideas prompt next to it:
 
    ```sh
    mkdir -p ~/.agent-notebook/hooks

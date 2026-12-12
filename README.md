@@ -168,7 +168,8 @@ To set up lessons, ideas or both, follow the [setup guide](examples/SETUP.md). T
 
 ## Install
 
-### Claude Code: one command (beta)
+<a id="claude-code-one-command-beta"></a>
+### Claude Code: one command
 
 1. Install Node.js 18 or later: the LTS version from [nodejs.org](https://nodejs.org). Check it with `node --version`.
 2. Open a terminal (Terminal on macOS, PowerShell on Windows) and paste:

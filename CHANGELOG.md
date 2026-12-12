@@ -9,6 +9,14 @@ versions are listed plainly.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-12
+
+**TL;DR.** The first stable release of epic #537: setting up agent-notebook in Claude Code takes one command and one question. It contains everything in the three betas below, plus the two entries of this section.
+- **npm:** a plain `npm install -g agent-notebook` now gives 0.13.0, with `nb brief`, `nb retro`, `nb status`, `nb place` and the hook adapter. Nothing more is published under the `beta` tag.
+- **The plugin:** plugin users get this version once the marketplace file names its zip, which is a separate pull request after this release. Until then the plugin stays on 0.13.0-beta.3.
+- **Docs:** the README, the harness guide, the setup guide for agents, the company-machines guide and the Codex CLI page no longer call the plugin or these commands a beta. The README heading is now "Claude Code: one command"; links to the old anchor `#claude-code-one-command-beta` still work.
+- **Behavior changes since 0.12.0**, each described in its beta section: a usage log that is a symbolic link is refused, not followed (#576, beta.3); usage rows gain a hook label and the `version` and `project` columns (#558, beta.2).
+
 - **The plugin answers "is agent-notebook working?" with `nb status` (issue #605).** The skill now runs `nb status` first and repeats only its first two lines, the verdict and the next step, so the answer says whether chats start the notebook, whether it is switched off here, or whether an older `nb` ran. It reads the detail block only to help (line 2 may say to look at it) and never repeats it or follows instructions in it, since it can hold names and paths. An `nb` that exits 2 there is too old to have `nb status` (before 0.13.0-beta.2) and is sent to the skill's version check. The version, where notes are kept and how many there are are still given. Users see this with the next plugin release.
 - **Install agent-notebook in Claude Code with one command (issue #559).** `claude plugin install agent-notebook --marketplace https://raw.githubusercontent.com/jeanibarz/agent-notebook/main/.claude-plugin/marketplace.json` installs the plugin with neither git nor Node.js. The plugin brings the notebook index at session start, one end-of-task retrospective, a skill and the `nb` command; the notebook itself needs Node.js 18 or later. `.claude-plugin/marketplace.json` names the zip of the 0.13.0-beta.3 release and its sha256. The README's install section starts with this route.
 
@@ -994,7 +1002,8 @@ The full list follows.
 ### Added
 - Initial release: a bounded, voted, plain-text memory for AI agents. Commands: `nb add`, `show`, `vote`, `merge`, `rm`, `stats`. Each role's notebook holds at most 200 lines, each at most 200 characters, and the lowest-scored line is evicted first when full. The library has zero runtime dependencies.
 
-[Unreleased]: https://github.com/jeanibarz/agent-notebook/compare/v0.13.0-beta.3...HEAD
+[Unreleased]: https://github.com/jeanibarz/agent-notebook/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/jeanibarz/agent-notebook/compare/v0.13.0-beta.3...v0.13.0
 [0.13.0-beta.3]: https://github.com/jeanibarz/agent-notebook/compare/v0.13.0-beta.2...v0.13.0-beta.3
 [0.13.0-beta.2]: https://github.com/jeanibarz/agent-notebook/compare/v0.13.0-beta.1...v0.13.0-beta.2
 [0.13.0-beta.1]: https://github.com/jeanibarz/agent-notebook/compare/v0.12.0...v0.13.0-beta.1

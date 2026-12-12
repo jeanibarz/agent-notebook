@@ -24,18 +24,21 @@ describe('plugin install docs (#606)', () => {
     expect(doc).not.toMatch(/plugin is coming/i);
     expect(doc).not.toMatch(/not released yet/i);
     expect(doc).not.toMatch(/a plugin later/i);
-    expect(doc).toContain('(../README.md#claude-code-one-command-beta)');
-    expect(read('README.md')).toMatch(/^### Claude Code: one command \(beta\)$/m);
+    expect(doc).toContain('(../README.md#claude-code-one-command)');
+    // The heading lost "(beta)" with 0.13.0; the old anchor is kept for links already published.
+    expect(read('README.md')).toMatch(/^<a id="claude-code-one-command-beta"><\/a>\n### Claude Code: one command$/m);
+    expect(doc).not.toMatch(/\bbeta\b/i);
   });
 
-  test('examples/SETUP.md offers the README plugin command, as a beta, before the manual hook steps', () => {
+  test('examples/SETUP.md offers the README plugin command before the manual hook steps', () => {
     const setup = read('examples', 'SETUP.md');
     expect(installCommand(setup)).toBe(installCommand(read('README.md')));
     const offer = setup.indexOf('claude plugin install ');
     expect(offer).toBeLessThan(setup.indexOf('## 0. Pick a path'));
     expect(offer).toBeLessThan(setup.indexOf('Merge the `hooks` block'));
-    const section = setup.slice(setup.indexOf('## Claude Code: offer the plugin first (beta)'), setup.indexOf('## 0. Pick a path'));
-    expect(section).toMatch(/\bbeta\b/);
+    const section = setup.slice(setup.indexOf('## Claude Code: offer the plugin first\n'), setup.indexOf('## 0. Pick a path'));
+    expect(section).not.toMatch(/\bbeta\b/);
+    expect(section).not.toBe('');
     expect(section).toMatch(/run it only if they agree/);
     expect(section).toMatch(/settings\.json/);
     expect(section).toMatch(/start a new chat/);
@@ -65,7 +68,7 @@ function cleanEnv(extra: Record<string, string>): Record<string, string> {
 
 describe('examples/SETUP.md with the plugin (#612)', () => {
   const setup = read('examples', 'SETUP.md');
-  const pluginSection = setup.slice(setup.indexOf('## Claude Code: offer the plugin first (beta)'), setup.indexOf('## 0. Pick a path'));
+  const pluginSection = setup.slice(setup.indexOf('## Claude Code: offer the plugin first\n'), setup.indexOf('## 0. Pick a path'));
 
   test('the plugin section prints the plugin version and folder from `claude plugin list --json`', () => {
     const listCmd = shBlock(pluginSection, 'claude plugin list --json');

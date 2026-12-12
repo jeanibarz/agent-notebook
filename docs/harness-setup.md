@@ -50,10 +50,10 @@ Claude Code plugin. The Claude Code hooks below are such an adapter
 ([`nb-claude-hook.mjs`](../examples/hooks/claude-code/nb-claude-hook.mjs)): the index and
 the retrospective text they inject come from `nb brief` and `nb retro`.
 
-**The Claude Code plugin is released, as a beta** (issue #559): the same hooks, a skill and an
+**The Claude Code plugin is released** (issue #559): the same hooks, a skill and an
 `nb` launcher in one zip, with nothing to copy by hand. Install it with the one command in the
-README's [Claude Code install section](../README.md#claude-code-one-command-beta), then start a
-new chat. It is a beta, newer than the stable npm release. If you copied the hooks below by
+README's [Claude Code install section](../README.md#claude-code-one-command), then start a
+new chat. If you copied the hooks below by
 hand before, see [Moving to the plugin](#moving-to-the-plugin). To try a build from a clone instead
 (after `npm ci && npm run build`): `node scripts/build-plugin.mjs`, then
 `claude --plugin-dir build/plugin/agent-notebook-plugin-<version>`.
@@ -65,7 +65,7 @@ hand before, see [Moving to the plugin](#moving-to-the-plugin). To try a build f
 | Need | How |
 |---|---|
 | **Node.js ≥ 18** | <https://nodejs.org> (`node --version`). The only hard dependency. |
-| **`nb` on your PATH** | `npm install -g agent-notebook`, then `nb --help`. The hook adapter `nb-claude-hook.mjs` (the optional Claude Code and Codex hooks below) ships in 0.13.0-beta.1 and later: `npm install -g agent-notebook@beta`. |
+| **`nb` on your PATH** | `npm install -g agent-notebook`, then `nb --help`. The hook adapter `nb-claude-hook.mjs` (the optional Claude Code and Codex hooks below) ships in 0.13.0 and later. |
 | **git** (optional) | Only for versioning + backup ([Git-versioning](#git-versioning)). |
 | **bash** (optional) | For the example shell scripts. Built-in on Linux/macOS; on Windows use WSL or Git Bash ([Windows](#windows)). |
 
@@ -152,7 +152,7 @@ hooks below are a hand-made setup, as for Claude Code: `SessionStart` injects `n
 (the notebook index), and `Stop` asks once per session for the `nb retro`
 retrospective. They run the Claude Code adapter
 [`nb-claude-hook.mjs`](../examples/hooks/claude-code/nb-claude-hook.mjs), which ships
-in `agent-notebook` 0.13.0-beta.1 and later (`npm install -g agent-notebook@beta`; 0.12.0
+in `agent-notebook` 0.13.0 and later (0.12.0
 has neither the adapter nor `nb brief`).
 
 Checked by the maintainer with Codex CLI 0.171.0 on Linux (WSL2), on 2026-11-26: the
