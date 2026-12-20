@@ -621,9 +621,18 @@ export function prepareSessionStart(d: SessionStartDeps): SessionStartPlan {
       // Note B: only where the answer is `ask` and the project is new to the shared notebook.
       if (layout.state === 'chosen' && layout.value === 'ask' && d.placeKind === 'shared' && d.switchOn()) {
         const name = d.projectName();
-        if (name !== null && !seenExists(d.projectsDir, name) && projectShelves(d.sharedDir, name).length === 0) {
-          const note: SetupNote = { kind: 'project', name };
-          if (d.fits(note) && writeSeen(d.projectsDir, name)) return { note, group: d.canName(), seenWritten: true };
+        if (name !== null && !seenExists(d.projectsDir, name)) {
+          let hasShelves: boolean;
+          try {
+            hasShelves = projectShelves(d.sharedDir, name).length > 0;
+          } catch {
+            // unreadable shared folder: do not assume the project has no shelves
+            hasShelves = true;
+          }
+          if (!hasShelves) {
+            const note: SetupNote = { kind: 'project', name };
+            if (d.fits(note) && writeSeen(d.projectsDir, name)) return { note, group: d.canName(), seenWritten: true };
+          }
         }
       }
     }

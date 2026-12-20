@@ -2392,7 +2392,11 @@ function presentFolders(p: Place): string[] {
 /** The shelves of an own project still in the shared notebook (written there before the folder existed). */
 function strandedShelves(p: Place): string[] {
   if (p.kind !== 'own') return [];
-  return allShelves(p.shared).filter((x) => x.toLowerCase().endsWith(`@${p.project!.name}`));
+  try {
+    return allShelves(p.shared).filter((x) => x.toLowerCase().endsWith(`@${p.project!.name}`));
+  } catch {
+    return [];
+  }
 }
 
 /** Whether a folder can be read or entered by the group or by others (POSIX only). */
@@ -2440,7 +2444,14 @@ function renderPlace(p: Place, layout: LayoutRead): string {
     const left = strandedShelves(p);
     if (left.length > 0) lines.push(`  ${shelfCount(left.length)} of ${name} ${left.length === 1 ? 'is' : 'are'} still in the shared notebook; \`nb place own\` moves them.`);
     const old = p.project!.oldName;
-    const oldLeft = old === '' ? 0 : allShelves(p.shared).filter((x) => x.endsWith(`@${old}`)).length;
+    let oldLeft = 0;
+    if (old !== '') {
+      try {
+        oldLeft = allShelves(p.shared).filter((x) => x.endsWith(`@${old}`)).length;
+      } catch {
+        oldLeft = 0;
+      }
+    }
     if (oldLeft > 0) lines.push(`  ${shelfCount(oldLeft)} ending in @${old} (this project's name before nb 0.13, \`nb project --why\`) ${oldLeft === 1 ? 'is' : 'are'} in the shared notebook.`);
     if (readableByOthers(p.dir!)) lines.push('  warning: other users of this computer can read this folder; `chmod 700` it to keep its lessons private.');
   } else {
@@ -2483,7 +2494,11 @@ function unfinishedOf(p: Place): ReturnType<typeof unfinishedMoves> {
   }
   // The same rule as `hasUnfinished`, so a folder listed here is one `nb place shared` finishes.
   if (st === null || st.name === '' || (st.source !== 'env' && st.source !== 'remote')) return [];
-  return unfinishedMoves(p.projectsDir, st.name).filter((u) => u.inProgress || u.shelves.length > 0);
+  try {
+    return unfinishedMoves(p.projectsDir, st.name).filter((u) => u.inProgress || u.shelves.length > 0);
+  } catch {
+    return [];
+  }
 }
 
 /** Whether `nb place shared` has an unfinished move of this project to finish, outside an own notebook. */

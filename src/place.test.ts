@@ -1,5 +1,18 @@
-import { describe, test, expect, beforeEach, afterEach } from 'vitest';
+import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest';
 import { chmodSync, existsSync, unlinkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+
+const overrideUid = vi.hoisted(() => new Map<string, number>());
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    lstatSync: ((...args: Parameters<typeof actual.lstatSync>) => {
+      const st = actual.lstatSync(...args);
+      const fake = overrideUid.get(String(args[0]));
+      return fake === undefined ? st : Object.assign(Object.create(Object.getPrototypeOf(st)), st, { uid: fake });
+    }) as typeof actual.lstatSync,
+  };
+});
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,6 +43,7 @@ beforeEach(() => {
   mkdirSync(home, { recursive: true });
 });
 afterEach(() => {
+  overrideUid.clear();
   try {
     chmodSync(projects, 0o755);
   } catch {
@@ -104,10 +118,32 @@ describe('resolvePlace: the rule, first match wins (FR-PLACE-001)', () => {
     expect(asked).toBe(0);
   });
 
-  test('projects/ as a file: shared', () => {
+  test('projects/ as a file: unknown (#622)', () => {
     mkdirSync(join(home, '.agent-notebook'), { recursive: true });
     writeFileSync(projects, '');
-    expect(place().p).toMatchObject({ kind: 'shared', folders: [] });
+    const { p, asked } = place();
+    expect(p).toMatchObject({ kind: 'unknown', dir: null, folders: [] });
+    expect(p.reason).toContain('could not be read (not a folder)');
+    expect(asked).toBe(0);
+  });
+
+  test.skipIf(isWin)('projects/ as a symbolic link: unknown, never reads target (#622)', () => {
+    const target = join(tmp, 'real-projects');
+    mkdirSync(join(target, 'acme-app'), { recursive: true });
+    mkdirSync(join(home, '.agent-notebook'), { recursive: true });
+    symlinkSync(target, projects);
+    const { p, asked } = place();
+    expect(p).toMatchObject({ kind: 'unknown', dir: null, folders: [] });
+    expect(p.reason).toContain('could not be read (a symbolic link)');
+    expect(asked).toBe(0);
+  });
+
+  test.skipIf(isWin)('projects/ owned by another user: unknown (#622)', () => {
+    mkdirSync(join(projects, 'acme-app'), { recursive: true });
+    const { p, asked } = place({}, st(), tmp, 999_999);
+    expect(p).toMatchObject({ kind: 'unknown', dir: null, folders: [] });
+    expect(p.reason).toContain('could not be read (owned by another user)');
+    expect(asked).toBe(0);
   });
 
   test.skipIf(isWin || isRoot)('an unreadable projects/: unknown, never shared', () => {
@@ -164,12 +200,18 @@ describe('resolvePlace: the rule, first match wins (FR-PLACE-001)', () => {
     expect(place().p).toMatchObject({ kind: 'unknown', reason: 'projects/acme-app is a symbolic link', folders: ['beta'] });
     unlinkSync(join(projects, 'acme-app'));
     mkdirSync(join(projects, 'acme-app'));
+    // Keep `projects/` owned by the tested uid so scanProjects reaches the child-entry check (#622).
+    overrideUid.set(projects, 999_999);
+    overrideUid.set(join(projects, 'beta'), 999_999);
     expect(place({}, st(), tmp, 999_999).p).toMatchObject({ kind: 'unknown', reason: 'projects/acme-app is owned by another user' });
+    overrideUid.clear();
     expect(place({}, st(), tmp).p.kind).toBe('own');
   });
 
   test.skipIf(isWin)('every folder failing the check (another owner): the name is still asked, and a match is unknown', () => {
     mkdirSync(join(projects, 'acme-app'), { recursive: true });
+    // Keep `projects/` owned by the tested uid so scanProjects reaches the child-entry check (#622).
+    overrideUid.set(projects, 999_999);
     const { p, asked } = place({}, st(), tmp, 999_999);
     expect(p).toMatchObject({ kind: 'unknown', reason: 'projects/acme-app is owned by another user', folders: [] });
     expect(asked).toBe(1);
