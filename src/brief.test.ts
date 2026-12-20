@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeEach, afterEach } from 'vitest';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -446,5 +446,148 @@ describe('nb brief validation, trimming and Unicode safety', () => {
     expect(r.out).toContain('  s000@acme  250  ');
     expect(r.out).not.toContain('  s249@acme  ');
     expect(r.out).toMatch(/# \d+ more notebooks not shown \(this index is capped at 4000 characters\) — nb list --limit 250/);
+  });
+});
+
+describe('git spawn memoization on brief and retro hot paths (issue #628)', () => {
+  const git = (cwd: string, ...args: string[]): string =>
+    execFileSync('git', args, { cwd, env: childEnv(), encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+
+  function makeRepo(name: string, origin: string): string {
+    const d = join(tmp, name);
+    mkdirSync(d, { recursive: true });
+    git(d, 'init', '-q');
+    git(d, 'remote', 'add', 'origin', origin);
+    return d;
+  }
+
+  function makeGitSpy(): { bin: string; reset: () => void; calls: () => string[] } {
+    const bin = join(tmp, 'spybin');
+    const log = join(tmp, 'spy-git.log');
+    mkdirSync(bin, { recursive: true });
+    const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf-8' }).trim();
+    writeFileSync(join(bin, 'git'), `#!/bin/sh\necho "$*" >> '${log}'\nexec '${real}' "$@"\n`, { mode: 0o755 });
+    writeFileSync(log, '');
+    return {
+      bin,
+      reset: () => writeFileSync(log, ''),
+      calls: () => readFileSync(log, 'utf-8').split('\n').filter((l) => l !== ''),
+    };
+  }
+
+  function runWithHome(home: string, bin: string, cwd: string, args: string[]): Run {
+    const env = childEnv({ HOME: home, USERPROFILE: home, PATH: `${bin}:${process.env.PATH ?? ''}` });
+    delete env.NB_DIR;
+    const r = spawnSync(process.execPath, [CLI, ...args], { cwd, env, encoding: 'utf-8', timeout: 20_000 });
+    return { code: r.status, out: r.stdout, err: r.stderr };
+  }
+
+  test('nb brief --welcome --hook spawns at most 3 git calls in shared and .layout=own cases', (ctx) => {
+    if (isWin) ctx.skip();
+    const r = makeRepo('app628', 'git@github.com:Acme/App.git');
+    const spy = makeGitSpy();
+    const cases: Array<{ name: string; setup: (home: string) => void; check?: (home: string, out: Run) => void }> = [
+      { name: 'shared without .layout', setup: () => {} },
+      {
+        name: 'shared with project shelf',
+        setup: (home) => {
+          const nbDir = join(home, '.agent-notebook', 'notebooks');
+          mkdirSync(nbDir, { recursive: true });
+          writeFileSync(join(nbDir, 'notes@acme-app.md'), '# desc: d\n');
+        },
+      },
+      {
+        name: '.layout=own with unseen project creates own folder and re-resolves place',
+        setup: (home) => {
+          const projects = join(home, '.agent-notebook', 'projects');
+          mkdirSync(projects, { recursive: true });
+          writeFileSync(join(projects, '.layout'), 'own\n');
+        },
+        check: (home, out) => {
+          expect(existsSync(join(home, '.agent-notebook', 'projects', 'acme-app'))).toBe(true);
+          expect(existsSync(join(home, '.agent-notebook', 'projects', '.seen-acme-app'))).toBe(true);
+          expect(out.out).toContain('acme-app');
+        },
+      },
+      {
+        name: '.layout=own with unseen project and existing shared shelf stays shared',
+        setup: (home) => {
+          const projects = join(home, '.agent-notebook', 'projects');
+          const nbDir = join(home, '.agent-notebook', 'notebooks');
+          mkdirSync(projects, { recursive: true });
+          mkdirSync(nbDir, { recursive: true });
+          writeFileSync(join(projects, '.layout'), 'own\n');
+          writeFileSync(join(nbDir, 'notes@acme-app.md'), '# desc: d\n');
+        },
+        check: (home) => {
+          expect(existsSync(join(home, '.agent-notebook', 'projects', 'acme-app'))).toBe(false);
+        },
+      },
+    ];
+    for (const [i, c] of cases.entries()) {
+      const home = join(tmp, `brief-home-${i}`);
+      mkdirSync(home, { recursive: true });
+      c.setup(home);
+      spy.reset();
+      const out = runWithHome(home, spy.bin, r, ['brief', '--session', `s-${i}`, '--hook', 'test', '--welcome']);
+      expect(out.code, c.name).toBe(0);
+      expect(spy.calls(), c.name).toHaveLength(3);
+      c.check?.(home, out);
+    }
+  });
+
+  test('nb retro --hook spawns at most 3 git calls in shared, project-message, and --work-dir=cwd cases', (ctx) => {
+    if (isWin) ctx.skip();
+    const r = makeRepo('retro628', 'git@github.com:Acme/App.git');
+    const spy = makeGitSpy();
+    const setupMsg = (home: string) => {
+      mkdirSync(join(home, '.agent-notebook', 'projects', 'other-repo'), { recursive: true });
+      const msgs = join(home, '.agent-notebook', 'messages');
+      mkdirSync(msgs, { recursive: true });
+      writeFileSync(join(msgs, 'acme-app.retro.txt'), 'hello {project}\n');
+    };
+    const cases: Array<{ name: string; args: string[]; setup: (home: string) => void }> = [
+      { name: 'shared without folders or messages', args: ['retro', '--session', 'r-0', '--hook', 'test'], setup: () => {} },
+      { name: 'other project folder and project retro message', args: ['retro', '--session', 'r-1', '--hook', 'test'], setup: setupMsg },
+      { name: '--work-dir equal to cwd with message', args: ['retro', '--session', 'r-2', '--work-dir', r, '--hook', 'test'], setup: setupMsg },
+    ];
+    for (const [i, c] of cases.entries()) {
+      const home = join(tmp, `retro-home-${i}`);
+      mkdirSync(home, { recursive: true });
+      c.setup(home);
+      spy.reset();
+      const out = runWithHome(home, spy.bin, r, c.args);
+      expect(out.code, c.name).toBe(0);
+      expect(spy.calls(), c.name).toHaveLength(3);
+    }
+  });
+
+  test('nb retro --hook with distinct --work-dir does not duplicate project git spawns for workDir', (ctx) => {
+    if (isWin) ctx.skip();
+    const r = makeRepo('retro-cwd-628', 'git@github.com:Acme/App.git');
+    const other = makeRepo('retro-work-628', 'git@github.com:Acme/Other.git');
+    const spy = makeGitSpy();
+    const home = join(tmp, 'retro-home-distinct');
+    mkdirSync(join(home, '.agent-notebook', 'projects', 'third-repo'), { recursive: true });
+    const msgs = join(home, '.agent-notebook', 'messages');
+    mkdirSync(msgs, { recursive: true });
+    writeFileSync(join(msgs, 'acme-other.retro.txt'), 'hello {project}\n');
+    spy.reset();
+    const out = runWithHome(home, spy.bin, r, ['retro', '--session', 'r-distinct', '--work-dir', other, '--hook', 'test']);
+    expect(out.code).toBe(0);
+    // cwd: 2 (project) + 1 (enabled); workDir: 1 (enabled) + 2 (project) = 6 (never 8).
+    expect(spy.calls()).toHaveLength(6);
+  });
+
+  test('nb brief --welcome outside a git repo spawns no project git calls (gitMayExist guard)', (ctx) => {
+    if (isWin) ctx.skip();
+    const spy = makeGitSpy();
+    const home = join(tmp, 'brief-nogit');
+    mkdirSync(home, { recursive: true });
+    spy.reset();
+    const out = runWithHome(home, spy.bin, plain, ['brief', '--session', 'nogit', '--welcome']);
+    expect(out.code).toBe(0);
+    // `resolveEnabled` checks global/includeIf `nb.enabled` once; `projectForLayout` never asks git outside a repo.
+    expect(spy.calls()).toEqual(['config --type=bool --show-origin --get nb.enabled']);
   });
 });
