@@ -1,6 +1,6 @@
 import { describe, test, expect, beforeEach, afterEach } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -259,5 +259,52 @@ describe('.nb.json maxChars (RFC 0530)', () => {
     expect(before.out).toContain('lesson-too-long');
     settings('{ "maxChars": 400 }');
     expect(nb(['doctor']).out).not.toContain('lesson-too-long');
+  });
+
+  test('nb.json refuses symlinks without leaking target contents and refuses oversized files', () => {
+    const secret = tmp();
+    const target = join(secret, 'secret.txt');
+    writeFileSync(target, 'not-json-sensitive-token-xyz');
+    const linkPath = join(dir, '.nb.json');
+    try {
+      symlinkSync(target, linkPath);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'EPERM' && process.platform === 'win32') return;
+      throw e;
+    }
+    const r = nb(['add', 's', 'short']);
+    expect(r.status).toBe(0);
+    expect(r.err).toMatch(/^warning: .*\.nb\.json: unreadable \(ELOOP\); ignored\n$/);
+    expect(r.err).not.toContain('sensitive-token-xyz');
+
+    rmSync(linkPath);
+    writeFileSync(linkPath, ' '.repeat(64 * 1024 + 10));
+    const big = nb(['add', 's', 'another']);
+    expect(big.status).toBe(0);
+    expect(big.err).toMatch(/^warning: .*\.nb\.json: unreadable \(larger than 65536 bytes\); ignored\n$/);
+  });
+
+  test('nb.json that is a FIFO does not hang, and place-free commands skip reading it', () => {
+    if (process.platform === 'win32') return;
+    const mk = spawnSync('mkfifo', [join(dir, '.nb.json')], { encoding: 'utf-8' });
+    if (mk.status !== 0) return;
+    const add = spawnSync('node', [CLI, 'add', 's', 'fifo-safe'], {
+      env: { ...process.env, NB_DIR: dir, NB_SESSION: '' },
+      encoding: 'utf-8',
+      timeout: 5000,
+    });
+    expect(add.status).toBe(0);
+    expect(add.stderr).toContain('unreadable (not a regular file); ignored');
+
+    for (const cmd of ['enabled', 'project', 'completion']) {
+      const args = cmd === 'completion' ? [cmd, 'bash'] : [cmd];
+      const r = spawnSync('node', [CLI, ...args], {
+        env: { ...process.env, NB_DIR: dir, NB_SESSION: '' },
+        encoding: 'utf-8',
+        timeout: 5000,
+      });
+      expect(r.status, cmd).toBe(0);
+      expect(r.stderr, cmd).not.toContain('.nb.json');
+    }
   });
 });

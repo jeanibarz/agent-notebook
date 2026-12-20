@@ -95,9 +95,10 @@ const DESC_COL_WIDTH = 80;
  * emitting the full, untruncated text.
  */
 function truncateCol(text: string, width: number = DESC_COL_WIDTH): string {
-  if (text.length <= width) return text;
+  const cps = [...text];
+  if (cps.length <= width) return text;
   const ell = asciiMode() ? '...' : '…';
-  return text.slice(0, Math.max(0, width - ell.length)) + ell;
+  return cps.slice(0, Math.max(0, width - ell.length)).join('') + ell;
 }
 
 /**

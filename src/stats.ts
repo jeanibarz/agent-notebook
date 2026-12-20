@@ -652,7 +652,7 @@ function errorClassBreakdown(errRows: UsageRow[]): string {
  * skip a shelf that was never created (issue #480). Returns the signals in
  * their deterministic report order.
  */
-function diagnosticSignals(recent: UsageRow[], existingShelves: ReadonlySet<string>): DiagnosticSignal[] {
+function diagnosticSignals(recent: UsageRow[], existingShelves: ReadonlySet<string>, tsOf: ReadonlyMap<UsageRow, number>): DiagnosticSignal[] {
   const signals: DiagnosticSignal[] = [];
 
   // (A) browse-without-use: a notebook `show`n in a session with no `vote` on any
@@ -783,8 +783,11 @@ function diagnosticSignals(recent: UsageRow[], existingShelves: ReadonlySet<stri
     for (const [id, upSessions] of ups) {
       const downSessions = downs.get(id);
       if (!downSessions) continue;
-      // Reversal "across sessions" ⇔ some up-session differs from some down-session.
-      const crossSession = [...upSessions].some((u) => [...downSessions].some((d) => d !== u));
+      // Reversal "across sessions" ⇔ some up-session differs from some down-session (O(1) on non-empty sets).
+      const crossSession =
+        upSessions.size > 1 ||
+        downSessions.size > 1 ||
+        upSessions.values().next().value !== downSessions.values().next().value;
       if (!crossSession) continue;
       signals.push({
         kind: 'vote-reversal',
@@ -813,7 +816,10 @@ function diagnosticSignals(recent: UsageRow[], existingShelves: ReadonlySet<stri
     }
     const seen = new Set<string>(); // dedup repeat (session, added-entry) pairs
     for (const [session, rowsRaw] of bySession) {
-      const rows = [...rowsRaw].sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts));
+      const rows = rowsRaw
+        .map((r) => ({ r, t: tsOf.get(r) ?? Date.parse(r.ts) }))
+        .sort((a, b) => a.t - b.t)
+        .map((x) => x.r);
       let lastFailedQuery: string | null = null;
       for (const r of rows) {
         if (r.command === 'search' && r.outcome === 'no-match') {
@@ -909,13 +915,18 @@ export function stats(
   const now = opts.now ?? Date.now();
   const windowMs = opts.windowMs ?? 7 * 24 * 3600_000;
   const parsed = parseUsage(dir);
-  const inWindow = (r: UsageRow): boolean => now - Date.parse(r.ts) <= windowMs;
+  // Parse each row's timestamp once per stats() call and reuse it across windowing,
+  // loop detection, went-silent, failed-search sorting, ring coverage, and activity.
+  const tsOf = new Map<UsageRow, number>();
+  for (const r of parsed) tsOf.set(r, Date.parse(r.ts));
+  const rowTs = (r: UsageRow): number => tsOf.get(r) ?? Date.parse(r.ts);
+  const inWindow = (r: UsageRow): boolean => now - rowTs(r) <= windowMs;
   // Deployment-wide (unscoped) windowed rows: the engagement diagnosis (issue
   // #105) reads these, since NB_SESSION / the hook / the retrospective nudge are
   // deployment-level and the hook's `nb list` is logged globally (shelf `-`).
   const recentAll = parsed.filter(inWindow);
   const all = scope ? parsed.filter((r) => r.role === scope) : parsed;
-  const recent = all.filter(inWindow);
+  const recent = scope ? recentAll.filter((r) => r.role === scope) : recentAll;
 
   // Every shelf with a notebook file, read once (unscoped). browse-without-use
   // (issue #480) skips shelves absent from it; the inventory below narrows it to
@@ -967,7 +978,8 @@ export function stats(
     .map(([command, rows]) => {
       const lat = rows.map((r) => r.ms).sort((a, b) => a - b);
       const errors = rows.filter((r) => !r.ok).length;
-      const lastUsed = rows.map((r) => r.ts).sort().at(-1) ?? '';
+      let lastUsed = '';
+      for (const r of rows) if (r.ts > lastUsed) lastUsed = r.ts;
       return {
         command,
         calls: rows.length,
@@ -1006,7 +1018,7 @@ export function stats(
     // rows keep the original grouping.
     const k = `${r.role}\u0000${r.command}\u0000${target}\u0000${r.session}`;
     const arr = byShelfCmd.get(k) ?? [];
-    arr.push(Date.parse(r.ts));
+    arr.push(rowTs(r));
     byShelfCmd.set(k, arr);
   }
   for (const [k, tsList] of byShelfCmd) {
@@ -1033,7 +1045,7 @@ export function stats(
     // Issue #372: a mistyped command is logged under the typed token; it is not a
     // real command that broke, so it never counts as "used historically".
     if (r.errorClass === 'unknown_subcommand') continue;
-    const t = Date.parse(r.ts);
+    const t = rowTs(r);
     lastSeen.set(r.command, Math.max(lastSeen.get(r.command) ?? 0, t));
   }
   // A hook that moved from `nb enabled` + `nb list` to `nb brief` / `nb retro`
@@ -1074,7 +1086,7 @@ export function stats(
     }
   }
 
-  const signals = diagnosticSignals(recent, existingShelves);
+  const signals = diagnosticSignals(recent, existingShelves, tsOf);
 
   // Surfacing metrics (issue #81): the NAMED recall-miss / precision-miss rates
   // and the coverage×surfacing readout of §4, engagement-gated. The gate: a
@@ -1183,7 +1195,7 @@ export function stats(
   if (parsed.length >= ringCap) {
     let oldest: number | null = null;
     for (const r of parsed) {
-      const t = Date.parse(r.ts);
+      const t = rowTs(r);
       if (Number.isFinite(t) && (oldest === null || t < oldest)) oldest = t;
     }
     if (oldest !== null && oldest > now - windowMs) uncoveredOldest = oldest;
@@ -1257,7 +1269,7 @@ export function stats(
   // scoped `recent` rows into rolling-24h buckets anchored at `now`, so the
   // array sums to `totalCalls` and the human renderer can draw one activity line.
   const activity = activityByDay(
-    recent.map((r) => Date.parse(r.ts)),
+    recent.map((r) => rowTs(r)),
     now,
     windowMs,
   );

@@ -401,3 +401,59 @@ describe('nb brief groups by the derived project name (FR-BRIEF-003, issue #540)
     expect(g.calls().filter((c) => !c.includes('nb.enabled'))).toEqual(['rev-parse --git-common-dir --is-bare-repository', 'config --get remote.origin.url']);
   });
 });
+
+describe('nb brief validation, trimming and Unicode safety', () => {
+  test('malformed nb brief does not apply .layout = own or create project folders', () => {
+    const home = join(tmp, 'home');
+    const projects = join(home, '.agent-notebook', 'projects');
+    const shared = join(home, '.agent-notebook', 'notebooks');
+    mkdirSync(projects, { recursive: true });
+    mkdirSync(shared, { recursive: true });
+    writeFileSync(join(projects, '.layout'), 'own\n');
+    const r = join(tmp, 'repo');
+    mkdirSync(r);
+    execFileSync('git', ['init', '-q'], { cwd: r, env: childEnv() });
+    execFileSync('git', ['remote', 'add', 'origin', 'git@github.com:acme/widget.git'], { cwd: r, env: childEnv() });
+    const env = childEnv();
+    delete env.NB_DIR;
+    for (const args of [['brief', '--bogus'], ['brief', '--max-chars'], ['brief', 'extra']]) {
+      const res = spawnSync(process.execPath, [CLI, ...args], { cwd: r, env, encoding: 'utf-8', timeout: 20_000 });
+      expect(res.status, args.join(' ')).toBe(1);
+    }
+    expect(spawnSync(process.execPath, [CLI, 'place', '--json'], { cwd: r, env, encoding: 'utf-8' }).stdout).not.toContain('"kind":"own"');
+    expect(() => readOrEmpty(join(projects, 'acme-widget'))).not.toThrow();
+    expect(readOrEmpty(join(projects, 'acme-widget'))).toBeNull();
+    expect(readOrEmpty(join(projects, '.seen-acme-widget'))).toBeNull();
+  });
+
+  test('layered nb brief truncates descriptions by code points before escaping', () => {
+    const prefix = 'a'.repeat(99);
+    // Emoji at code point 100 must stay whole (no lone surrogate).
+    shelf('emoji@acme', 3, `${prefix}🚀tail`);
+    // Control char at code point 100 must escape intact (\u000b), never severed to \u00.
+    shelf('ctrl@acme', 2, `${prefix}\u000btail`);
+    const r = nb(['brief'], { NB_PROJECT_SLUG: 'acme' });
+    expect(r.code).toBe(0);
+    expect(r.out).toContain(`  emoji@acme  3  ${prefix}🚀\n`);
+    expect(r.out).toContain(`  ctrl@acme  2  ${prefix}\\u000b\n`);
+    expect(r.out).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+  });
+
+  test('layered nb brief handles 250 shelves trimmed to budget accurately', () => {
+    for (let i = 0; i < 250; i++) shelf(`s${String(i).padStart(3, '0')}@acme`, 250 - i, 'x'.repeat(120));
+    const r = nb(['brief', '--max-chars', '4000'], { NB_PROJECT_SLUG: 'acme' });
+    expect(r.code).toBe(0);
+    expect(r.out.length).toBeLessThanOrEqual(4000);
+    expect(r.out).toContain('  s000@acme  250  ');
+    expect(r.out).not.toContain('  s249@acme  ');
+    expect(r.out).toMatch(/# \d+ more notebooks not shown \(this index is capped at 4000 characters\) — nb list --limit 250/);
+  });
+});
+
+function readOrEmpty(p: string): string | null {
+  try {
+    return execFileSync('node', ['-e', 'const fs=require("fs");process.stdout.write(String(fs.existsSync(process.argv[1])))', p], { encoding: 'utf-8' }) === 'true' ? p : null;
+  } catch {
+    return null;
+  }
+}

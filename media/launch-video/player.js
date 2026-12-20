@@ -15,9 +15,9 @@
   window.addEventListener('resize', fit);
   if (window.ResizeObserver) new ResizeObserver(fit).observe(frame);
 
+  let booted = false;
   window.addEventListener('DOMContentLoaded', boot);
   if (document.readyState !== 'loading') boot();
-  let booted = false;
   function boot() {
     if (booted) return; booted = true;
     FILM.ready();
@@ -29,41 +29,81 @@
     const bar = document.getElementById('scrub');
     const clock = document.getElementById('clock');
     const cc = document.getElementById('cc');
-    const hasAudio = () => audio && audio.src && !audio.error && audio.readyState > 0;
-    let playing = false, t = 0, last = 0;
+    const audioSourceReady = () => Boolean(audio && audio.src && !audio.error);
+    const hasAudio = () => audioSourceReady() && audio.readyState > 0;
+    let playing = false, t = 0, last = 0, rafId = 0, pendingSync = false;
 
-    const fmt = (s) => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
+    const fmt = (s) => {
+      const c = Math.max(0, s);
+      return Math.floor(c / 60) + ':' + String(Math.floor(c % 60)).padStart(2, '0');
+    };
+    const playLabel = () => (playing ? 'Pause' : (t >= FILM.duration ? 'Replay' : 'Play'));
+    function cancelLoop() {
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    }
+    function scheduleLoop() {
+      cancelLoop();
+      if (playing) rafId = requestAnimationFrame(loop);
+    }
     function paint() {
+      t = Math.max(0, Math.min(FILM.duration, t));
       FILM.seek(t);
       bar.value = String(Math.round((t / FILM.duration) * 1000));
+      bar.setAttribute('aria-valuetext', fmt(t) + ' of ' + fmt(FILM.duration));
       clock.textContent = fmt(t) + ' / ' + fmt(FILM.duration);
     }
     function loop(now) {
+      rafId = 0;
       if (!playing) return;
       if (hasAudio() && !audio.paused) t = audio.currentTime;
-      else { t += (now - last) / 1000; }
+      else {
+        const dt = Math.max(0, Math.min(0.1, (now - last) / 1000));
+        t += dt;
+      }
       last = now;
       if (t >= FILM.duration) { t = FILM.duration; setPlaying(false); }
       paint();
-      if (playing) requestAnimationFrame(loop);
+      scheduleLoop();
+    }
+    function syncReadyAudio() {
+      if (!hasAudio()) return;
+      pendingSync = false;
+      audio.currentTime = t;
+      if (playing && audio.paused) audio.play().catch(() => {});
     }
     function setPlaying(on) {
       playing = on;
-      btn.textContent = on ? 'Pause' : (t >= FILM.duration ? 'Replay' : 'Play');
+      btn.textContent = playLabel();
       btn.setAttribute('aria-pressed', String(on));
       document.documentElement.classList.toggle('playing', on);
       if (on) {
         if (t >= FILM.duration) t = 0;
-        if (hasAudio()) { audio.currentTime = t; audio.play().catch(() => {}); }
+        if (audioSourceReady()) {
+          if (audio.readyState > 0) audio.currentTime = t;
+          else pendingSync = true;
+          audio.play().catch(() => {});
+        }
         last = performance.now();
-        requestAnimationFrame(loop);
-      } else if (hasAudio()) audio.pause();
+        scheduleLoop();
+      } else {
+        cancelLoop();
+        pendingSync = false;
+        if (audioSourceReady()) audio.pause();
+      }
     }
+    if (audio) {
+      audio.addEventListener('loadedmetadata', () => { if (pendingSync) syncReadyAudio(); });
+      audio.addEventListener('canplay', () => { if (pendingSync) syncReadyAudio(); });
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && playing) last = performance.now();
+    });
     btn.addEventListener('click', () => setPlaying(!playing));
     frame.addEventListener('click', () => setPlaying(!playing));
     bar.addEventListener('input', () => {
       t = (Number(bar.value) / 1000) * FILM.duration;
       if (hasAudio()) audio.currentTime = t;
+      btn.textContent = playLabel();
       paint();
     });
     if (cc) cc.addEventListener('change', () => document.documentElement.classList.toggle('nocc', !cc.checked));

@@ -925,9 +925,13 @@ user's message files is not an environment variable and has no row here: it is t
 **FR-CONFIG-003 (Should).** A notebooks folder MAY hold an optional `.nb.json` whose one
 recognised key, `maxChars` (an integer), sets the line length for every `nb` command run on that
 folder. `nb` SHALL read it once per CLI call from the notebooks directory, after the help and
-version early returns, and hold it as a call-scoped override that `maxChars()` consults before the
-environment; the override SHALL be cleared when the call ends, including when it throws, and
-`process.env` SHALL NOT be written. Precedence is `.nb.json`, then `NB_MAX_CHARS`, then the default
+version early returns (and skipping `nb status` and the place-free commands
+`completion`, `enabled` and `project`), and hold it as a call-scoped override
+that `maxChars()` consults before the environment; the override SHALL be cleared
+when the call ends, including when it throws, and `process.env` SHALL NOT be
+written. Reads SHALL reject directories (`EISDIR`), symlinks (`ELOOP`),
+non-regular files (such as FIFOs or devices) without blocking, and files larger
+than 64 KiB without loading them into memory, warning once and ignoring the file. Precedence is `.nb.json`, then `NB_MAX_CHARS`, then the default
 `200`; an out-of-range value SHALL clamp to 20–2000 exactly as `NB_MAX_CHARS` does. A missing file
 SHALL leave behaviour unchanged and print nothing. A file that is unreadable, not valid JSON, not a
 JSON object, has an unknown key or a non-integer `maxChars` SHALL never block the command: `nb`
@@ -953,7 +957,7 @@ folder: nb doctor reports no lesson-too-long for a 300-char line", "nb.json with
 mark applies; an integer too large to be exact clamps to 2000", "nb.json invalid-JSON warning keeps
 printable non-ASCII text and replaces CR, C1 and bidi controls", "nb.json is not looked for when
 NB_DIR is a file: no settings warning, only the command's own error" and "nb.json maxChars also caps
-the git wrapper's Nb-Session trailer, equal to the usage log's session column".
+the git wrapper's Nb-Session trailer, equal to the usage log's session column", "nb.json refuses symlinks without leaking target contents and refuses oversized files" and "nb.json that is a FIFO does not hang, and place-free commands skip reading it".
 
 <a id="fr-config-004"></a>
 **FR-CONFIG-004 (Should).** Only when `~/.agent-notebook/messages/` exists, or the home folder is not an

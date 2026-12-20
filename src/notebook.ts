@@ -19,7 +19,7 @@
 // Everything here is plain fs over one small file under a mkdir spinlock, so
 // a call is a millisecond and offline.
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, renameSync, rmdirSync, unlinkSync, statSync, lstatSync, openSync, fsyncSync, closeSync, fchmodSync, chmodSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, readSync, writeFileSync, renameSync, rmdirSync, unlinkSync, statSync, lstatSync, openSync, fstatSync, fsyncSync, closeSync, fchmodSync, chmodSync, constants as fsConstants } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -401,25 +401,62 @@ export function notebooksDir(): string {
 /** The one key `.nb.json` recognises. */
 const recognisedNbJsonKeys: readonly string[] = ['maxChars'];
 
+/** Hard cap on `.nb.json` size so an oversized file never OOMs a CLI call. */
+const SETTINGS_MAX_BYTES = 64 * 1024;
+const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+const O_NONBLOCK = fsConstants.O_NONBLOCK ?? 0;
+
 /**
  * Read `<dir>/.nb.json` (RFC 0530). A missing file is silent. Any other problem
- * (unreadable, invalid JSON, not an object, unknown keys, a non-integer
- * `maxChars`) never blocks: the bad part is dropped and ONE warning line is
- * returned for the caller to print. A valid `maxChars` is kept even when other
- * keys are unknown. Range clamping happens at resolve time, like `NB_MAX_CHARS`.
+ * (unreadable, symlink/FIFO/device, oversized, invalid JSON, not an object, unknown
+ * keys, a non-integer `maxChars`) never blocks: the bad part is dropped and ONE
+ * warning line is returned for the caller to print. A valid `maxChars` is kept even
+ * when other keys are unknown. Range clamping happens at resolve time, like `NB_MAX_CHARS`.
  */
 export function readNbJson(dir: string): { maxChars?: number; warning?: string } {
   const path = join(dir, '.nb.json');
   const warn = (problem: string) => ({ warning: `warning: ${path}: ${problem}; ignored` });
   let text: string;
+  let fd: number | undefined;
   try {
+    const st = lstatSync(path);
+    if (st.isDirectory()) return warn('unreadable (EISDIR)');
+    if (st.isSymbolicLink()) return warn('unreadable (ELOOP)');
+    if (!st.isFile()) return warn('unreadable (not a regular file)');
+    fd = openSync(path, fsConstants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    const fst = fstatSync(fd);
+    if (fst.isDirectory()) return warn('unreadable (EISDIR)');
+    if (!fst.isFile()) return warn('unreadable (not a regular file)');
+    if (O_NOFOLLOW === 0) {
+      const again = lstatSync(path);
+      if (again.isSymbolicLink()) return warn('unreadable (ELOOP)');
+      if (!again.isFile()) return warn('unreadable (not a regular file)');
+    }
+    if (fst.size > SETTINGS_MAX_BYTES) return warn(`unreadable (larger than ${SETTINGS_MAX_BYTES} bytes)`);
+    const buf = Buffer.alloc(SETTINGS_MAX_BYTES + 1);
+    let got = 0;
+    while (got < buf.length) {
+      const n = readSync(fd, buf, got, buf.length - got, got);
+      if (n === 0) break;
+      got += n;
+    }
+    if (got > SETTINGS_MAX_BYTES) return warn(`unreadable (larger than ${SETTINGS_MAX_BYTES} bytes)`);
     // Drop one leading UTF-8 byte-order mark: Windows PowerShell 5 writes one, and JSON.parse rejects it.
-    text = readFileSync(path, 'utf8').replace(/^\uFEFF/, '');
+    text = buf.subarray(0, got).toString('utf8').replace(/^\uFEFF/, '');
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     // ENOTDIR: the notebooks path is a file, so there is no folder to hold a settings file; the command's own error says so.
     if (code === 'ENOENT' || code === 'ENOTDIR') return {};
+    if (code === 'ENXIO') return warn('unreadable (not a regular file)');
     return warn(`unreadable (${code ?? 'error'})`);
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // best-effort close on read-only descriptor
+      }
+    }
   }
   let parsed: unknown;
   try {
@@ -1644,9 +1681,11 @@ export function entryId(text: string): string {
 /** A compact "id  text" list of candidate entries, for an actionable selector error. */
 function listHint(items: Entry[], cap = 10): string {
   if (items.length === 0) return '  (none)';
-  const lines = items
-    .slice(0, cap)
-    .map((e) => `  ${entryId(e.text)}  ${e.text.slice(0, 60)}${e.text.length > 60 ? '…' : ''}`);
+  const lines = items.slice(0, cap).map((e) => {
+    const cps = [...e.text];
+    const shown = cps.length > 60 ? `${cps.slice(0, 60).join('')}…` : e.text;
+    return `  ${entryId(e.text)}  ${shown}`;
+  });
   if (items.length > cap) lines.push(`  …(${items.length - cap} more — run \`nb show\`)`);
   return lines.join('\n');
 }

@@ -1,4 +1,4 @@
-import { describe, test, expect, beforeEach, afterEach } from 'vitest';
+import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -76,5 +76,33 @@ describe('nb config recognises the nb retro variables (issue #538)', () => {
     expect(r.status).toBe(0);
     const unrecognized: Array<{ name: string }> = JSON.parse(r.stdout).unrecognized;
     expect(unrecognized.map((u) => u.name)).toEqual(['NB_TOTALLY_UNKNOWN']);
+  });
+});
+
+describe('nb stats performance and signal invariants', () => {
+  test('stats() parses each row timestamp once and preserves vote-reversal and lastUsed semantics', () => {
+    const t1 = at(3 * 3600_000);
+    const t2 = at(2 * 3600_000);
+    const t3 = at(1 * 3600_000);
+    const rows = [
+      `${t1}\tshelfA\tvote\tok\t2ms\ts1\te1\tup`,
+      `${t2}\tshelfA\tvote\tok\t2ms\ts1\te1\tdown`, // same-session reversal: NOT cross-session
+      `${t2}\tshelfA\tvote\tok\t2ms\ts1\te2\tup`,
+      `${t3}\tshelfA\tvote\tok\t2ms\ts2\te2\tdown`, // cross-session reversal: IS flagged
+      `${t1}\tshelfA\tsearch\tok\t2ms\ts2\t\tno-match\t\t\t\tmissing term`,
+      `${t3}\tshelfA\tadd\tok\t2ms\ts2\te3\taccepted`,
+    ];
+    writeFileSync(join(dir, '.nb-usage.log'), rows.join('\n') + '\n', 'utf-8');
+    const spy = vi.spyOn(Date, 'parse');
+    try {
+      const rep = stats(dir, { now, windowMs: 48 * 3600_000 });
+      expect(spy.mock.calls.length).toBe(rows.length);
+      const rev = rep.signals.filter((s) => s.kind === 'vote-reversal');
+      expect(rev.map((s) => s.entry)).toEqual(['e2']);
+      expect(rep.signals.some((s) => s.kind === 'failed-search' && s.entry === 'e3')).toBe(true);
+      expect(rep.perCommand.find((c) => c.command === 'vote')?.lastUsed).toBe(t3);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
