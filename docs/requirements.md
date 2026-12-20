@@ -2763,8 +2763,7 @@ of the cleaned session id>` or `done`; anything else, a file over 128 bytes, a l
 "never" and is never replaced. **Claim:** `projects/` is made with mode 0700, `~/.agent-notebook` and `projects/` SHALL be real folders of
 the user (not links, owned by the user on POSIX), then `.first-start` is created exclusively with mode 0600; any error SHALL mean no note, and a claim that could not be
 written whole is removed. **Confirm:** the first step of `nb retro --session <id>` ([FR-RETRO-001](#fr-retro-001)) turns `pending` for the hash of this session into `done`, and that one call then asks nothing (outcome `deferred`) (an
-exclusive 0600 temporary file and a rename), errors swallowed. **Expiry:** a `pending` claim older than 60 minutes, or dated more than 5 minutes in the future (a clock set back; a claim a moment ahead is another start's, written just after this one read the clock), is renamed aside by a later
-fresh start, and only the process whose rename wins creates the new claim; a file that is not the one it saw is put back.
+exclusive 0600 temporary file and a rename), errors swallowed. **Expiry:** a `pending` claim older than 60 minutes, or dated more than 5 minutes in the future (a clock set back; a claim a moment ahead is another start's, written just after this one read the clock), is replaced atomically under a short-lived exclusive `.first-start.lock` directory (fail-closed if held; reaped only if stale), after re-reading `.first-start` inside the lock so a fresh claim or confirmation is never clobbered. `confirmFirstStart` serializes on the same lock and re-reads `.first-start` before writing `done`.
 
 | From | Event | To |
 |---|---|---|
@@ -2872,7 +2871,7 @@ only when that folder is a real folder of the user (created with mode 0700): `.l
 temporary file and a rename), `.seen-<name>` (an exclusive 0600 create) by `nb place default`, `nb place own|shared` and `nb brief`, and a
 project's EMPTY own folder by `nb place default own` and `nb brief`. `nb brief` never moves a lesson and never writes for a name from
 `NB_PROJECT_SLUG`. Reads of `.layout` are bounded (a regular file of at most 64 bytes, a non-blocking open). Also under `projects/`: `.first-start` by `nb brief --welcome` (an exclusive 0600
-create, after the folder checks of [FR-SETUP-002](#fr-setup-002); the rename aside of an expired claim; a claim that could not be written whole is removed) and by `nb retro` (its confirmation: an exclusive
+create, after the folder checks of [FR-SETUP-002](#fr-setup-002); atomic replacement of an expired claim under `.first-start.lock`; a claim that could not be written whole is removed; stale `.first-start.*.{old,tmp}` leftovers are swept alongside `.layout.*.tmp`) and by `nb retro` (its confirmation under `.first-start.lock`: an exclusive
 0600 temporary file and a rename), read as `.layout` is (a regular file of at most 128 bytes, a non-blocking open). The plugin's adapter reads one file outside nb: the user's Claude Code `settings.json`
 ([FR-HOOKS-001](#fr-hooks-001)), bounded, never passed on, and refused unopened on a network path.
 

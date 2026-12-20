@@ -18,7 +18,7 @@
  *     the file) is retried for about one second;
  *   - `.seen-<name>` is an exclusive create (0600), so exactly one process makes it.
  */
-import { closeSync, constants as fsConstants, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, renameSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmdirSync, unlinkSync, writeSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { isOwnRealDir, projectShelves } from './place-ops.js';
@@ -142,16 +142,24 @@ export async function writeLayout(projectsDir: string, value: Layout): Promise<v
   throw fail(last);
 }
 
-/** A temporary file left by a process that died between its create and its rename: removed once it is this old. */
+/** A temporary or aside file left by a process that died between its create and its rename: removed once it is this old. */
 const STALE_TEMP_MS = 5 * 60_000;
+const STALE_TEMP_RE = /^(?:\.layout\.\d+\.[0-9a-f]{16}\.tmp|\.first-start\.\d+\.[0-9a-f]{16}\.(?:tmp|old))$/;
 
 function sweepStaleTemps(projectsDir: string): void {
   try {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : null;
     for (const n of readdirSync(projectsDir)) {
-      if (!/^\.layout\.\d+\.[0-9a-f]{16}\.tmp$/.test(n)) continue;
+      if (!STALE_TEMP_RE.test(n)) continue;
       const f = join(projectsDir, n);
-      const st = lstatSync(f);
-      if (st.isFile() && Date.now() - st.mtimeMs > STALE_TEMP_MS) removeQuietly(f);
+      try {
+        const st = lstatSync(f);
+        if (st.isFile() && (uid === null || st.uid === uid) && Date.now() - st.mtimeMs > STALE_TEMP_MS) {
+          removeQuietly(f);
+        }
+      } catch {
+        // vanished or unreadable entry; keep sweeping the rest
+      }
     }
   } catch {
     // best effort
@@ -257,47 +265,231 @@ export function readFirstStart(projectsDir: string): FirstStartRead {
   return parseFirstStart(r.text) ?? { state: 'unreadable' };
 }
 
+/** Short-lived exclusive lock directory serializing `.first-start` takeover and confirmation. */
+export const FIRST_START_LOCK_NAME = '.first-start.lock';
+/** Matches `STALE_LOCK_MS.dflt` in `notebook.ts` without widening module boundaries. */
+export const FIRST_START_LOCK_STALE_MS = 10_000;
+const FIRST_START_LOCK_OWNER = 'owner';
+const FIRST_START_LOCK_REAP = 'reap';
+
+function writeAllAndClose(fd: number, data: string): void {
+  let wrote = false;
+  try {
+    writeSync(fd, data);
+    wrote = true;
+  } finally {
+    try {
+      closeSync(fd);
+    } catch (closeErr) {
+      // Never mask a primary write error with a close error.
+      if (wrote) throw closeErr;
+    }
+  }
+}
+
+function writeFirstStartAtomic(projectsDir: string, data: string): boolean {
+  const tmp = join(projectsDir, `.first-start.${process.pid}.${randomBytes(8).toString('hex')}.tmp`);
+  let fd: number;
+  try {
+    fd = openSync(tmp, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
+  } catch {
+    return false;
+  }
+  try {
+    writeAllAndClose(fd, data);
+    renameSync(tmp, firstStartPath(projectsDir));
+    return true;
+  } catch {
+    removeQuietly(tmp);
+    return false;
+  }
+}
+
+function readLockOwner(lock: string): string | null {
+  const r = readSmall(join(lock, FIRST_START_LOCK_OWNER), 128);
+  if (r.state !== 'ok') return null;
+  const text = r.text.trim();
+  return text === '' ? null : text;
+}
+
+function removeFirstStartLockDir(lock: string): void {
+  const owner = join(lock, FIRST_START_LOCK_OWNER);
+  try {
+    if (lstatSync(owner).isFile()) unlinkSync(owner);
+  } catch {
+    // missing or already removed
+  }
+  const reap = join(lock, FIRST_START_LOCK_REAP);
+  try {
+    if (isOwnRealDir(reap)) rmdirSync(reap);
+  } catch {
+    // no stealer mid-flight
+  }
+  rmdirSync(lock);
+}
+
+function releaseFirstStartLock(lock: string, token: string): void {
+  if (!isOwnRealDir(lock)) return;
+  const reap = join(lock, FIRST_START_LOCK_REAP);
+  let haveMutex = false;
+  for (let i = 0; i < 20 && !haveMutex; i++) {
+    try {
+      mkdirSync(reap, { mode: 0o700 });
+      haveMutex = true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') return;
+      if (code !== 'EEXIST') break;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+    }
+  }
+  try {
+    if (!isOwnRealDir(lock) || readLockOwner(lock) !== token) {
+      if (haveMutex && isOwnRealDir(reap)) {
+        try { rmdirSync(reap); } catch { /* gone */ }
+      }
+      return;
+    }
+    removeFirstStartLockDir(lock);
+  } catch {
+    if (haveMutex && isOwnRealDir(reap)) {
+      try { rmdirSync(reap); } catch { /* gone */ }
+    }
+  }
+}
+
+/**
+ * Reap a stale `.first-start.lock` owned by this user, serialized on its `reap`
+ * subdirectory (same owner/reap/identity/mtime protocol as `notebook.ts#stealStale`).
+ * Always uses wall-clock `Date.now()` because lock mtimes come from the OS clock.
+ */
+function stealStaleFirstStartLock(lock: string, staleMs = FIRST_START_LOCK_STALE_MS): boolean {
+  try {
+    if (!isOwnRealDir(lock)) return false;
+    const observed = readLockOwner(lock);
+    const st = lstatSync(lock);
+    const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+    if (!st.isDirectory() || (uid !== null && st.uid !== uid)) return false;
+    if (Date.now() - st.mtimeMs <= staleMs) return false;
+    const reap = join(lock, FIRST_START_LOCK_REAP);
+    try {
+      mkdirSync(reap, { mode: 0o700 });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'EEXIST') return false;
+      try {
+        const rst = lstatSync(reap);
+        if (isOwnRealDir(reap) && Date.now() - rst.mtimeMs > staleMs) rmdirSync(reap);
+      } catch {
+        // gone or raced
+      }
+      return false;
+    }
+    try {
+      if (!isOwnRealDir(lock)) {
+        try { if (isOwnRealDir(reap)) rmdirSync(reap); } catch { /* gone */ }
+        return false;
+      }
+      let stale = false;
+      try {
+        const ost = lstatSync(join(lock, FIRST_START_LOCK_OWNER));
+        stale = ost.isFile() && (uid === null || ost.uid === uid) && Date.now() - ost.mtimeMs > staleMs;
+      } catch (err) {
+        stale = observed === null && (err as NodeJS.ErrnoException)?.code === 'ENOENT';
+      }
+      if (readLockOwner(lock) !== observed || !stale) {
+        try { if (isOwnRealDir(reap)) rmdirSync(reap); } catch { /* gone */ }
+        return false;
+      }
+      removeFirstStartLockDir(lock);
+      return true;
+    } catch {
+      try { if (isOwnRealDir(reap)) rmdirSync(reap); } catch { /* already gone */ }
+      return false;
+    }
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Run `fn` under an exclusive `.first-start.lock` in `projectsDir` (fail-closed if
+ * held; reaps only a stale own real directory). Returns `false` when the lock cannot
+ * be acquired or released cleanly fails open for nothing.
+ */
+function withFirstStartLock(projectsDir: string, fn: () => boolean): boolean {
+  const lock = join(projectsDir, FIRST_START_LOCK_NAME);
+  const token = `${process.pid}.${randomBytes(8).toString('hex')}`;
+  let acquired = false;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      mkdirSync(lock, { mode: 0o700 });
+      acquired = true;
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') return false;
+      if (attempt === 0 && stealStaleFirstStartLock(lock)) continue;
+      return false;
+    }
+  }
+  if (!acquired) return false;
+  const ownerFile = join(lock, FIRST_START_LOCK_OWNER);
+  let ownerCreated = false;
+  try {
+    const fd = openSync(ownerFile, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
+    ownerCreated = true;
+    writeAllAndClose(fd, token);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      if (ownerCreated) {
+        try { unlinkSync(ownerFile); } catch { /* gone */ }
+      }
+      try { rmdirSync(lock); } catch { /* gone or not ours */ }
+    }
+    return false;
+  }
+  try {
+    return fn();
+  } finally {
+    releaseFirstStartLock(lock, token);
+  }
+}
+
 /**
  * Claim the first start for a chat: make `projects/` (mode 0700), check it and
  * `~/.agent-notebook` are real folders of this user, then create `.first-start` exclusively
  * (0600) holding `pending <now> <hash>`. `takeoverRaw` is the text of an expired `pending`
- * claim the caller saw: it is first renamed aside, and only the process whose rename wins
- * goes on; a file that is not the one seen (a fresh claim made in between) is put back.
- * `true` only for the one process that made the file. Any error: `false` (no note), and a
- * claim that could not be written whole is removed, so the first start is still due.
+ * claim the caller saw: under `.first-start.lock`, `.first-start` is re-read and, if it
+ * still matches `takeoverRaw`, replaced atomically via an exclusive 0600 temporary file
+ * and rename (no ENOENT window). `true` only for the one process that made the claim.
+ * Any error: `false` (no note), and a claim that could not be written whole is removed,
+ * so the first start is still due.
  */
 export function claimFirstStart(projectsDir: string, cleanedSession: string, nowMs: number, takeoverRaw: string | null = null): boolean {
   try {
+    const file = firstStartPath(projectsDir);
+    if (takeoverRaw !== null) {
+      if (!isOwnRealDir(dirname(projectsDir)) || !isOwnRealDir(projectsDir)) return false;
+      return withFirstStartLock(projectsDir, () => {
+        if (!isOwnRealDir(dirname(projectsDir)) || !isOwnRealDir(projectsDir)) return false;
+        const current = readSmall(file, FIRST_START_MAX_BYTES);
+        if (current.state !== 'ok' || current.text !== takeoverRaw) return false;
+        sweepStaleTemps(projectsDir);
+        return writeFirstStartAtomic(projectsDir, formatPending(nowMs, sessionHash(cleanedSession)));
+      });
+    }
     // `~/.agent-notebook` that is already there must be a real folder of this user BEFORE anything is made inside it:
     // a link would otherwise receive `projects/`.
     if (exists(dirname(projectsDir)) && !isOwnRealDir(dirname(projectsDir))) return false;
     mkdirSync(projectsDir, { recursive: true, mode: 0o700 });
     if (!isOwnRealDir(dirname(projectsDir)) || !isOwnRealDir(projectsDir)) return false;
-    const file = firstStartPath(projectsDir);
-    if (takeoverRaw !== null) {
-      const aside = `${file}.${process.pid}.${randomBytes(8).toString('hex')}.old`;
-      renameSync(file, aside);
-      const moved = readSmall(aside, FIRST_START_MAX_BYTES);
-      if (moved.state !== 'ok' || moved.text !== takeoverRaw) {
-        try {
-          linkSync(aside, file);
-        } catch {
-          // another claim was made meanwhile: it stands
-        }
-        removeQuietly(aside);
-        return false;
-      }
-      removeQuietly(aside);
-    }
     const fd = openSync(file, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
     try {
-      writeSync(fd, formatPending(nowMs, sessionHash(cleanedSession)));
+      writeAllAndClose(fd, formatPending(nowMs, sessionHash(cleanedSession)));
     } catch {
-      closeSync(fd);
       removeQuietly(file);
       return false;
     }
-    closeSync(fd);
     return true;
   } catch {
     return false;
@@ -305,25 +497,23 @@ export function claimFirstStart(projectsDir: string, cleanedSession: string, now
 }
 
 /**
- * Confirm the claim: `pending … <hash of this session>` becomes `done` (an exclusive 0600
- * temporary file and a rename). Another session's claim, `done`, no file, an unreadable
- * file and every error leave the file as it was. Never throws.
+ * Confirm the claim: `pending … <hash of this session>` becomes `done` under
+ * `.first-start.lock`, after re-reading `.first-start` inside the lock (an exclusive
+ * 0600 temporary file and a rename). Another session's claim, `done`, no file, an
+ * unreadable file, a held lock, and every error leave the file as it was. Never throws.
  */
 export function confirmFirstStart(projectsDir: string, cleanedSession: string): boolean {
   if (cleanedSession === '') return false;
   try {
-    const r = readFirstStart(projectsDir);
-    if (r.state !== 'pending' || r.hash !== sessionHash(cleanedSession)) return false;
-    const tmp = join(projectsDir, `.first-start.${process.pid}.${randomBytes(8).toString('hex')}.tmp`);
-    const fd = openSync(tmp, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600);
-    try {
-      writeSync(fd, FIRST_START_DONE);
-      closeSync(fd);
-      renameSync(tmp, firstStartPath(projectsDir));
-      return true;
-    } catch {
-      removeQuietly(tmp);
-    }
+    const hash = sessionHash(cleanedSession);
+    const pre = readFirstStart(projectsDir);
+    if (pre.state !== 'pending' || pre.hash !== hash) return false;
+    return withFirstStartLock(projectsDir, () => {
+      const r = readFirstStart(projectsDir);
+      if (r.state !== 'pending' || r.hash !== hash) return false;
+      sweepStaleTemps(projectsDir);
+      return writeFirstStartAtomic(projectsDir, FIRST_START_DONE);
+    });
   } catch {
     // The question may be asked once more; nothing else is lost.
   }
