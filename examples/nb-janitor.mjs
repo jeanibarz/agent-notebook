@@ -54,7 +54,7 @@
 //
 // PORTABILITY: pure Node, zero dependencies; git is optional (section 4 degrades).
 
-import { readdirSync, readFileSync, existsSync, lstatSync, statSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { execFileSync } from 'node:child_process';
@@ -158,10 +158,15 @@ function readNotebooks(dir) {
   try {
     // A stray `review copy.md` (issue #369), a 129-character name or `con.md` is not a shelf.
     files = readdirSync(dir).filter((f) => f.endsWith('.md') && isShelfName(f.slice(0, -3)));
-  } catch {
-    return [];
+  } catch (e) {
+    const code = e?.code;
+    if (code === 'ENOENT') return { notebooks: [], skipped: [] };
+    process.stderr.write(`nb-janitor: cannot read ${dir} (${code ?? 'error'})\n`);
+    process.exit(1);
   }
-  return files.map((f) => {
+  const notebooks = [];
+  const skipped = [];
+  for (const f of files) {
     const shelf = f.slice(0, -3);
     let lessons = [];
     let described = false; // has an explicit `# desc:` trigger line (vs an auto-fallback)
@@ -192,11 +197,15 @@ function readNotebooks(dir) {
         const clean = text.replace(CONTROL_CHARS_RE, '').replace(/\s+/g, ' ').trim();
         if (clean !== '') lessons.push({ score, text: clean, marker: CONFLICT_MARKER_RE.test(l) });
       }
-    } catch {
-      /* unreadable → report as empty rather than crash the whole scan */
+    } catch (e) {
+      // Keep unreadable shelves out of `notebooks` so they are never reported as
+      // undescribed (section 7) or silently treated as empty; surface them instead.
+      skipped.push({ shelf, code: e?.code ?? 'error' });
+      continue;
     }
-    return { shelf, lessons, described };
-  });
+    notebooks.push({ shelf, lessons, described });
+  }
+  return { notebooks, skipped };
 }
 
 // ---- lexical similarity (the paraphrase-duplicate detector) ---------------
@@ -223,70 +232,172 @@ function jaccard(a, b) {
   return inter / (a.size + b.size - inter);
 }
 
-// shelf-name similarity (normalized edit-distance), for typo/fragmentation detect
-function editSim(a, b) {
+// shelf-name similarity (normalized edit-distance), for typo/fragmentation detect.
+// Uses a 1D rolling row and short-circuits when length difference alone drops below `minSim`.
+function editSim(a, b, minSim = 0) {
   const m = a.length;
   const n = b.length;
   if (m === 0 || n === 0) return 0;
-  const d = Array.from({ length: m + 1 }, (_, i) => [i, ...Array(n).fill(0)]);
-  for (let j = 0; j <= n; j++) d[0][j] = j;
-  for (let i = 1; i <= m; i++)
-    for (let j = 1; j <= n; j++)
-      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
-  return 1 - d[m][n] / Math.max(m, n);
+  const maxLen = Math.max(m, n);
+  if (minSim > 0 && 1 - Math.abs(m - n) / maxLen < minSim) return 0;
+  let prev = Array.from({ length: n + 1 }, (_, j) => j);
+  let cur = new Array(n + 1);
+  for (let i = 1; i <= m; i++) {
+    cur[0] = i;
+    const ch = a.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j++) {
+      const cost = ch === b.charCodeAt(j - 1) ? 0 : 1;
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+    }
+    const tmp = prev;
+    prev = cur;
+    cur = tmp;
+  }
+  return 1 - prev[n] / maxLen;
 }
 
 // ---- usage log ------------------------------------------------------------
 // The ring is two files since issue #576: `.nb-usage.log` and its older generation
-// `.nb-usage.log.1`. Read both, older first, so the ring-at-capacity guard (#275)
-// still fires after a rotation; read only plain files (a FIFO or a link is skipped, as
-// nb skips it), the live file first so a rotation between the two reads cannot hide
-// the generation it just renamed (at worst it is read twice); keep the newest
-// USAGE_RING rows, as nb does.
-function readUsageText(file) {
+// `.nb-usage.log.1`. Mirror `src/usage.ts` `parseUsage`: open with O_NOFOLLOW | O_NONBLOCK,
+// verify fstat(fd).isFile(), read only the tail within the byte budget, open live first
+// and skip `.1` when its bigint (ino, dev) matches live (rotation between the two opens),
+// parse each generation separately, and keep the newest USAGE_RING rows.
+const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+const O_NONBLOCK = fsConstants.O_NONBLOCK ?? 0;
+const USAGE_BYTE_BUDGET = Math.min(64 * 1024 * 1024, Math.max(1024 * 1024, USAGE_RING * 1024));
+
+function openUsageForRead(file) {
+  let fd;
   try {
-    return lstatSync(file).isFile() ? readFileSync(file, 'utf-8') : '';
-  } catch {
-    return '';
+    const st = lstatSync(file);
+    if (st.isSymbolicLink()) return { fd: null, warning: `nb-janitor: skipped ${file} (ELOOP)` };
+    if (!st.isFile()) return { fd: null, warning: `nb-janitor: skipped ${file} (not a regular file)` };
+    fd = openSync(file, fsConstants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (!fstatSync(fd).isFile()) {
+      closeSync(fd);
+      return { fd: null, warning: `nb-janitor: skipped ${file} (not a regular file)` };
+    }
+    if (O_NOFOLLOW === 0) {
+      try {
+        const again = lstatSync(file);
+        if (!again.isFile()) {
+          closeSync(fd);
+          return { fd: null, warning: `nb-janitor: skipped ${file} (not a regular file)` };
+        }
+      } catch (e) {
+        if (e?.code !== 'ENOENT') {
+          closeSync(fd);
+          return { fd: null, warning: `nb-janitor: cannot read ${file} (${e?.code ?? 'error'})` };
+        }
+      }
+    }
+    return { fd, warning: null };
+  } catch (e) {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+    const code = e?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { fd: null, warning: null };
+    if (code === 'ELOOP' || code === 'ENXIO' || code === 'EISDIR') {
+      return { fd: null, warning: `nb-janitor: skipped ${file} (${code})` };
+    }
+    return { fd: null, warning: `nb-janitor: cannot read ${file} (${code ?? 'error'})` };
   }
 }
 
-function readUsage(dir) {
-  const live = readUsageText(join(dir, '.nb-usage.log'));
-  const prev = readUsageText(join(dir, '.nb-usage.log.1'));
-  const rows = [];
-  try {
-    for (const line of `${prev}\n${live}`.split('\n')) {
-      if (line.trim() === '') continue;
-      // columns: ts, shelf, command, status, ms, session, entry-ids, outcome, collided, evicted, …
-      const [ts, shelf, command, status, , session = '', entries = '', outcome = '', , evicted = ''] = line.split('\t');
-      if (!ts || !command) continue;
-      rows.push({
-        ts,
-        t: Date.parse(ts),
-        shelf: shelf ?? '',
-        command,
-        session,
-        ok: status === 'ok',
-        entries: entries.split(',').filter((e) => e !== ''),
-        outcome,
-        // `evicted` is a comma list of `<id>:<score>` pairs (a lowered NB_MAX_LINES
-        // evicts many at once, #306); a `+<n>` token is the overflow count and
-        // carries no id. Keep every pair (#403).
-        evicted: evicted
-          .split(',')
-          .filter((p) => p !== '' && !p.startsWith('+'))
-          .map((p) => {
-            const [id = '', score] = p.split(':');
-            return { id, score: Number(score ?? 0) };
-          })
-          .filter((p) => p.id !== ''),
-      });
-    }
-  } catch {
-    /* ignore */
+function readTail(fd, maxBytes) {
+  const size = fstatSync(fd).size;
+  const len = Math.min(size, Math.max(0, Math.floor(maxBytes)));
+  if (len <= 0) return '';
+  const start = size - len;
+  const buf = Buffer.alloc(len);
+  let got = 0;
+  while (got < len) {
+    const n = readSync(fd, buf, got, len - got, start + got);
+    if (n === 0) break;
+    got += n;
   }
-  return rows.length > USAGE_RING ? rows.slice(rows.length - USAGE_RING) : rows;
+  const text = buf.subarray(0, got).toString('utf-8');
+  if (start === 0) return text;
+  const nl = text.indexOf('\n');
+  return nl === -1 ? '' : text.slice(nl + 1);
+}
+
+function parseUsageLines(text) {
+  const rows = [];
+  if (text === '') return rows;
+  for (const line of text.split('\n')) {
+    if (line.trim() === '') continue;
+    // columns: ts, shelf, command, status, ms, session, entry-ids, outcome, collided, evicted, …
+    const [ts, shelf, command, status, , session = '', entries = '', outcome = '', , evicted = ''] = line.split('\t');
+    if (!ts || !command) continue;
+    rows.push({
+      ts,
+      t: Date.parse(ts),
+      shelf: shelf ?? '',
+      command,
+      session,
+      ok: status === 'ok',
+      entries: entries.split(',').filter((e) => e !== ''),
+      outcome,
+      // `evicted` is a comma list of `<id>:<score>` pairs (a lowered NB_MAX_LINES
+      // evicts many at once, #306); a `+<n>` token is the overflow count and
+      // carries no id. Keep every pair (#403).
+      evicted: evicted
+        .split(',')
+        .filter((p) => p !== '' && !p.startsWith('+'))
+        .map((p) => {
+          const [id = '', score] = p.split(':');
+          return { id, score: Number(score ?? 0) };
+        })
+        .filter((p) => p.id !== ''),
+    });
+  }
+  return rows;
+}
+
+function readUsage(dir) {
+  const warnings = [];
+  const liveOpen = openUsageForRead(join(dir, '.nb-usage.log'));
+  if (liveOpen.warning) warnings.push(liveOpen.warning);
+  const prevOpen = openUsageForRead(join(dir, '.nb-usage.log.1'));
+  if (prevOpen.warning) warnings.push(prevOpen.warning);
+  const live = liveOpen.fd;
+  const prev = prevOpen.fd;
+  try {
+    let liveText = '';
+    let used = 0;
+    if (live !== null) {
+      try {
+        liveText = readTail(live, USAGE_BYTE_BUDGET);
+        used = Buffer.byteLength(liveText);
+      } catch (e) {
+        warnings.push(`nb-janitor: cannot read ${join(dir, '.nb-usage.log')} (${e?.code ?? 'error'})`);
+      }
+    }
+    const liveRows = parseUsageLines(liveText);
+    let prevRows = [];
+    if (prev !== null && liveRows.length < USAGE_RING && used < USAGE_BYTE_BUDGET) {
+      try {
+        const a = live === null ? null : fstatSync(live, { bigint: true });
+        const b = fstatSync(prev, { bigint: true });
+        if (a === null || a.ino !== b.ino || a.dev !== b.dev) {
+          prevRows = parseUsageLines(readTail(prev, USAGE_BYTE_BUDGET - used));
+        }
+      } catch (e) {
+        warnings.push(`nb-janitor: cannot read ${join(dir, '.nb-usage.log.1')} (${e?.code ?? 'error'})`);
+      }
+    }
+    const rows = prevRows.length === 0 ? liveRows : prevRows.concat(liveRows);
+    return { rows: rows.length > USAGE_RING ? rows.slice(rows.length - USAGE_RING) : rows, warnings };
+  } finally {
+    if (live !== null) {
+      try { closeSync(live); } catch { /* ignore */ }
+    }
+    if (prev !== null) {
+      try { closeSync(prev); } catch { /* ignore */ }
+    }
+  }
 }
 
 // ---- git history (optional) ----------------------------------------------
@@ -323,8 +434,10 @@ function gitHistory(dir, days) {
 }
 
 // ---------------------------------------------------------------------------
-const notebooks = readNotebooks(NB_DIR);
-const usage = readUsage(NB_DIR);
+const { notebooks, skipped: skippedShelves } = readNotebooks(NB_DIR);
+const { rows: usage, warnings: usageWarnings } = readUsage(NB_DIR);
+for (const s of skippedShelves) process.stderr.write(`nb-janitor: skipped unreadable shelf ${s.shelf} (${s.code})\n`);
+for (const w of usageWarnings) process.stderr.write(`${w}\n`);
 const history = gitHistory(NB_DIR, DAYS);
 const now = Date.now();
 
@@ -360,20 +473,22 @@ const usageWindow = {
 //    evicted is added again (agents had to relearn it).
 const LOSS_MIN = 2; // one loss is ordinary churn; repeated losses are the signal
 const fullShelves = notebooks.filter((nb) => nb.lessons.length >= MAX_LINES).map((nb) => nb.shelf);
-const lossByShelf = {};
-const evictedBefore = {}; // shelf → ids evicted earlier in the log
+const lossByShelf = new Map();
+const evictedBefore = new Map(); // shelf → ids evicted earlier in the log
 for (const r of usage) {
   if (r.command !== 'add') continue;
   const inWindow = now - r.t <= DAYS * 86400000;
-  const seen = (evictedBefore[r.shelf] ??= new Set());
-  const loss = (lossByShelf[r.shelf] ??= { shelf: r.shelf, stillVoted: 0, relearned: 0 });
+  let seen = evictedBefore.get(r.shelf);
+  if (!seen) { seen = new Set(); evictedBefore.set(r.shelf, seen); }
+  let loss = lossByShelf.get(r.shelf);
+  if (!loss) { loss = { shelf: r.shelf, stillVoted: 0, relearned: 0 }; lossByShelf.set(r.shelf, loss); }
   if (inWindow && r.outcome === 'accepted' && r.entries.some((id) => seen.has(id))) loss.relearned++;
   for (const ev of r.evicted) {
     if (inWindow && ev.score > 1) loss.stillVoted++;
     seen.add(ev.id);
   }
 }
-const lostLessons = Object.values(lossByShelf)
+const lostLessons = [...lossByShelf.values()]
   .filter((l) => l.stillVoted + l.relearned >= LOSS_MIN)
   .sort((a, b) => b.stillVoted + b.relearned - (a.stillVoted + a.relearned));
 
@@ -392,16 +507,23 @@ const splitShelf = (name) => {
 };
 const dotStem = (role) => (role.includes('.') ? role.slice(0, role.indexOf('.')) : null);
 const shelfDups = [];
-const shelves = notebooks.map((n) => n.shelf);
-for (let i = 0; i < shelves.length; i++)
-  for (let j = i + 1; j < shelves.length; j++) {
-    const a = splitShelf(shelves[i]);
-    const b = splitShelf(shelves[j]);
-    if (a.scope !== b.scope) continue; // different project scope → intentionally separate
-    if (dotStem(a.role) !== null && dotStem(a.role) === dotStem(b.role)) continue; // shared `.`-namespace stem → intentional siblings
-    const sim = editSim(a.role, b.role);
-    if (sim >= 0.8) shelfDups.push({ a: shelves[i], b: shelves[j], sim: Number(sim.toFixed(2)) });
-  }
+const byScope = new Map(); // scope → [{ shelf, role, stem }]
+for (const n of notebooks) {
+  const { role, scope } = splitShelf(n.shelf);
+  let bucket = byScope.get(scope);
+  if (!bucket) { bucket = []; byScope.set(scope, bucket); }
+  bucket.push({ shelf: n.shelf, role, stem: dotStem(role) });
+}
+for (const members of byScope.values()) {
+  for (let i = 0; i < members.length; i++)
+    for (let j = i + 1; j < members.length; j++) {
+      const a = members[i];
+      const b = members[j];
+      if (a.stem !== null && a.stem === b.stem) continue; // shared `.`-namespace stem → intentional siblings
+      const sim = editSim(a.role, b.role, 0.8);
+      if (sim >= 0.8) shelfDups.push({ a: a.shelf, b: b.shelf, sim: Number(sim.toFixed(2)) });
+    }
+}
 shelfDups.sort((x, y) => y.sim - x.sim);
 
 // 2b) slug drift: one base name under two `@slug`s, where the shorter slug is the
@@ -484,8 +606,8 @@ lessonDups.sort((x, y) => y.sim - x.sim);
 // 4) volume over time & silence
 let volume = null;
 if (Array.isArray(history)) {
-  const byDay = {};
-  const byCmd = {};
+  const byDay = Object.create(null);
+  const byCmd = Object.create(null);
   for (const c of history) {
     byDay[c.day] = (byDay[c.day] ?? 0) + 1;
     if (c.cmd) byCmd[c.cmd] = (byCmd[c.cmd] ?? 0) + 1;
@@ -494,11 +616,11 @@ if (Array.isArray(history)) {
 }
 // silence: a shelf with lessons but no usage-log activity in the window
 const SILENT_DAYS = DAYS;
-const lastUse = {};
-for (const r of usage) lastUse[r.shelf] = Math.max(lastUse[r.shelf] ?? 0, r.t || 0);
+const lastUse = new Map();
+for (const r of usage) lastUse.set(r.shelf, Math.max(lastUse.get(r.shelf) ?? 0, r.t || 0));
 const silentShelves = notebooks
   .filter((nb) => nb.lessons.length > 0)
-  .map((nb) => ({ shelf: nb.shelf, lastUse: lastUse[nb.shelf] ?? 0 }))
+  .map((nb) => ({ shelf: nb.shelf, lastUse: lastUse.get(nb.shelf) ?? 0 }))
   .filter((r) => now - r.lastUse > SILENT_DAYS * 86400000)
   .map((r) => ({ shelf: r.shelf, role: r.shelf, daysQuiet: r.lastUse ? Math.round((now - r.lastUse) / 86400000) : null }));
 
@@ -517,18 +639,20 @@ const silentShelves = notebooks
 const COACCESS_MIN_SUPPORT = 2; // a single shared session is coincidence, not a pattern
 const COACCESS_MIN_RATIO = 0.8; // "almost always opened together"
 const COACCESS_MAX_ROWS = 25; // cap each list like section 3
-const sessionShelves = {}; // session → Set of shelves `show`n in it (non-blank sessions only)
+const sessionShelves = new Map(); // session → Set of shelves `show`n in it (non-blank sessions only)
 for (const r of usage) {
   if (r.command !== 'show' || r.session === '' || r.shelf === '') continue;
-  (sessionShelves[r.session] ??= new Set()).add(r.shelf);
+  let set = sessionShelves.get(r.session);
+  if (!set) { set = new Set(); sessionShelves.set(r.session, set); }
+  set.add(r.shelf);
 }
-const showsByShelf = {}; // shelf → # distinct non-blank sessions it was shown in
+const showsByShelf = new Map(); // shelf → # distinct non-blank sessions it was shown in
 const coCount = new Map(); // "a\tb" (a<b) → # sessions showing both
 let coAccessSessions = 0; // # non-blank sessions that showed ≥1 shelf
-for (const shelves of Object.values(sessionShelves)) {
+for (const shelves of sessionShelves.values()) {
   const list = [...shelves].sort(); // a created set always holds ≥1 shelf
   coAccessSessions++;
-  for (const s of list) showsByShelf[s] = (showsByShelf[s] ?? 0) + 1;
+  for (const s of list) showsByShelf.set(s, (showsByShelf.get(s) ?? 0) + 1);
   for (let i = 0; i < list.length; i++)
     for (let j = i + 1; j < list.length; j++) {
       const key = `${list[i]}\t${list[j]}`;
@@ -552,9 +676,9 @@ const coPairKind = (a, b) => {
   if (sa.scope !== sb.scope) return 'panel'; // different project scope → different jobs
   const sharedDotStem = dotStem(sa.role) !== null && dotStem(sa.role) === dotStem(sb.role);
   if (sharedDotStem) return 'panel'; // intentional `.`-namespace siblings (mirrors §2's `continue`)
-  return editSim(sa.role, sb.role) >= 0.8 ? 'fragment' : 'panel';
+  return editSim(sa.role, sb.role, 0.8) >= 0.8 ? 'fragment' : 'panel';
 };
-const shelvesShown = Object.keys(showsByShelf);
+const shelvesShown = [...showsByShelf.keys()];
 const coAccessComputed = shelvesShown.length > 0;
 const coPaired = new Set(); // shelves that co-occur with ≥1 other (any count)
 const highPairs = [];
@@ -562,7 +686,7 @@ for (const [key, co] of coCount) {
   const [a, b] = key.split('\t');
   coPaired.add(a);
   coPaired.add(b);
-  const support = Math.min(showsByShelf[a], showsByShelf[b]); // ≥1: a paired shelf was shown
+  const support = Math.min(showsByShelf.get(a), showsByShelf.get(b)); // ≥1: a paired shelf was shown
   const ratio = co / support;
   if (co >= COACCESS_MIN_SUPPORT && ratio >= COACCESS_MIN_RATIO)
     highPairs.push({ a, b, co, support, ratio: Number(ratio.toFixed(2)), kind: coPairKind(a, b) });
@@ -579,7 +703,7 @@ const isolated =
   shelvesShown.length >= 2
     ? shelvesShown
         .filter((s) => !coPaired.has(s))
-        .map((s) => ({ shelf: s, shows: showsByShelf[s] }))
+        .map((s) => ({ shelf: s, shows: showsByShelf.get(s) }))
         .sort((x, y) => y.shows - x.shows)
     : [];
 const coAccess = {
@@ -626,7 +750,7 @@ const curation = { windowUpvotes: upvotes, windowDownvotes: downvotes, floorScor
 //    top lesson) is the likeliest over-promiser. Rank undescribed shelves by that
 //    count so the noisiest get a real trigger first. Needs NB_SESSION (same gate
 //    as co-access): the unit is the (session, shelf) pair.
-const bwuByShelf = {};
+const bwuByShelf = new Map();
 {
   const seen = new Map(); // session\tshelf → { shown, voted }
   for (const r of usage) {
@@ -644,13 +768,13 @@ const bwuByShelf = {};
   for (const [k, v] of seen) {
     if (!v.shown || v.voted) continue;
     const shelf = k.split('\t')[1];
-    bwuByShelf[shelf] = (bwuByShelf[shelf] ?? 0) + 1;
+    bwuByShelf.set(shelf, (bwuByShelf.get(shelf) ?? 0) + 1);
   }
 }
 const undescribedComputed = usage.some((r) => r.session !== '');
 const undescribedShelves = notebooks
   .filter((n) => !n.described)
-  .map((n) => ({ shelf: n.shelf, browseWithoutUse: bwuByShelf[n.shelf] ?? 0 }))
+  .map((n) => ({ shelf: n.shelf, browseWithoutUse: bwuByShelf.get(n.shelf) ?? 0 }))
   .sort((a, b) => b.browseWithoutUse - a.browseWithoutUse || a.shelf.localeCompare(b.shelf));
 const undescribed = { computed: undescribedComputed, shelves: undescribedShelves };
 
@@ -666,11 +790,23 @@ const undescribed = { computed: undescribedComputed, shelves: undescribedShelves
 //    holds the lesson, only the `rm`s remain. (`duplicate` is a `nb merge` reason
 //    code, not an `rm` one, so the rm carries it as `--note`.)
 const conflictedShelves = new Set(notebooks.filter((n) => n.lessons.some((e) => e.marker)).map((n) => n.shelf));
+const lowerShelfCounts = new Map();
+for (const n of notebooks) {
+  const low = n.shelf.toLowerCase();
+  lowerShelfCounts.set(low, (lowerShelfCounts.get(low) ?? 0) + 1);
+}
 const crossShelfDups = [];
 for (const base of sortedBases) {
   // The `@` shelves of this base, plus the bare `<base>` shelf when it exists: a copy already in the
   // shared shelf counts as a holder too (then only the `@` copies are left to drop).
-  const holderShelves = [...scopedByBase.get(base).map((m) => m.shelf), ...(shelfKeys.has(base) ? [base] : [])];
+  const hasBase = shelfKeys.has(base);
+  const baseLowerCount = lowerShelfCounts.get(base.toLowerCase()) ?? 0;
+  const baseBlocked = conflictedShelves.has(base)
+    ? 'conflict'
+    : baseLowerCount > (hasBase ? 1 : 0)
+      ? 'case-variant'
+      : null;
+  const holderShelves = [...scopedByBase.get(base).map((m) => m.shelf), ...(hasBase ? [base] : [])];
   const holders = new Map(); // dedupKey → [{ shelf, id, score, text }]
   for (const shelf of holderShelves)
     for (const [key, v] of shelfKeys.get(shelf)) {
@@ -687,13 +823,7 @@ for (const base of sortedBases) {
     // another shelf differs from it only by case (#337). Then no command is printed: dropping the copies
     // without the move would lose the lesson, and the move would only be refused. (Not needed when the
     // shared shelf already holds the lesson: there is no move, only removals from the `@` shelves.)
-    const blocked = sharedHolds
-      ? null
-      : conflictedShelves.has(base)
-        ? 'conflict'
-        : notebooks.some((n) => n.shelf !== base && n.shelf.toLowerCase() === base.toLowerCase())
-          ? 'case-variant'
-          : null;
+    const blocked = sharedHolds ? null : baseBlocked;
     crossShelfDups.push({
       base,
       key,
@@ -735,17 +865,20 @@ const report = {
   crossShelfDups,
   usageRows: usage.length,
   usageWindow,
+  ...(skippedShelves.length > 0 ? { skipped: skippedShelves } : {}),
 };
+
+// A reader that closes early (`| head`) is not an error in either JSON or human mode:
+// exit 0 as before (nb's own CLI treats EPIPE the same way).
+process.stdout.on('error', (e) => {
+  if (e.code === 'EPIPE') process.exit(0);
+  throw e;
+});
 
 if (JSON_OUT) {
   // Wait for the write to drain before exiting: a pipe write is asynchronous on macOS (and Windows), so an
   // immediate process.exit() cut a report larger than the first pipe chunk (8 KB) off mid-string and the
   // consumer's JSON.parse failed.
-  // A reader that closes early (`| head`) is not an error here: exit 0 as before (nb's own CLI treats EPIPE the same way).
-  process.stdout.on('error', (e) => {
-    if (e.code === 'EPIPE') process.exit(0);
-    throw e;
-  });
   await new Promise((resolve) => process.stdout.write(JSON.stringify(report, null, 2) + '\n', resolve));
   process.exit(0);
 }
@@ -754,6 +887,12 @@ if (JSON_OUT) {
 const out = [];
 const H = (s) => out.push('', `── ${s} ` + '─'.repeat(Math.max(0, 60 - s.length)));
 out.push(`nb-janitor — ${report.notebooks} notebooks, ${report.totalLessons} lessons in ${NB_DIR}`);
+if (skippedShelves.length > 0)
+  out.push(
+    `  ⚠️  skipped ${skippedShelves.length} unreadable shelf(s): ` +
+      skippedShelves.map((s) => `${s.shelf} (${s.code})`).join(', ') +
+      ' — excluded from counts and checks.',
+  );
 if (usageWindowBlind)
   out.push(
     `  ⚠️  usage log retains only the last ${usageCoverageDays >= 1 ? `${usageCoverageDays}d` : 'under a day'} of activity ` +

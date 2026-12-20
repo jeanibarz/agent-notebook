@@ -9,6 +9,17 @@ versions are listed plainly.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`.nb.json` is now read bounded and non-blocking (64 KiB cap, regular files only), and skipped by `enabled`, `project` and `completion`.** A symlink, FIFO, device or oversized `.nb.json` warns once on stderr and is ignored instead of hanging or leaking file contents, matching the usage log's safety rules; directories still warn with `EISDIR`.
+- **`nb status` now reports `broken_log` instead of `not_seen` when the notebooks folder is unwritable and `.nb-usage.log` does not exist yet.**
+- **`nb brief` validates its flags and operands before applying `.layout = own`**, so malformed invocations (`--bogus`, duplicate flags, extra operands) exit 1 without creating a project folder or `.seen-*` marker.
+- **`nb brief` trims over-budget flat and layered indexes in O(N log N) / O(N)** instead of re-rendering once per dropped row, and truncates layered descriptions by code points before escaping so emoji surrogate pairs and `\uXXXX` sequences are never split mid-token.
+- **`nb list`, `nb search` and selector-error candidate hints truncate by code points** instead of UTF-16 code units, preserving emoji that straddle column limits.
+- **`nb stats` parses each usage-row timestamp once per call**, checks cross-session vote reversals in O(1), and scans for each command's latest timestamp linearly instead of sorting.
+- **`examples/nb-janitor.mjs`** now reads `.nb-usage.log` and `.nb-usage.log.1` with `O_NOFOLLOW | O_NONBLOCK`, a tail byte budget and `(ino, dev)` deduplication (preventing FIFO hangs, unbounded memory spikes and rotation double-counting), uses `Map` / `Object.create(null)` so shelf or session names like `constructor` or `__proto__` no longer crash or corrupt counts, fails loudly on unreadable store directories, skips unreadable shelves instead of reporting them as undescribed, handles `EPIPE` in human output as well as `--json`, and speeds up near-duplicate shelf and cross-shelf case-variant checks.
+- **`docs/visual-explainer.html` and `media/launch-video/player.js`**: add a `@media print` reset so unrevealed sections do not print blank, and fix launch-video playback (a `booted` TDZ crash when loaded after `DOMContentLoaded`, `requestAnimationFrame` deduplication, negative-clock and background-tab clamping, `audio.play()` before `readyState > 0`, `Replay`→`Play` label reset on scrub, and `aria-valuetext` on the scrubber).
+
 ## [0.13.0] - 2026-12-12
 
 **TL;DR.** The first stable release of epic #537: setting up agent-notebook in Claude Code takes one command and one question. It contains everything in the three betas below, plus the two entries of this section.

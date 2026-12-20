@@ -865,6 +865,9 @@ export async function runNbCli(
     return 0;
   }
 
+  const termIdx = argv.findIndex((a, i) => a === '--' && i < argv.length - 1);
+  const head = termIdx === -1 ? argv : argv.slice(0, termIdx);
+  const operands = termIdx === -1 ? [] : argv.slice(termIdx + 1);
   // The shared notebook: `NB_DIR`, or the default folder. It also holds the
   // retrospective's once-per-session marker, whatever the place (issue #548).
   const sharedDir = notebooksDir();
@@ -873,7 +876,8 @@ export async function runNbCli(
   // unknown command, so neither can start git for it.
   // The answer to "where should notes be kept?" is applied by `nb brief` only (issue #560,
   // FR-SETUP-004), before the place is resolved so this very start already uses the folder.
-  if (cmd === 'brief') await applyLayoutAtStart(process.env);
+  // Only valid `nb brief` invocations apply it so malformed flags/operands never mutate disk.
+  if (cmd === 'brief' && briefArgsValid(head, operands)) await applyLayoutAtStart(process.env);
   const place: Place | null =
     PLACE_FREE_COMMANDS.has(cmd) || !(KNOWN_COMMANDS as readonly string[]).includes(cmd) ? null : resolvePlace(process.env, currentDir());
   // `unknown` has no folder: the call refuses below, and its usage row goes to the shared log.
@@ -904,9 +908,6 @@ export async function runNbCli(
   // staying a literal operand. So only a `--` with at least one token after it
   // ends options; `operands` holds the shielded literals, appended after flag
   // parsing so positional indices are unchanged.
-  const termIdx = argv.findIndex((a, i) => a === '--' && i < argv.length - 1);
-  const head = termIdx === -1 ? argv : argv.slice(0, termIdx);
-  const operands = termIdx === -1 ? [] : argv.slice(termIdx + 1);
   // `--json` on a mutation (add/vote/rm/merge) emits the library's structured
   // result object on stdout and nothing else, so a supervisor can branch on
   // `reason`/`score` without regex-parsing the English line. `show` also honors
@@ -933,7 +934,9 @@ export async function runNbCli(
   // call-scoped override (never `process.env`) and cleared in the `finally` below.
   // `nb status` never uses it, and it must stay bounded and non-blocking (FR-STATUS-001):
   // a `.nb.json` that is a FIFO would block a plain read, so status does not read it.
-  const nbJson = cmd === 'status' ? {} : readNbJson(dir);
+  // `nb status` and place-free commands never use `.nb.json`; skipping it keeps them
+  // bounded and non-blocking (FR-STATUS-001) even if `.nb.json` is hostile or unreadable.
+  const nbJson = cmd === 'status' || PLACE_FREE_COMMANDS.has(cmd) ? {} : readNbJson(dir);
   if (nbJson.warning !== undefined) process.stderr.write(nbJson.warning + '\n');
   setCallMaxChars(nbJson.maxChars);
   setCallNoCreateDir(place?.kind === 'own' ? dir : undefined);
@@ -2261,6 +2264,23 @@ function remoteNamed(st: ProjectState | null): st is ProjectState {
 /** Record that this project is settled (`.seen-<name>`), for a name from the git remote only. Never throws. */
 function markSeen(projectsDir: string, st: ProjectState | null): void {
   if (remoteNamed(st)) writeSeen(projectsDir, st.name);
+}
+
+/** Pure structural check for `nb brief` args so malformed calls skip `applyLayoutAtStart`. */
+function briefArgsValid(head: string[], operands: string[]): boolean {
+  try {
+    assertKnownFlags('brief', head);
+    let rest = head.filter((a) => a !== '--json');
+    for (const flag of ['--max-chars', '--session', '--hook']) {
+      ({ rest } = extractOption(rest, flag));
+      if (rest.includes(flag)) return false;
+    }
+    if (rest.indexOf('--welcome') !== rest.lastIndexOf('--welcome')) return false;
+    rest = rest.filter((a) => a !== '--welcome');
+    return rest.slice(1).concat(operands)[0] === undefined;
+  } catch {
+    return false;
+  }
 }
 
 /** How long a start-of-session hook waits for the shared notebook's lock before it leaves the folder for the next chat. */

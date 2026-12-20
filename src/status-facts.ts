@@ -369,7 +369,15 @@ export function gatherFacts(input: FactsInput, overrides: Partial<FactsDeps> = {
           }
         }
       } catch (e) {
-        log = (e as NodeJS.ErrnoException | null)?.code === 'ENOENT' ? 'absent' : 'unwritable';
+        if ((e as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+          try {
+            log = deps.writable(dir) ? 'absent' : 'unwritable';
+          } catch {
+            log = 'unwritable';
+          }
+        } else {
+          log = 'unwritable';
+        }
       }
     }
   }

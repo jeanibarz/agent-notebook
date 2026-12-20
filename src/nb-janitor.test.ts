@@ -1,9 +1,9 @@
 import { describe, test, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, linkSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 
 // End-to-end coverage for the offline janitor's section 5 — shelf co-access
 // (issue #107). The janitor is a standalone zero-dependency Node script, so we
@@ -746,5 +746,117 @@ describe('nb-janitor — reads CLI-written batch rows (#403)', () => {
     nb(['vote', 's', ids, '+1']);
     nb(['add', 's', 'a brand new lesson that evicts exactly one'], { NB_MAX_LINES: '6' });
     expect(janitorJson({ NB_MAX_LINES: '6' }).lostLessons).toEqual([]);
+  });
+});
+
+describe('nb-janitor resilience, prototype safety and rotation dedup', () => {
+  const isWin = process.platform === 'win32';
+  const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+
+  test('shelf and session names matching Object.prototype keys do not crash or corrupt counts', () => {
+    for (const name of ['constructor', 'toString', 'hasOwnProperty']) {
+      writeFileSync(join(dir, `${name}.md`), '1\ta lesson for testing\n', 'utf-8');
+    }
+    const ts = new Date(Date.now() - 3600_000).toISOString();
+    writeFileSync(
+      join(dir, '.nb-usage.log'),
+      [
+        `${ts}\tconstructor\tadd\tok\t1ms\t__proto__\te1\taccepted\t\te0:3`,
+        `${ts}\tconstructor\tadd\tok\t1ms\t__proto__\te2\taccepted\t\te1:2`,
+        `${ts}\ttoString\tshow\tok\t1ms\t__proto__`,
+        `${ts}\thasOwnProperty\tshow\tok\t1ms\tconstructor`,
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+    const out = execFileSync('node', [janitor, '--json'], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8' });
+    const parsed = JSON.parse(out);
+    expect(parsed.lostLessons).toEqual([{ shelf: 'constructor', stillVoted: 2, relearned: 0 }]);
+    expect(parsed.coAccess.computed).toBe(true);
+    expect(parsed.skipped).toBeUndefined();
+  });
+
+  test('hard-linked .nb-usage.log and .nb-usage.log.1 (same ino/dev) are not double-counted', () => {
+    const ts = new Date(Date.now() - 3600_000).toISOString();
+    const live = join(dir, '.nb-usage.log');
+    writeFileSync(live, `${ts}\tshelf\tvote\tok\t1ms\ts1\te1\tup\n`, 'utf-8');
+    linkSync(live, join(dir, '.nb-usage.log.1'));
+    const out = execFileSync('node', [janitor, '--json'], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8' });
+    const parsed = JSON.parse(out);
+    expect(parsed.usageRows).toBe(1);
+    expect(parsed.curation.windowUpvotes).toBe(1);
+  });
+
+  test.skipIf(isWin || isRoot)('unreadable store exits 1; unreadable shelf is skipped and not flagged undescribed', () => {
+    const badDir = join(dir, 'nope');
+    writeFileSync(badDir, 'not a dir');
+    const rBad = spawnSync('node', [janitor, '--json'], { env: { ...process.env, NB_DIR: badDir }, encoding: 'utf-8' });
+    expect(rBad.status).toBe(1);
+    expect(rBad.stderr).toContain('cannot read');
+
+    const good = join(dir, 'good.md');
+    const locked = join(dir, 'locked.md');
+    writeFileSync(good, '# desc: ok\n1\tone\n', 'utf-8');
+    writeFileSync(locked, '1\tsecret\n', 'utf-8');
+    chmodSync(locked, 0o000);
+    try {
+      const r = spawnSync('node', [janitor, '--json'], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8' });
+      expect(r.status).toBe(0);
+      const parsed = JSON.parse(r.stdout);
+      expect(parsed.skipped).toEqual([{ shelf: 'locked', code: 'EACCES' }]);
+      expect(parsed.undescribed.shelves.map((s: { shelf: string }) => s.shelf)).toEqual([]);
+      expect(r.stderr).toContain('skipped unreadable shelf locked (EACCES)');
+    } finally {
+      chmodSync(locked, 0o644);
+    }
+  });
+
+  test.skipIf(isWin)('symlink or FIFO usage log is skipped without hanging', () => {
+    const target = join(dir, 'target.log');
+    writeFileSync(target, `${new Date().toISOString()}\tsecret\tshow\tok\t1ms\ts1\n`, 'utf-8');
+    symlinkSync(target, join(dir, '.nb-usage.log'));
+    const rLink = spawnSync('node', [janitor, '--json'], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8', timeout: 5000 });
+    expect(rLink.status).toBe(0);
+    expect(JSON.parse(rLink.stdout).usageRows).toBe(0);
+    expect(rLink.stderr).toContain('ELOOP');
+
+    rmSync(join(dir, '.nb-usage.log'));
+    const mk = spawnSync('mkfifo', [join(dir, '.nb-usage.log')], { encoding: 'utf-8' });
+    if (mk.status === 0) {
+      const rFifo = spawnSync('node', [janitor, '--json'], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8', timeout: 5000 });
+      expect(rFifo.status).toBe(0);
+      expect(JSON.parse(rFifo.stdout).usageRows).toBe(0);
+      expect(rFifo.stderr).toContain('not a regular file');
+    }
+  });
+
+  test.skipIf(isWin)('human mode exits 0 with empty stderr when reader closes pipe early (EPIPE)', async () => {
+    // Generate >128 KiB of human output (silentShelves in section 4 is uncapped) using a
+    // shared `.`-namespace stem so shelfDups stays O(1) per pair, and close the read end
+    // immediately on first data so node genuinely hits EPIPE; assert node's own exit code
+    // is 0 and stderr is empty (a shell pipeline would hide node exiting 1).
+    const pad = 'x'.repeat(80);
+    for (let i = 0; i < 1200; i++) writeFileSync(join(dir, `ep.${String(i).padStart(4, '0')}-${pad}.md`), '1\tlesson text\n', 'utf-8');
+    const pipeResult = await new Promise<{ code: number | null; stderr: string; bytes: number }>((resolve, reject) => {
+      const child = spawn(process.execPath, [janitor], {
+        env: { ...process.env, NB_DIR: dir },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stderr = '';
+      let bytes = 0;
+      let closed = false;
+      child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf-8'); });
+      child.stdout.on('data', (chunk: Buffer) => {
+        bytes += chunk.length;
+        if (!closed) {
+          closed = true;
+          child.stdout.destroy();
+        }
+      });
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, stderr, bytes }));
+    });
+    expect(pipeResult.bytes).toBeGreaterThan(0);
+    expect(pipeResult.code).toBe(0);
+    expect(pipeResult.stderr).toBe('');
   });
 });

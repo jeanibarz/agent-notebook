@@ -457,20 +457,38 @@ function flatBody(dir: string, room: number, maxChars: number): { lines: string[
   }
   const err = renderSkipped('brief', listing.skipped) + renderConflicts('brief', listing.conflicts);
   if (listing.total === 0) return { lines: [BRIEF_EMPTY_LINE], outcome: 'empty', err };
+  const cleanedDir = clean(dir);
+  const cleanedRows: NotebookSummary[] = listing.rows.map((r) => ({
+    ...r,
+    shelf: clean(r.shelf),
+    desc: r.desc === null ? null : clean(r.desc),
+    auto: r.auto === null ? null : clean(r.auto),
+  }));
   const render = (k: number, cut: boolean): string[] =>
     indent(
-      formatListing(listing.rows.slice(0, k), listing.total, {
-        dir,
-        clean,
+      formatListing(cleanedRows.slice(0, k), listing.total, {
+        dir: cleanedDir,
         ...(cut ? { footer: briefCutLine(listing.total - k, maxChars, listing.total) } : {}),
       }),
     );
-  let lines = render(listing.rows.length, false);
-  for (let k = listing.rows.length; room > 0 && size(lines) > room && k > 0; ) {
-    k--;
-    lines = render(k, true);
+  const full = render(cleanedRows.length, false);
+  if (room <= 0 || size(full) <= room) return { lines: full, outcome: 'index', err };
+  // Size is monotone in `k` (column widths and footer length only shrink or stay within
+  // the fitting prefix), so binary search finds the largest fitting prefix in O(N log N).
+  let lo = 0;
+  let hi = cleanedRows.length;
+  let best = render(0, true);
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const cand = render(mid, true);
+    if (size(cand) <= room) {
+      best = cand;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
   }
-  return { lines, outcome: 'index', err };
+  return { lines: best, outcome: 'index', err };
 }
 
 /** Characters the lines take once joined and newline-ended. */
@@ -501,42 +519,78 @@ function layeredBody(
     if (at >= 0) return r.shelf.slice(at + 1).toLowerCase() === slugKey ? 'project' : 'hidden';
     return r.shelf === globalName ? 'global' : 'domain';
   };
-  const classified = listing.rows.filter((r) => layerOf(r) !== 'hidden');
-  const hidden = listing.rows.length - classified.length;
-  const hadProject = classified.some((r) => layerOf(r) === 'project');
+  type PreparedRow = { layer: 'project' | 'domain' | 'global'; text: string; len: number };
+  const prepared: PreparedRow[] = [];
+  let hidden = 0;
+  let hadProject = false;
+  let hadDomain = false;
+  let hadGlobal = false;
+  for (const r of listing.rows) {
+    const layer = layerOf(r);
+    if (layer === 'hidden') {
+      hidden++;
+      continue;
+    }
+    if (layer === 'project') hadProject = true;
+    else if (layer === 'domain') hadDomain = true;
+    else hadGlobal = true;
+    // Truncate by code points BEFORE `clean(...)` so neither emoji surrogate pairs
+    // nor `\uXXXX` escape tokens produced by `clean` are ever split mid-sequence.
+    const rawDesc = String(r.desc || r.auto || '');
+    const cps = [...rawDesc];
+    const shortDesc = cps.length > 100 ? cps.slice(0, 100).join('') : rawDesc;
+    const text = '  ' + clean(r.shelf) + '  ' + r.lessons + '  ' + clean(shortDesc) + (!r.desc && r.auto ? '  (auto)' : '');
+    prepared.push({ layer, text, len: text.length + 1 });
+  }
   const unread = listing.total - listing.rows.length;
   const cSlug = clean(slug);
-  const row = (r: NotebookSummary): string =>
-    '  ' + clean(r.shelf) + '  ' + r.lessons + '  ' + clean(String(r.desc || r.auto || '')).slice(0, 100) + (!r.desc && r.auto ? '  (auto)' : '');
-  const render = (kept: NotebookSummary[], cut: number): string[] => {
-    const out = [...layeredPreamble(cSlug), ''];
-    // A layer is shown when it has shelves before the cut, so a budget that cuts all
-    // of its rows still leaves its heading (FR-BRIEF-002); the cut line says why.
-    const section = (title: string, layer: 'project' | 'domain' | 'global', ifEmpty?: string): void => {
-      const had = classified.some((r) => layerOf(r) === layer);
-      if (!had && ifEmpty === undefined) return;
-      out.push('### ' + title);
-      const rows = kept.filter((r) => layerOf(r) === layer);
-      if (rows.length) out.push(...rows.map(row));
-      else if (!had) out.push('  ' + ifEmpty);
-    };
-    section(LAYERED_TEXT.projectTitle(cSlug), 'project', hadProject ? undefined : LAYERED_TEXT.projectEmpty(cSlug));
-    section(LAYERED_TEXT.domainTitle, 'domain');
-    section(LAYERED_TEXT.globalTitle, 'global');
-    out.push('');
-    if (unread > 0) out.push(LAYERED_TEXT.unclassified(unread));
-    const notes = derived ? LAYERED_TEXT_DERIVED : LAYERED_TEXT;
-    out.push(hidden > 0 && !hadProject && unread === 0 ? notes.noneForSlug(hidden, cSlug) : notes.hidden(hidden, cSlug));
-    if (cut > 0) out.push(briefCutLine(cut, maxChars, listing.total));
-    return out;
-  };
-  let lines = render(classified, 0);
-  // `classified` is richest first, so dropping from its end drops the fewest lessons first.
-  for (let k = classified.length; room > 0 && size(lines) > room && k > 0; ) {
-    k--;
-    lines = render(classified.slice(0, k), classified.length - k);
+  const head = [...layeredPreamble(cSlug), ''];
+  const projectHeading = '### ' + LAYERED_TEXT.projectTitle(cSlug);
+  const projectEmpty = !hadProject ? '  ' + LAYERED_TEXT.projectEmpty(cSlug) : null;
+  const domainHeading = hadDomain ? '### ' + LAYERED_TEXT.domainTitle : null;
+  const globalHeading = hadGlobal ? '### ' + LAYERED_TEXT.globalTitle : null;
+  const notes = derived ? LAYERED_TEXT_DERIVED : LAYERED_TEXT;
+  const tail = [''];
+  if (unread > 0) tail.push(LAYERED_TEXT.unclassified(unread));
+  tail.push(hidden > 0 && !hadProject && unread === 0 ? notes.noneForSlug(hidden, cSlug) : notes.hidden(hidden, cSlug));
+
+  // Fixed cost of everything except the kept rows and optional cut line.
+  // A layer heading stays whenever it had rows before the cut (FR-BRIEF-002).
+  let fixedLen = size(head) + projectHeading.length + 1 + size(tail);
+  if (projectEmpty !== null) fixedLen += projectEmpty.length + 1;
+  if (domainHeading !== null) fixedLen += domainHeading.length + 1;
+  if (globalHeading !== null) fixedLen += globalHeading.length + 1;
+
+  let rowSum = 0;
+  for (const p of prepared) rowSum += p.len;
+  // `prepared` is richest first, so dropping from its end drops fewest lessons first in O(N).
+  let k = prepared.length;
+  if (room > 0 && fixedLen + rowSum > room) {
+    while (k > 0) {
+      k--;
+      rowSum -= prepared[k].len;
+      const cutLine = briefCutLine(prepared.length - k, maxChars, listing.total);
+      if (fixedLen + rowSum + cutLine.length + 1 <= room) break;
+    }
   }
-  return { lines, err };
+  const cut = prepared.length - k;
+  const out = [...head];
+  out.push(projectHeading);
+  if (projectEmpty !== null) out.push(projectEmpty);
+  else {
+    for (let i = 0; i < k; i++) if (prepared[i].layer === 'project') out.push(prepared[i].text);
+  }
+  if (domainHeading !== null) {
+    out.push(domainHeading);
+    for (let i = 0; i < k; i++) if (prepared[i].layer === 'domain') out.push(prepared[i].text);
+  }
+  if (globalHeading !== null) {
+    out.push(globalHeading);
+    for (let i = 0; i < k; i++) if (prepared[i].layer === 'global') out.push(prepared[i].text);
+  }
+  out.push(...tail);
+  if (cut > 0) out.push(briefCutLine(cut, maxChars, listing.total));
+  return { lines: out, err };
 }
 
 /**
