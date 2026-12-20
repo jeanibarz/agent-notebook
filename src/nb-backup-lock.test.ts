@@ -10,6 +10,9 @@ import {
   mkdirSync,
   rmdirSync,
   utimesSync,
+  symlinkSync,
+  lstatSync,
+  readdirSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -550,6 +553,242 @@ exec "${real}" "$@"
     expect(run(null)).toBe(0);
     expect(commitCount()).toBe(1);
     expect(existsSync(gitLock())).toBe(false);
+  });
+});
+
+// Guards issue #624: nb-backup.sh aligns `.nb-git.lock` with nb-git-wrapper.mjs
+// and src/notebook.ts (owner token + `reap` mutex + lstat/symlink guard + random
+// aside nonce + owner-verified release), runs ensure_gitignore inside the lock,
+// and wraps `git add -A` / `git commit` with `timeout` when available.
+describe('nb-backup.sh owner-token + reap-mutex protocol, locked ensure_gitignore, and git timeouts (issue #624)', () => {
+  const gitLock = () => join(dir, '.nb-git.lock');
+  const commitCount = () => {
+    const r = spawnSync('git', ['-C', dir, 'rev-list', '--count', 'HEAD'], { encoding: 'utf-8' });
+    return r.status === 0 ? parseInt(r.stdout.trim() || '0', 10) : 0;
+  };
+  const logText = () => (existsSync(join(dir, '.nb-backup.log')) ? readFileSync(join(dir, '.nb-backup.log'), 'utf-8') : '');
+  const envWith = (extra: Record<string, string>): NodeJS.ProcessEnv => {
+    const env: NodeJS.ProcessEnv = { ...process.env, NB_DIR: dir, ...extra };
+    delete env.XDG_RUNTIME_DIR;
+    return env;
+  };
+
+  test('writes an owner token matching <pid>.<16 hex> while holding the lock and removes it on exit', () => {
+    writeFileSync(join(dir, 'shelf.md'), 'lesson\n', 'utf-8');
+    const bin = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-owner-'));
+    const observed = join(dir, '.observed-owner.txt');
+    try {
+      const realGit = execFileSync('bash', ['-c', 'command -v git'], { encoding: 'utf-8' }).trim();
+      writeFileSync(
+        join(bin, 'git'),
+        `#!/bin/sh
+if [ "$1" = "add" ] && [ "$2" = "-A" ]; then
+  if [ -f "${gitLock()}/owner" ] && [ ! -L "${gitLock()}/owner" ]; then
+    cat "${gitLock()}/owner" > "${observed}"
+  fi
+fi
+exec "${realGit}" "$@"
+`,
+        { mode: 0o755 },
+      );
+      const r = spawnSync('bash', [script], { env: envWith({ PATH: `${bin}:${process.env.PATH ?? ''}` }), encoding: 'utf-8' });
+      expect(r.status).toBe(0);
+      expect(commitCount()).toBe(1);
+      expect(existsSync(observed)).toBe(true);
+      expect(readFileSync(observed, 'utf-8')).toMatch(/^\d+\.[0-9a-f]{16}$/);
+      expect(existsSync(gitLock())).toBe(false);
+    } finally {
+      rmSync(bin, { recursive: true, force: true });
+    }
+  });
+
+  test('stale-steal TOCTOU: a delayed waiter does NOT delete a replacement live holder lock', () => {
+    writeFileSync(join(dir, 'shelf.md'), 'lesson\n', 'utf-8');
+    mkdirSync(gitLock());
+    const oldToken = '111.0000000000000001';
+    const newToken = '222.0000000000000002';
+    writeFileSync(join(gitLock(), 'owner'), oldToken);
+    const old = new Date(Date.now() - 120_000);
+    utimesSync(join(gitLock(), 'owner'), old, old);
+    utimesSync(gitLock(), old, old);
+
+    const bin = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-toctou-'));
+    const swappedFlag = join(bin, 'swapped');
+    const inoFile = join(bin, 'new-ino');
+    try {
+      const realMkdir = execFileSync('bash', ['-c', 'command -v mkdir'], { encoding: 'utf-8' }).trim();
+      writeFileSync(
+        join(bin, 'mkdir'),
+        `#!/bin/bash
+for a in "$@"; do last="$a"; done
+if [ "$last" = "${gitLock()}/reap" ] && [ ! -e "${swappedFlag}" ]; then
+  : > "${swappedFlag}"
+  rm -rf "${gitLock()}"
+  "${realMkdir}" "${gitLock()}"
+  printf '%s' "${newToken}" > "${gitLock()}/owner"
+  (stat -c %i "${gitLock()}" 2>/dev/null || stat -f %i "${gitLock()}" 2>/dev/null) > "${inoFile}"
+fi
+exec "${realMkdir}" "$@"
+`,
+        { mode: 0o755 },
+      );
+      const r = spawnSync('bash', [script], {
+        env: envWith({ NB_BACKUP_GIT_LOCK_WAIT: '1', PATH: `${bin}:${process.env.PATH ?? ''}` }),
+        encoding: 'utf-8',
+      });
+      expect(r.status).toBe(0);
+      expect(existsSync(swappedFlag)).toBe(true);
+      expect(commitCount()).toBe(0);
+      expect(existsSync(gitLock())).toBe(true);
+      expect(readFileSync(join(gitLock(), 'owner'), 'utf-8')).toBe(newToken);
+      expect(String(lstatSync(gitLock()).ino)).toBe(readFileSync(inoFile, 'utf-8').trim());
+      expect(existsSync(join(gitLock(), 'reap'))).toBe(false);
+    } finally {
+      rmSync(bin, { recursive: true, force: true });
+    }
+  });
+
+  test('owner-verified release: a backup whose lock was stolen does NOT remove the new holder lock', () => {
+    writeFileSync(join(dir, 'shelf.md'), 'lesson\n', 'utf-8');
+    const newToken = '999.thieftoken123456';
+    const bin = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-stolen-'));
+    const inoFile = join(bin, 'thief-ino');
+    try {
+      const realGit = execFileSync('bash', ['-c', 'command -v git'], { encoding: 'utf-8' }).trim();
+      writeFileSync(
+        join(bin, 'git'),
+        `#!/bin/sh
+if [ "$1" = "add" ] && [ "$2" = "-A" ]; then
+  rm -rf "${gitLock()}"
+  mkdir "${gitLock()}"
+  printf '%s' "${newToken}" > "${gitLock()}/owner"
+  (stat -c %i "${gitLock()}" 2>/dev/null || stat -f %i "${gitLock()}" 2>/dev/null) > "${inoFile}"
+fi
+exec "${realGit}" "$@"
+`,
+        { mode: 0o755 },
+      );
+      const r = spawnSync('bash', [script], {
+        env: envWith({ PATH: `${bin}:${process.env.PATH ?? ''}` }),
+        encoding: 'utf-8',
+      });
+      expect(r.status).toBe(0);
+      expect(existsSync(gitLock())).toBe(true);
+      expect(readFileSync(join(gitLock(), 'owner'), 'utf-8')).toBe(newToken);
+      expect(String(lstatSync(gitLock()).ino)).toBe(readFileSync(inoFile, 'utf-8').trim());
+      expect(existsSync(join(gitLock(), 'reap'))).toBe(false);
+    } finally {
+      rmSync(bin, { recursive: true, force: true });
+    }
+  });
+
+  test('a lock with aged dir mtime but fresh owner mtime is NOT stolen', () => {
+    writeFileSync(join(dir, 'shelf.md'), 'lesson\n', 'utf-8');
+    mkdirSync(gitLock());
+    const token = '222.liveowner0000000';
+    writeFileSync(join(gitLock(), 'owner'), token);
+    const old = new Date(Date.now() - 120_000);
+    utimesSync(gitLock(), old, old); // dir aged; owner stays fresh
+    const r = spawnSync('bash', [script], { env: envWith({ NB_BACKUP_GIT_LOCK_WAIT: '1' }), encoding: 'utf-8' });
+    expect(r.status).toBe(0);
+    expect(commitCount()).toBe(0);
+    expect(existsSync(gitLock())).toBe(true);
+    expect(readFileSync(join(gitLock(), 'owner'), 'utf-8')).toBe(token);
+  });
+
+  test.skipIf(process.platform === 'win32')('symlink at .nb-git.lock is not followed, stolen, or removed', () => {
+    writeFileSync(join(dir, 'shelf.md'), 'lesson\n', 'utf-8');
+    const target = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-symtarget-'));
+    try {
+      const old = new Date(Date.now() - 120_000);
+      utimesSync(target, old, old);
+      symlinkSync(target, gitLock(), 'dir');
+      const r = spawnSync('bash', [script], { env: envWith({ NB_BACKUP_GIT_LOCK_WAIT: '1' }), encoding: 'utf-8' });
+      expect(r.status).toBe(0);
+      expect(commitCount()).toBe(0);
+      expect(existsSync(join(dir, '.gitignore'))).toBe(false);
+      expect(lstatSync(gitLock()).isSymbolicLink()).toBe(true);
+      expect(existsSync(target)).toBe(true);
+      expect(readdirSync(target)).toEqual([]);
+      expect(logText()).toContain('busy after');
+      expect(logText()).not.toContain('not writable');
+    } finally {
+      rmSync(target, { recursive: true, force: true });
+    }
+  });
+
+  test('ensure_gitignore runs only inside .nb-git.lock (does not create or modify .gitignore when lock is busy)', () => {
+    writeFileSync(join(dir, 'shelf.md'), 'lesson\n', 'utf-8');
+    mkdirSync(gitLock());
+    // Case A: absent .gitignore stays absent while lock is held.
+    let r = spawnSync('bash', [script], { env: envWith({ NB_BACKUP_GIT_LOCK_WAIT: '1' }), encoding: 'utf-8' });
+    expect(r.status).toBe(0);
+    expect(existsSync(join(dir, '.gitignore'))).toBe(false);
+
+    // Case B: partial .gitignore stays untouched while lock is held.
+    writeFileSync(join(dir, '.gitignore'), 'node_modules\n', 'utf-8');
+    r = spawnSync('bash', [script], { env: envWith({ NB_BACKUP_GIT_LOCK_WAIT: '1' }), encoding: 'utf-8' });
+    expect(r.status).toBe(0);
+    expect(readFileSync(join(dir, '.gitignore'), 'utf-8')).toBe('node_modules\n');
+
+    // Control: once lock is free, .gitignore is topped up and committed.
+    rmdirSync(gitLock());
+    r = spawnSync('bash', [script], { env: envWith({ NB_BACKUP_GIT_LOCK_WAIT: '2' }), encoding: 'utf-8' });
+    expect(r.status).toBe(0);
+    expect(readFileSync(join(dir, '.gitignore'), 'utf-8')).toContain('.nb-backup.*');
+    expect(commitCount()).toBe(1);
+  });
+
+  test.skipIf(!hasTimeout).each([
+    { op: 'add', match: 'add -A', expectedLog: 'ADD TIMED OUT' },
+    { op: 'commit', match: 'commit --quiet', expectedLog: 'COMMIT TIMED OUT' },
+  ])('timeout (exit 124) on git $op aborts cleanly without pushing and releases .nb-git.lock', ({ match, expectedLog }) => {
+    const remote = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-tremote-'));
+    const bin = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-timeout-'));
+    const callsFile = join(bin, 'calls.log');
+    try {
+      execFileSync('git', ['init', '--bare', '-q', remote]);
+      writeFileSync(join(dir, 'note.txt'), 'x\n', 'utf-8');
+      execFileSync('git', ['-C', dir, 'add', 'note.txt'], { stdio: 'ignore' });
+      execFileSync('git', ['-C', dir, 'commit', '-q', '-m', 'seed'], { stdio: 'ignore' });
+      execFileSync('git', ['-C', dir, 'remote', 'add', 'origin', remote], { stdio: 'ignore' });
+      writeFileSync(join(dir, 'shelf.md'), 'new lesson\n', 'utf-8');
+
+      const realTimeout = execFileSync('bash', ['-c', 'command -v timeout'], { encoding: 'utf-8' }).trim();
+      writeFileSync(
+        join(bin, 'timeout'),
+        `#!/bin/sh
+dur="$1"
+shift
+echo "$dur $*" >> "${callsFile}"
+case "$*" in
+  *"${match}"*) exit 124 ;;
+esac
+exec "${realTimeout}" "$dur" "$@"
+`,
+        { mode: 0o755 },
+      );
+
+      const r = spawnSync('bash', [script], {
+        env: envWith({ PATH: `${bin}:${process.env.PATH ?? ''}` }),
+        encoding: 'utf-8',
+      });
+      expect(r.status).toBe(1);
+      expect(logText()).toContain(expectedLog);
+      expect(logText()).not.toContain('pushed');
+      expect(existsSync(gitLock())).toBe(false);
+      // Verify the duration passed for add/commit is strictly below GIT_LOCK_STALE_S (30s).
+      const callLine = readFileSync(callsFile, 'utf-8')
+        .split('\n')
+        .find((l) => l.includes(match));
+      expect(callLine, `expected timeout call for ${match}`).toBeTruthy();
+      const dur = Number(callLine!.split(' ')[0]);
+      expect(dur).toBeGreaterThan(0);
+      expect(dur).toBeLessThan(30);
+    } finally {
+      rmSync(remote, { recursive: true, force: true });
+      rmSync(bin, { recursive: true, force: true });
+    }
   });
 });
 

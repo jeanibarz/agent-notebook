@@ -1,5 +1,26 @@
 import { describe, test, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, rmdirSync, mkdirSync, utimesSync, existsSync, readFileSync } from 'node:fs';
+import {
+  mkdtempSync,
+  rmSync,
+  rmdirSync,
+  mkdirSync,
+  utimesSync,
+  existsSync,
+  readFileSync,
+  writeFileSync,
+  symlinkSync,
+  lstatSync,
+  readdirSync,
+  renameSync,
+  unlinkSync,
+  openSync,
+  fstatSync,
+  readSync,
+  closeSync,
+  chmodSync,
+  constants as fsConstants,
+} from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -206,4 +227,213 @@ describe('nb-git-wrapper git-section lock (issue #271)', () => {
     // Real-clock polling (up to 2 s for the lesson, 1 s of held lock) on top of a
     // wrapper run: wall-clock sensitive on a loaded runner (issue #485).
   }, 30_000);
+});
+
+// Guards issue #624: `.nb-git.lock` must use the same owner-token + `reap`-mutex
+// protocol as `src/notebook.ts` and `examples/nb-backup.sh` — lstat (never follow
+// symlinks), re-check directory type / owner token / staleness inside `reap`,
+// random nonce on rename-aside, and owner-verified release.
+describe('nb-git-wrapper owner-token + reap-mutex protocol (issue #624)', () => {
+  /** Load the wrapper's lock helpers directly from source with injectable fs hooks
+   *  so interleavings (stale-steal TOCTOU, rename nonce) are 100% deterministic. */
+  function loadLockHelpers(overrides: {
+    mkdirSync?: typeof mkdirSync;
+    renameSync?: typeof renameSync;
+  } = {}) {
+    const start = source.indexOf('const GIT_LOCK_WAIT_MS =');
+    const end = source.indexOf('// Mutating commands that accept');
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    const slice = source.slice(start, end);
+    const fn = new Function(
+      'deps',
+      `const { join, randomBytes, writeFileSync, mkdirSync, rmdirSync, rmSync, renameSync, lstatSync, openSync, fstatSync, readSync, closeSync, unlinkSync, fsConstants } = deps;
+${slice}
+return { OWNER_FILE, REAP_DIR, GIT_LOCK_STALE_MS, readLockOwner, tryStealStaleGitLock, releaseGitLock, withGitLock };`,
+    );
+    return fn({
+      join,
+      randomBytes,
+      writeFileSync,
+      mkdirSync: overrides.mkdirSync ?? mkdirSync,
+      rmdirSync,
+      rmSync,
+      renameSync: overrides.renameSync ?? renameSync,
+      lstatSync,
+      openSync,
+      fstatSync,
+      readSync,
+      closeSync,
+      unlinkSync,
+      fsConstants,
+    }) as {
+      OWNER_FILE: string;
+      REAP_DIR: string;
+      GIT_LOCK_STALE_MS: number;
+      readLockOwner: (lock: string) => string | null;
+      tryStealStaleGitLock: (lock: string, staleMs: number) => boolean;
+      releaseGitLock: (lock: string, token: string | null) => Promise<void>;
+      withGitLock: <T>(dir: string, fn: () => Promise<T> | T) => Promise<T>;
+    };
+  }
+
+  test('end-to-end: wrapper writes an owner token matching <pid>.<16 hex> and removes its lock cleanly', () => {
+    const binDir = mkdtempSync(join(tmpdir(), 'nb-wrap-owner-bin-'));
+    const observed = join(nbDir, '.observed-owner.txt');
+    try {
+      const realGit = execFileSync('which', ['git'], { encoding: 'utf-8' }).trim();
+      const fakeGit = join(binDir, 'git');
+      writeFileSync(
+        fakeGit,
+        `#!/bin/sh\nif [ -f "${join(nbDir, '.nb-git.lock', 'owner')}" ] && [ ! -L "${join(nbDir, '.nb-git.lock', 'owner')}" ]; then cat "${join(nbDir, '.nb-git.lock', 'owner')}" > "${observed}"; fi\nexec "${realGit}" "$@"\n`,
+      );
+      chmodSync(fakeGit, 0o755);
+      expect(runWrapper(['add', 'alpha', 'check owner'], { PATH: `${binDir}:${process.env.PATH ?? ''}` })).toBe(0);
+      expect(existsSync(observed)).toBe(true);
+      expect(readFileSync(observed, 'utf-8')).toMatch(/^\d+\.[0-9a-f]{16}$/);
+      expect(existsSync(join(nbDir, '.nb-git.lock'))).toBe(false);
+    } finally {
+      rmSync(binDir, { recursive: true, force: true });
+    }
+  });
+
+  test('stale-steal TOCTOU (token-bearing): delayed waiter does NOT delete a replacement live holder lock', () => {
+    const lock = join(nbDir, '.nb-git.lock');
+    mkdirSync(lock);
+    const oldToken = '111.0000000000000001';
+    const newToken = '222.0000000000000002';
+    writeFileSync(join(lock, 'owner'), oldToken);
+    const past = new Date(Date.now() - 120_000);
+    utimesSync(join(lock, 'owner'), past, past);
+    utimesSync(lock, past, past);
+
+    let swapped = false;
+    const { tryStealStaleGitLock, GIT_LOCK_STALE_MS } = loadLockHelpers({
+      mkdirSync: ((p: Parameters<typeof mkdirSync>[0], opts?: Parameters<typeof mkdirSync>[1]) => {
+        if (!swapped && String(p) === join(lock, 'reap')) {
+          swapped = true;
+          // Another stealer removed the stale lock and a live holder replaced it.
+          rmSync(lock, { recursive: true, force: true });
+          mkdirSync(lock);
+          writeFileSync(join(lock, 'owner'), newToken);
+        }
+        return mkdirSync(p, opts);
+      }) as typeof mkdirSync,
+    });
+
+    expect(tryStealStaleGitLock(lock, GIT_LOCK_STALE_MS)).toBe(false);
+    expect(swapped).toBe(true);
+    expect(existsSync(lock)).toBe(true);
+    expect(readFileSync(join(lock, 'owner'), 'utf-8')).toBe(newToken);
+    expect(existsSync(join(lock, 'reap'))).toBe(false);
+  });
+
+  test('stale-steal TOCTOU (ownerless): delayed waiter does NOT delete a brand-new ownerless replacement dir', () => {
+    const lock = join(nbDir, '.nb-git.lock');
+    mkdirSync(lock);
+    const past = new Date(Date.now() - 120_000);
+    utimesSync(lock, past, past);
+
+    let swapped = false;
+    let newIno = -1;
+    const { tryStealStaleGitLock, GIT_LOCK_STALE_MS } = loadLockHelpers({
+      mkdirSync: ((p: Parameters<typeof mkdirSync>[0], opts?: Parameters<typeof mkdirSync>[1]) => {
+        if (!swapped && String(p) === join(lock, 'reap')) {
+          swapped = true;
+          const staleAside = `${lock}.pre`;
+          renameSync(lock, staleAside);
+          mkdirSync(lock); // keep staleAside so OS cannot reuse its inode
+          newIno = lstatSync(lock).ino;
+        }
+        return mkdirSync(p, opts);
+      }) as typeof mkdirSync,
+    });
+
+    expect(tryStealStaleGitLock(lock, GIT_LOCK_STALE_MS)).toBe(false);
+    expect(swapped).toBe(true);
+    expect(existsSync(lock)).toBe(true);
+    expect(lstatSync(lock).ino).toBe(newIno);
+    expect(existsSync(join(lock, 'reap'))).toBe(false);
+  });
+
+  test('a lock with aged dir mtime but fresh owner mtime is NOT stolen', () => {
+    const lock = join(nbDir, '.nb-git.lock');
+    mkdirSync(lock);
+    const token = '222.abcdef0123456789';
+    writeFileSync(join(lock, 'owner'), token);
+    const past = new Date(Date.now() - 120_000);
+    utimesSync(lock, past, past); // only dir aged; owner stays fresh
+
+    const { tryStealStaleGitLock, GIT_LOCK_STALE_MS } = loadLockHelpers();
+    expect(tryStealStaleGitLock(lock, GIT_LOCK_STALE_MS)).toBe(false);
+    expect(existsSync(lock)).toBe(true);
+    expect(readFileSync(join(lock, 'owner'), 'utf-8')).toBe(token);
+  });
+
+  test('owner-verified release: a holder whose lock was stolen does NOT remove the new holder lock', async () => {
+    const lock = join(nbDir, '.nb-git.lock');
+    mkdirSync(lock);
+    const newToken = '222.newtoken11111111';
+    writeFileSync(join(lock, 'owner'), newToken);
+
+    const { releaseGitLock } = loadLockHelpers();
+    await releaseGitLock(lock, '111.oldtoken00000000');
+    expect(existsSync(lock)).toBe(true);
+    expect(readFileSync(join(lock, 'owner'), 'utf-8')).toBe(newToken);
+    expect(existsSync(join(lock, 'reap'))).toBe(false);
+
+    // Control: the real owner releases cleanly.
+    await releaseGitLock(lock, newToken);
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  test.skipIf(process.platform === 'win32')('symlink at .nb-git.lock (and owner) is not followed, stolen, or removed', async () => {
+    const target = mkdtempSync(join(tmpdir(), 'nb-git-lock-symtarget-'));
+    const lock = join(nbDir, '.nb-git.lock');
+    const past = new Date(Date.now() - 120_000);
+    try {
+      utimesSync(target, past, past);
+      symlinkSync(target, lock, 'dir');
+
+      const { tryStealStaleGitLock, releaseGitLock, readLockOwner, GIT_LOCK_STALE_MS } = loadLockHelpers();
+      expect(tryStealStaleGitLock(lock, GIT_LOCK_STALE_MS)).toBe(false);
+      await releaseGitLock(lock, '111.0000000000000001');
+      expect(lstatSync(lock).isSymbolicLink()).toBe(true);
+      expect(existsSync(target)).toBe(true);
+      expect(readdirSync(target)).toEqual([]);
+
+      // Symlink planted at `<real-lock>/owner` is ignored by readLockOwner.
+      unlinkSync(lock);
+      mkdirSync(lock);
+      const secret = join(target, 'secret.txt');
+      writeFileSync(secret, '999.0000000000000000');
+      symlinkSync(secret, join(lock, 'owner'));
+      expect(readLockOwner(lock)).toBeNull();
+    } finally {
+      rmSync(target, { recursive: true, force: true });
+    }
+  });
+
+  test('stale rename-aside uses a random nonce per steal', () => {
+    const lock = join(nbDir, '.nb-git.lock');
+    const asides: string[] = [];
+    const { tryStealStaleGitLock, GIT_LOCK_STALE_MS } = loadLockHelpers({
+      renameSync: ((from: Parameters<typeof renameSync>[0], to: Parameters<typeof renameSync>[1]) => {
+        asides.push(String(to));
+        return renameSync(from, to);
+      }) as typeof renameSync,
+    });
+    const past = new Date(Date.now() - 120_000);
+    for (let i = 0; i < 2; i++) {
+      mkdirSync(lock);
+      writeFileSync(join(lock, 'owner'), `${100 + i}.000000000000000${i}`);
+      utimesSync(join(lock, 'owner'), past, past);
+      utimesSync(lock, past, past);
+      expect(tryStealStaleGitLock(lock, GIT_LOCK_STALE_MS)).toBe(true);
+    }
+    expect(asides).toHaveLength(2);
+    expect(asides[0]).toMatch(/\.nb-git\.lock\.stale\.\d+\.[0-9a-f]{16}$/);
+    expect(asides[1]).toMatch(/\.nb-git\.lock\.stale\.\d+\.[0-9a-f]{16}$/);
+    expect(asides[0]).not.toBe(asides[1]);
+  });
 });
