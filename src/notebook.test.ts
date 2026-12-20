@@ -2298,10 +2298,11 @@ describe('lock ownership (issue #331)', () => {
     expect(existsSync(lock())).toBe(true);
 
     // Replaced lock is refused even if its mtime is back-dated.
+    // Rename generation 1 aside (never rmSync) so ext4/tmpfs cannot recycle its inode/birthtimeNs.
     const aged = Date.now() / 1000 - 20;
     utimesSync(lock(), aged, aged);
     const oldId = lstatSync(lock(), { bigint: true });
-    rmSync(lock(), { recursive: true });
+    renameSync(lock(), join(dir, 'gen1-lock'));
     mkdirSync(lock());
     utimesSync(lock(), aged, aged);
     expect(stealStale(lock(), null, 10_000, { dev: oldId.dev, ino: oldId.ino, birthtimeNs: oldId.birthtimeNs })).toBe(false);
