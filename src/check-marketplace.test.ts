@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
+import { deflateRawSync } from 'node:zlib';
 
 // Issue #559: scripts/check-marketplace.mjs checks the marketplace file that a person is about to
 // merge. Each rule gets a case that breaks only that rule and asserts the message the script prints
@@ -124,12 +125,12 @@ interface Out {
   stage: string;
 }
 /** Runs the real script on a marketplace text (and optionally main's text and a pull request body). */
-function run(marketText: string, opts: { main?: string; body?: string; args?: string[]; noEvent?: boolean } = {}): Promise<Out> {
+function run(marketText: string, opts: { main?: string; body?: string; args?: string[]; noEvent?: boolean; nodeArgs?: string[] } = {}): Promise<Out> {
   const d = join(dir, `case-${n++}`);
   mkdirSync(d);
   const file = join(d, 'marketplace.json');
   writeFileSync(file, marketText);
-  const args = [script, '--file', file, '--api', base, '--download-base', base, '--work', join(d, 'work'), '--stage', join(d, 'stage')];
+  const args = [...(opts.nodeArgs ?? []), script, '--file', file, '--api', base, '--download-base', base, '--work', join(d, 'work'), '--stage', join(d, 'stage')];
   if (opts.main !== undefined) {
     writeFileSync(join(d, 'main.json'), opts.main);
     args.push('--main-file', join(d, 'main.json'));
@@ -392,5 +393,138 @@ describe('the marketplace check refuses a wrong call (FR-PLUGIN-006, issue #559)
     const b = await run(market('6.0.0', z), { args: ['--work', d] });
     expect(b.code).toBe(2);
     expect(b.err).toContain('is not empty');
+  });
+});
+
+describe('the marketplace check bounds zip headers, decompression, and fetch timeouts (issue #630)', () => {
+  const rawZip = (entries: Array<{ name: string; data: Buffer; method?: 0 | 8 }>): Buffer => {
+    const parts: Buffer[] = [];
+    const central: Buffer[] = [];
+    let offset = 0;
+    for (const e of entries) {
+      const method = e.method ?? 0;
+      const body = method === 8 ? deflateRawSync(e.data, { level: 1 }) : e.data;
+      const name = Buffer.from(e.name);
+      const lh = Buffer.alloc(30);
+      lh.writeUInt32LE(0x04034b50, 0);
+      lh.writeUInt16LE(method, 8);
+      lh.writeUInt32LE(body.length, 18);
+      lh.writeUInt32LE(e.data.length, 22);
+      lh.writeUInt16LE(name.length, 26);
+      const ch = Buffer.alloc(46);
+      ch.writeUInt32LE(0x02014b50, 0);
+      ch.writeUInt16LE(method, 10);
+      ch.writeUInt32LE(body.length, 20);
+      ch.writeUInt32LE(e.data.length, 24);
+      ch.writeUInt16LE(name.length, 28);
+      ch.writeUInt32LE(offset, 42);
+      parts.push(lh, name, body);
+      central.push(ch, name);
+      offset += 30 + name.length + body.length;
+    }
+    const cd = Buffer.concat(central);
+    const end = Buffer.alloc(22);
+    end.writeUInt32LE(0x06054b50, 0);
+    end.writeUInt16LE(entries.length, 8);
+    end.writeUInt16LE(entries.length, 10);
+    end.writeUInt32LE(cd.length, 12);
+    end.writeUInt32LE(offset, 16);
+    return Buffer.concat([...parts, cd, end]);
+  };
+  const cdOffsetOf = (zip: Buffer): number => zip.readUInt32LE(zip.length - 22 + 16);
+
+  test('rejects a central directory offset past EOF', async () => {
+    const z = Buffer.from(pluginZip('7.0.0'));
+    z.writeUInt32LE(z.length + 100, z.length - 22 + 16);
+    publish('7.0.0', z);
+    refused(await run(market('7.0.0', z)), 'truncated zip central directory header');
+  });
+
+  test('rejects a central directory entry whose lengths run past EOF', async () => {
+    const z = Buffer.from(pluginZip('7.0.1'));
+    z.writeUInt16LE(0xffff, cdOffsetOf(z) + 28);
+    publish('7.0.1', z);
+    refused(await run(market('7.0.1', z)), 'truncated zip central directory entry');
+  });
+
+  test('rejects a local header offset past EOF', async () => {
+    const z = Buffer.from(pluginZip('7.0.2'));
+    z.writeUInt32LE(z.length + 10, cdOffsetOf(z) + 42);
+    publish('7.0.2', z);
+    refused(await run(market('7.0.2', z)), 'truncated zip local header');
+  });
+
+  test('rejects a local header with a corrupt signature', async () => {
+    const z = Buffer.from(pluginZip('7.0.3'));
+    z.writeUInt32LE(0xdeadbeef, 0);
+    publish('7.0.3', z);
+    refused(await run(market('7.0.3', z)), 'corrupt zip local header');
+  });
+
+  test('rejects an entry whose compressed range runs past EOF', async () => {
+    const z = Buffer.from(pluginZip('7.0.4'));
+    z.writeUInt32LE(z.length + 10, cdOffsetOf(z) + 20);
+    publish('7.0.4', z);
+    refused(await run(market('7.0.4', z)), 'truncated zip entry');
+  });
+
+  test('rejects a single deflated entry exceeding 64 MiB uncompressed', async () => {
+    const z = rawZip([{ name: 'bomb.bin', data: Buffer.alloc(65 * 1024 * 1024), method: 8 }]);
+    publish('7.0.5', z);
+    refused(await run(market('7.0.5', z)), 'exceeds uncompressed size limit of 67108864 bytes');
+  }, 30_000);
+
+  test('rejects multiple deflated entries whose cumulative size exceeds 64 MiB', async () => {
+    const chunk = Buffer.alloc(33 * 1024 * 1024);
+    const z = rawZip([
+      { name: 'a.bin', data: chunk, method: 8 },
+      { name: 'b.bin', data: chunk, method: 8 },
+    ]);
+    publish('7.0.6', z);
+    refused(await run(market('7.0.6', z)), 'exceeds uncompressed size limit of 67108864 bytes');
+  }, 30_000);
+
+  test('tracks stored (method 0) entries against the same 64 MiB cumulative cap', async () => {
+    const z = rawZip([
+      { name: 'stored.bin', data: Buffer.alloc(16 * 1024 * 1024, 1), method: 0 },
+      { name: 'deflated.bin', data: Buffer.alloc(49 * 1024 * 1024), method: 8 },
+    ]);
+    expect(z.length).toBeLessThan(20 * 1024 * 1024);
+    publish('7.0.7', z);
+    refused(await run(market('7.0.7', z)), 'exceeds uncompressed size limit of 67108864 bytes');
+  }, 30_000);
+
+  test('handles exact 64 MiB boundary followed by a 1-byte deflated entry cleanly', async () => {
+    const half = Buffer.alloc(32 * 1024 * 1024);
+    const z = rawZip([
+      { name: 'a.bin', data: half, method: 8 },
+      { name: 'b.bin', data: half, method: 8 },
+      { name: 'c.bin', data: Buffer.from('x'), method: 8 },
+    ]);
+    publish('7.0.8', z);
+    refused(await run(market('7.0.8', z)), 'exceeds uncompressed size limit of 67108864 bytes');
+  }, 30_000);
+
+  test('passes AbortSignal.timeout(30_000) to both fetch calls', async () => {
+    const z = pluginZip('7.0.9');
+    publish('7.0.9', z);
+    const preload = [
+      'const timeoutSignals = new Map();',
+      'const realTimeout = AbortSignal.timeout.bind(AbortSignal);',
+      'AbortSignal.timeout = (ms) => { const s = realTimeout(ms); timeoutSignals.set(s, ms); return s; };',
+      'const realFetch = globalThis.fetch.bind(globalThis);',
+      'const seen = [];',
+      'globalThis.fetch = (url, init) => { seen.push({ url: String(url), timeoutMs: timeoutSignals.get(init?.signal) ?? null }); return realFetch(url, init); };',
+      "process.on('exit', () => { process.stderr.write('FETCH_SPY=' + JSON.stringify(seen) + '\\n'); });",
+    ].join('\n');
+    const r = await run(market('7.0.9', z), { nodeArgs: ['--import', `data:text/javascript,${encodeURIComponent(preload)}`] });
+    expect(r.code).toBe(0);
+    const m = /^FETCH_SPY=(.+)$/m.exec(r.err);
+    expect(m).not.toBeNull();
+    const seen = JSON.parse(m![1]) as Array<{ url: string; timeoutMs: number | null }>;
+    expect(seen).toHaveLength(2);
+    expect(seen[0].url).toContain('/releases/tags/v7.0.9');
+    expect(seen[1].url).toContain('/agent-notebook-plugin-7.0.9.zip');
+    expect(seen.every((s) => s.timeoutMs === 30_000)).toBe(true);
   });
 });
