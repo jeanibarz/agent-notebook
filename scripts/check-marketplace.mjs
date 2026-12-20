@@ -34,6 +34,7 @@ import { inflateRawSync } from 'node:zlib';
 
 const REPO = 'jeanibarz/agent-notebook';
 const MAX_ZIP = 20 * 1024 * 1024;
+const MAX_UNCOMPRESSED = 64 * 1024 * 1024;
 const URL_RE = /^https:\/\/github\.com\/jeanibarz\/agent-notebook\/releases\/download\/v([0-9]+\.[0-9]+\.[0-9]+(?:-[a-z]+\.[0-9]+)?)\/agent-notebook-plugin-\1\.zip$/;
 const SHA_RE = /^[0-9a-f]{64}$/;
 
@@ -50,7 +51,9 @@ function readZip(buf) {
   const count = buf.readUInt16LE(eocd + 10);
   let p = buf.readUInt32LE(eocd + 16);
   const files = new Map();
+  let total = 0;
   for (let i = 0; i < count; i++) {
+    if (p < 0 || p + 46 > buf.length) throw new Error('truncated zip central directory header');
     if (buf.readUInt32LE(p) !== 0x02014b50) throw new Error('corrupt zip central directory');
     const method = buf.readUInt16LE(p + 10);
     const csize = buf.readUInt32LE(p + 20);
@@ -58,12 +61,37 @@ function readZip(buf) {
     const extraLen = buf.readUInt16LE(p + 30);
     const commentLen = buf.readUInt16LE(p + 32);
     const local = buf.readUInt32LE(p + 42);
-    const name = buf.subarray(p + 46, p + 46 + nameLen).toString('utf-8');
-    const start = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
+    const nameEnd = p + 46 + nameLen;
+    const next = nameEnd + extraLen + commentLen;
+    if (nameEnd > buf.length || next > buf.length) throw new Error('truncated zip central directory entry');
+    const name = buf.subarray(p + 46, nameEnd).toString('utf-8');
+    if (local < 0 || local + 30 > buf.length) throw new Error(`truncated zip local header for ${name}`);
+    if (buf.readUInt32LE(local) !== 0x04034b50) throw new Error(`corrupt zip local header for ${name}`);
+    const lNameLen = buf.readUInt16LE(local + 26);
+    const lExtraLen = buf.readUInt16LE(local + 28);
+    const start = local + 30 + lNameLen + lExtraLen;
+    if (start < 0 || start > buf.length || start + csize > buf.length) throw new Error(`truncated zip entry ${name}`);
     const raw = buf.subarray(start, start + csize);
     if (method !== 0 && method !== 8) throw new Error(`zip entry ${name} uses compression method ${method}`);
-    files.set(name, method === 0 ? raw : inflateRawSync(raw));
-    p += 46 + nameLen + extraLen + commentLen;
+    const remaining = MAX_UNCOMPRESSED - total;
+    let data;
+    if (method === 0) {
+      if (raw.length > remaining) throw new Error(`zip entry ${name} exceeds uncompressed size limit of ${MAX_UNCOMPRESSED} bytes`);
+      data = raw;
+    } else {
+      try {
+        data = inflateRawSync(raw, { maxOutputLength: Math.max(1, remaining) });
+      } catch (err) {
+        if (err && typeof err === 'object' && err.code === 'ERR_BUFFER_TOO_LARGE') {
+          throw new Error(`zip entry ${name} exceeds uncompressed size limit of ${MAX_UNCOMPRESSED} bytes`);
+        }
+        throw err;
+      }
+      if (data.length > remaining) throw new Error(`zip entry ${name} exceeds uncompressed size limit of ${MAX_UNCOMPRESSED} bytes`);
+    }
+    total += data.length;
+    files.set(name, data);
+    p = next;
   }
   return files;
 }
@@ -124,7 +152,7 @@ function checkShape(text, label) {
 }
 
 async function download(url) {
-  const res = await fetch(url, { redirect: 'follow', headers: { 'user-agent': 'agent-notebook-check-marketplace' } });
+  const res = await fetch(url, { redirect: 'follow', headers: { 'user-agent': 'agent-notebook-check-marketplace' }, signal: AbortSignal.timeout(30_000) });
   if (res.status === 404) return { missing: true };
   if (!res.ok) throw new Error(`download of ${url} answered HTTP ${res.status}`);
   const declared = Number(res.headers.get('content-length') ?? 0);
@@ -204,7 +232,7 @@ async function main(argv) {
 
   // 3. the release
   const apiUrl = `${opt.api.replace(/\/$/, '')}/repos/${REPO}/releases/tags/v${V}`;
-  const rel = await fetch(apiUrl, { headers: { accept: 'application/vnd.github+json', 'user-agent': 'agent-notebook-check-marketplace' } });
+  const rel = await fetch(apiUrl, { headers: { accept: 'application/vnd.github+json', 'user-agent': 'agent-notebook-check-marketplace' }, signal: AbortSignal.timeout(30_000) });
   let zipBytes;
   if (rel.status === 404) errors.push(`release v${V} does not exist: publish it before naming it here`);
   else if (!rel.ok) throw new Error(`${apiUrl} answered HTTP ${rel.status}`);

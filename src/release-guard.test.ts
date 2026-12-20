@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { deflateRawSync } from 'node:zlib';
 
 // Issue #559: scripts/check-release.mjs refuses a release whose version is not the same
 // everywhere it is written. Every case runs the real script on fixture zips (built by
@@ -223,4 +224,108 @@ describe('check-release.mjs: a crash or a usage error is never a refusal (issue 
     expect(r.code).toBe(2);
     expect(r.stdout).not.toContain('::error::');
   });
+});
+
+describe('check-release.mjs bounds zip headers and decompression (issue #630)', () => {
+  const rawZip = (entries: Array<{ name: string; data: Buffer; method?: 0 | 8 }>): Buffer => {
+    const parts: Buffer[] = [];
+    const central: Buffer[] = [];
+    let offset = 0;
+    for (const e of entries) {
+      const method = e.method ?? 0;
+      const body = method === 8 ? deflateRawSync(e.data, { level: 1 }) : e.data;
+      const name = Buffer.from(e.name);
+      const lh = Buffer.alloc(30);
+      lh.writeUInt32LE(0x04034b50, 0);
+      lh.writeUInt16LE(method, 8);
+      lh.writeUInt32LE(body.length, 18);
+      lh.writeUInt32LE(e.data.length, 22);
+      lh.writeUInt16LE(name.length, 26);
+      const ch = Buffer.alloc(46);
+      ch.writeUInt32LE(0x02014b50, 0);
+      ch.writeUInt16LE(method, 10);
+      ch.writeUInt32LE(body.length, 20);
+      ch.writeUInt32LE(e.data.length, 24);
+      ch.writeUInt16LE(name.length, 28);
+      ch.writeUInt32LE(offset, 42);
+      parts.push(lh, name, body);
+      central.push(ch, name);
+      offset += 30 + name.length + body.length;
+    }
+    const cd = Buffer.concat(central);
+    const end = Buffer.alloc(22);
+    end.writeUInt32LE(0x06054b50, 0);
+    end.writeUInt16LE(entries.length, 8);
+    end.writeUInt16LE(entries.length, 10);
+    end.writeUInt32LE(cd.length, 12);
+    end.writeUInt32LE(offset, 16);
+    return Buffer.concat([...parts, cd, end]);
+  };
+  const writeTmp = (buf: Buffer): string => {
+    const p = join(tmp, `bad-${seq++}.zip`);
+    writeFileSync(p, buf);
+    return p;
+  };
+  const expectZipCrash = (buf: Buffer, marker: string): void => {
+    const r = check(['--tag', `v${V}`, '--zip', writeTmp(buf)]);
+    expect(r.code).toBe(2);
+    expect(r.stdout).not.toContain('::error::');
+    expect(r.stderr).toContain(marker);
+  };
+  const baseZip = (): Buffer => rawZip([{ name: 'a.txt', data: Buffer.from('ok') }]);
+  const cdOffsetOf = (buf: Buffer): number => buf.readUInt32LE(buf.length - 22 + 16);
+
+  test('rejects truncated and corrupt central-directory/local headers and entry ranges', () => {
+    const badCdOff = baseZip();
+    badCdOff.writeUInt32LE(badCdOff.length + 100, badCdOff.length - 22 + 16);
+    expectZipCrash(badCdOff, 'truncated zip central directory header');
+
+    const badCdEntry = baseZip();
+    badCdEntry.writeUInt16LE(0xffff, cdOffsetOf(badCdEntry) + 28);
+    expectZipCrash(badCdEntry, 'truncated zip central directory entry');
+
+    const badLocalOff = baseZip();
+    badLocalOff.writeUInt32LE(badLocalOff.length + 10, cdOffsetOf(badLocalOff) + 42);
+    expectZipCrash(badLocalOff, 'truncated zip local header');
+
+    const badLocalSig = baseZip();
+    badLocalSig.writeUInt32LE(0xdeadbeef, 0);
+    expectZipCrash(badLocalSig, 'corrupt zip local header');
+
+    const badRange = baseZip();
+    badRange.writeUInt32LE(badRange.length + 10, cdOffsetOf(badRange) + 20);
+    expectZipCrash(badRange, 'truncated zip entry');
+  });
+
+  test('rejects a single deflated entry exceeding 64 MiB uncompressed', () => {
+    const z = rawZip([{ name: 'bomb.bin', data: Buffer.alloc(65 * 1024 * 1024), method: 8 }]);
+    expectZipCrash(z, 'exceeds uncompressed size limit of 67108864 bytes');
+  }, 30_000);
+
+  test('rejects multiple deflated entries whose cumulative size exceeds 64 MiB', () => {
+    const chunk = Buffer.alloc(33 * 1024 * 1024);
+    const z = rawZip([
+      { name: 'a.bin', data: chunk, method: 8 },
+      { name: 'b.bin', data: chunk, method: 8 },
+    ]);
+    expectZipCrash(z, 'exceeds uncompressed size limit of 67108864 bytes');
+  }, 30_000);
+
+  test('tracks stored (method 0) entries against the same 64 MiB cumulative cap', () => {
+    const z = rawZip([
+      { name: 'stored.bin', data: Buffer.alloc(16 * 1024 * 1024, 1), method: 0 },
+      { name: 'deflated.bin', data: Buffer.alloc(49 * 1024 * 1024), method: 8 },
+    ]);
+    expectZipCrash(z, 'exceeds uncompressed size limit of 67108864 bytes');
+  }, 30_000);
+
+  test('handles exact 64 MiB boundary followed by a 1-byte deflated entry cleanly', () => {
+    const half = Buffer.alloc(32 * 1024 * 1024);
+    const z = rawZip([
+      { name: 'a.bin', data: half, method: 8 },
+      { name: 'b.bin', data: half, method: 8 },
+      { name: 'c.bin', data: Buffer.from('x'), method: 8 },
+    ]);
+    expectZipCrash(z, 'exceeds uncompressed size limit of 67108864 bytes');
+  }, 30_000);
 });

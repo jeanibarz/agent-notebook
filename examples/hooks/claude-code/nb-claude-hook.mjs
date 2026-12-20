@@ -24,7 +24,7 @@
 import { spawnSync } from 'node:child_process';
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // The exit status is left at 0 by returning, never by process.exit(): on macOS a
@@ -47,11 +47,36 @@ function main() {
     return;
   }
 
+  const stdin = readStdinBounded();
   let data = {};
-  try {
-    data = JSON.parse(readFileSync(0, 'utf-8') || '{}') ?? {};
-  } catch {
-    data = {};
+  if (event === 'stop') {
+    if (stdin.truncated) {
+      process.stderr.write('nb-claude-hook: stdin exceeded 1 MiB; skipping stop hook\n');
+      return;
+    }
+    if (stdin.readErr) {
+      const code = String(stdin.readErr.code ?? stdin.readErr.message ?? 'unknown').replace(/[\x00-\x1f\x7f]/g, ' ');
+      process.stderr.write(`nb-claude-hook: could not read stdin (${code}); skipping stop hook\n`);
+      return;
+    }
+    try {
+      const parsed = JSON.parse(stdin.text);
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        process.stderr.write('nb-claude-hook: invalid JSON payload on stdin; skipping stop hook\n');
+        return;
+      }
+      data = parsed;
+    } catch {
+      process.stderr.write('nb-claude-hook: invalid JSON payload on stdin; skipping stop hook\n');
+      return;
+    }
+  } else if (!stdin.truncated && !stdin.readErr) {
+    try {
+      const parsed = JSON.parse(stdin.text || '{}');
+      data = parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      data = {};
+    }
   }
 
   // Stops that must not nudge (the rules of the 0.12 Stop hook, issue #520): a stop
@@ -77,34 +102,6 @@ function main() {
     } catch {
       return null;
     }
-  }
-
-  /** How to run `nb`: NB_BIN, else the package this file ships in, else `nb` on PATH (not on Windows). */
-  function findNb() {
-    const asCommand = (file) => (/\.[cm]?js$/.test(file) ? [process.execPath, file] : [file]);
-    const bin = (process.env.NB_BIN ?? '').trim();
-    // A path is made absolute (`nb` runs in the project directory); a bare name
-    // such as the default `nb` is looked up on PATH by the spawn.
-    if (bin !== '') return asCommand(/[\\/]/.test(bin) ? resolve(bin) : bin);
-    try {
-      const root = join(HERE, '..', '..', '..');
-      if (JSON.parse(readFileSync(join(root, 'package.json'), 'utf-8')).name === 'agent-notebook') {
-        statSync(join(root, 'dist', 'cli.js'));
-        return [process.execPath, join(root, 'dist', 'cli.js')];
-      }
-    } catch {
-      // not inside the installed package (a copied adapter)
-    }
-    if (process.platform === 'win32') return null;
-    for (const d of (process.env.PATH ?? '').split(delimiter)) {
-      if (!isAbsolute(d)) continue; // never a relative PATH entry, so never the project's own `nb`
-      try {
-        if (statSync(join(d, 'nb')).isFile()) return [join(d, 'nb')];
-      } catch {
-        // not here
-      }
-    }
-    return null;
   }
 
   // The session id becomes one argument: clean it as `nb` does, and never let it
@@ -141,14 +138,15 @@ function main() {
       ? ['retro', '--session', session, '--hook', label, ...(dirOrNull(data.cwd) ? ['--work-dir', data.cwd] : [])]
       : ['brief', '--session', session, '--hook', label, ...(maxChars ? ['--max-chars', maxChars] : []), ...(welcome ? ['--welcome'] : [])];
 
-  const nb = findNb();
+  const resolved = resolveNbCommand({ here: HERE });
+  const nb = resolved.cmd;
   const r = nb ? spawnSync(nb[0], [...nb.slice(1), ...args], { cwd: projectDir, env, encoding: 'utf-8', timeout: 15000, input: '' }) : null;
   // `nb`'s own warnings (a bad NB_RETRO_EXTRA_PROMPT, a skipped shelf) go to the hook log.
   if (r && r.stderr) process.stderr.write(r.stderr);
   let text = r && !r.error && r.status === 0 ? r.stdout : '';
   if (!r || r.error || r.status !== 0) {
     const why = !nb
-      ? 'nb was not found'
+      ? (resolved.error ?? 'nb was not found')
       : r.error
         ? `nb could not run (${r.error.code ?? r.error.message})`
         : r.status === 2
@@ -174,6 +172,190 @@ function main() {
       process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SubagentStart', additionalContext: text.replace(/\n$/, '') } }));
     } else process.stdout.write(JSON.stringify({ decision: 'block', reason: text.replace(/\n$/, '') }));
   }
+}
+
+function defaultIsFile(file) {
+  try {
+    return statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function defaultReadJson(file) {
+  return JSON.parse(readFileSync(file, 'utf-8'));
+}
+
+/**
+ * Read stdin up to `maxBytes` bytes without loading an unbounded payload into memory.
+ * Reads up to `maxBytes + 1` bytes so an exact-limit payload succeeds while anything
+ * larger is marked `truncated`. Retries `EAGAIN`/`EINTR` briefly and never hangs.
+ */
+function readStdinBounded(maxBytes = 1024 * 1024, read = readSync, fd = 0) {
+  const chunks = [];
+  let total = 0;
+  let truncated = false;
+  let readErr = null;
+  let eagainRetries = 0;
+  let eintrRetries = 0;
+  let sleepBuf = null;
+  const MAX_RETRIES = 100;
+  const CHUNK = 65536;
+  try {
+    while (true) {
+      const want = Math.min(CHUNK, maxBytes + 1 - total);
+      if (want <= 0) {
+        truncated = true;
+        break;
+      }
+      const buf = Buffer.allocUnsafe(want);
+      let n;
+      try {
+        n = read(fd, buf, 0, want, null);
+      } catch (err) {
+        if (err && err.code === 'EAGAIN') {
+          if (++eagainRetries > MAX_RETRIES) {
+            readErr = err;
+            break;
+          }
+          if (sleepBuf === null) sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+          Atomics.wait(sleepBuf, 0, 0, 1);
+          continue;
+        }
+        if (err && err.code === 'EINTR') {
+          if (++eintrRetries > MAX_RETRIES) {
+            readErr = err;
+            break;
+          }
+          continue;
+        }
+        readErr = err;
+        break;
+      }
+      if (n === 0) break;
+      eagainRetries = 0;
+      total += n;
+      if (total > maxBytes) {
+        truncated = true;
+        break;
+      }
+      chunks.push(n === buf.length ? buf : buf.subarray(0, n));
+    }
+  } catch (err) {
+    readErr = err;
+  }
+  if (truncated) return { text: '', truncated: true, readErr: null };
+  if (readErr) return { text: '', truncated: false, readErr };
+  return { text: Buffer.concat(chunks, total).toString('utf-8'), truncated: false, readErr: null };
+}
+
+/**
+ * How to run `nb`: NB_BIN, else the package this file ships in, else `nb` on PATH.
+ * On Windows, `.cmd`/`.bat` shims are never passed to a shell (CVE-2024-27980); they are
+ * mapped to a sibling `agent-notebook` `dist/cli.js` and run with Node, or refused with
+ * an error pointing `NB_BIN` at `dist/cli.js`.
+ */
+function resolveNbCommand({
+  platform = process.platform,
+  env = process.env,
+  here = '',
+  cwd = process.cwd(),
+  execPath = process.execPath,
+  isFile = defaultIsFile,
+  readJson = defaultReadJson,
+} = {}) {
+  const isWin = platform === 'win32';
+  const p = isWin ? win32 : posix;
+  const pathDelim = isWin ? ';' : ':';
+  const isJs = (file) => (isWin ? /\.[cm]?js$/i : /\.[cm]?js$/).test(file);
+  const isCmdShim = (file) => /\.(cmd|bat)$/i.test(file);
+  const asCommand = (file) => (isJs(file) ? [execPath, file] : [file]);
+  const cleanName = (file) => p.basename(file).replace(/[\x00-\x1f\x7f]/g, '?');
+  const unmappedMsg = (file) =>
+    `Windows shim "${cleanName(file)}" cannot run without a shell and has no sibling agent-notebook dist/cli.js; point NB_BIN at dist/cli.js`;
+
+  const resolveWinCmdShim = (shimPath) => {
+    const dir = p.dirname(shimPath);
+    const candidates = [
+      p.join(dir, 'node_modules', 'agent-notebook', 'dist', 'cli.js'),
+      p.join(dir, '..', 'agent-notebook', 'dist', 'cli.js'),
+      p.join(dir, '..', 'dist', 'cli.js'),
+    ];
+    for (const cliJs of candidates) {
+      try {
+        if (!isFile(cliJs)) continue;
+        const pkg = readJson(p.join(p.dirname(cliJs), '..', 'package.json'));
+        if (pkg !== null && typeof pkg === 'object' && pkg.name === 'agent-notebook') return cliJs;
+      } catch {
+        // try next layout
+      }
+    }
+    return null;
+  };
+
+  const pathValue = isWin ? (env.PATH ?? env.Path ?? '') : (env.PATH ?? '');
+  const pathDirs = pathValue.split(pathDelim).filter((d) => p.isAbsolute(d));
+
+  const bin = (env.NB_BIN ?? '').trim();
+  if (bin !== '') {
+    if (/[\\/]/.test(bin)) {
+      const full = p.resolve(cwd, bin);
+      if (isWin && isCmdShim(full)) {
+        if (!isFile(full)) return { cmd: null, error: 'nb could not run (ENOENT)' };
+        const cliJs = resolveWinCmdShim(full);
+        return cliJs ? { cmd: [execPath, cliJs], error: null } : { cmd: null, error: unmappedMsg(full) };
+      }
+      return { cmd: asCommand(full), error: null };
+    }
+    if (!isWin) return { cmd: asCommand(bin), error: null };
+    // Bare NB_BIN on Windows: search only absolute PATH entries, never a shell or relative dir.
+    const names = isCmdShim(bin) || /\.(exe|com|[cm]?js)$/i.test(bin) ? [bin] : [`${bin}.exe`, `${bin}.cmd`, `${bin}.bat`];
+    let unmapped = null;
+    for (const d of pathDirs) {
+      for (const name of names) {
+        const candidate = p.join(d, name);
+        if (!isFile(candidate)) continue;
+        if (isCmdShim(candidate)) {
+          const cliJs = resolveWinCmdShim(candidate);
+          if (cliJs) return { cmd: [execPath, cliJs], error: null };
+          if (unmapped === null) unmapped = candidate;
+          continue;
+        }
+        return { cmd: asCommand(candidate), error: null };
+      }
+    }
+    if (unmapped !== null) return { cmd: null, error: unmappedMsg(unmapped) };
+    return { cmd: null, error: null };
+  }
+
+  try {
+    const root = p.join(here, '..', '..', '..');
+    const pkg = readJson(p.join(root, 'package.json'));
+    const cliJs = p.join(root, 'dist', 'cli.js');
+    if (pkg !== null && typeof pkg === 'object' && pkg.name === 'agent-notebook' && isFile(cliJs)) {
+      return { cmd: [execPath, cliJs], error: null };
+    }
+  } catch {
+    // not inside the installed package (a copied adapter)
+  }
+
+  let unmapped = null;
+  for (const d of pathDirs) {
+    const names = isWin ? ['nb.exe', 'nb.cmd', 'nb.bat'] : ['nb'];
+    for (const name of names) {
+      const candidate = p.join(d, name);
+      if (!isFile(candidate)) continue;
+      if (isWin && isCmdShim(candidate)) {
+        const cliJs = resolveWinCmdShim(candidate);
+        if (cliJs) return { cmd: [execPath, cliJs], error: null };
+        if (unmapped === null) unmapped = candidate;
+        continue;
+      }
+      return { cmd: [candidate], error: null };
+    }
+  }
+  if (unmapped !== null) return { cmd: null, error: unmappedMsg(unmapped) };
+  return { cmd: null, error: null };
 }
 
 /**

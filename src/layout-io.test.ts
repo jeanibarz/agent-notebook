@@ -161,15 +161,32 @@ describe('writeLayout: an exclusive 0600 temporary file, then a rename (FR-PLACE
     expect(readdirSync(parent)).toEqual([]);
   });
 
-  test('a temporary file left by a dead writer is swept once old, and a fresh one is left alone', async () => {
+  test('a temporary or aside file left by a dead writer is swept once old, and fresh ones and symlinks are left alone', async () => {
     mkdirSync(projects, { recursive: true, mode: 0o700 });
-    const old = join(projects, `.layout.123.${'a'.repeat(16)}.tmp`);
-    const fresh = join(projects, `.layout.124.${'b'.repeat(16)}.tmp`);
-    writeFileSync(old, 'x');
-    writeFileSync(fresh, 'x');
-    utimesSync(old, new Date(Date.now() - 3_600_000), new Date(Date.now() - 3_600_000));
+    const oldLayout = join(projects, `.layout.123.${'a'.repeat(16)}.tmp`);
+    const freshLayout = join(projects, `.layout.124.${'b'.repeat(16)}.tmp`);
+    const oldFirstTmp = join(projects, `.first-start.125.${'c'.repeat(16)}.tmp`);
+    const freshFirstTmp = join(projects, `.first-start.126.${'d'.repeat(16)}.tmp`);
+    const oldFirstOld = join(projects, `.first-start.127.${'e'.repeat(16)}.old`);
+    const freshFirstOld = join(projects, `.first-start.128.${'f'.repeat(16)}.old`);
+    const past = new Date(Date.now() - 3_600_000);
+    for (const f of [oldLayout, freshLayout, oldFirstTmp, freshFirstTmp, oldFirstOld, freshFirstOld]) {
+      writeFileSync(f, 'x');
+    }
+    for (const f of [oldLayout, oldFirstTmp, oldFirstOld]) {
+      utimesSync(f, past, past);
+    }
+    const expected = ['.layout', `.first-start.126.${'d'.repeat(16)}.tmp`, `.first-start.128.${'f'.repeat(16)}.old`, `.layout.124.${'b'.repeat(16)}.tmp`];
+    if (!isWin) {
+      const target = join(tmp, 'keep-target');
+      const linkName = `.first-start.129.${'0'.repeat(16)}.tmp`;
+      writeFileSync(target, 'keep');
+      symlinkSync(target, join(projects, linkName));
+      expected.push(linkName);
+    }
     await writeLayout(projects, 'own');
-    expect(readdirSync(projects).sort()).toEqual(['.layout', `.layout.124.${'b'.repeat(16)}.tmp`]);
+    expect(readdirSync(projects).sort()).toEqual(expected.sort());
+    if (!isWin) expect(readFileSync(join(tmp, 'keep-target'), 'utf-8')).toBe('keep');
   });
 
   test('50 writes at once leave one whole answer and no temporary file', async () => {
