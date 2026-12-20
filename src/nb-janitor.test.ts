@@ -3,7 +3,7 @@ import { chmodSync, linkSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } 
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 
 // End-to-end coverage for the offline janitor's section 5 — shelf co-access
 // (issue #107). The janitor is a standalone zero-dependency Node script, so we
@@ -810,7 +810,7 @@ describe('nb-janitor resilience, prototype safety and rotation dedup', () => {
     }
   });
 
-  test.skipIf(isWin)('symlink or FIFO usage log is skipped without hanging, and human mode ignores EPIPE', () => {
+  test.skipIf(isWin)('symlink or FIFO usage log is skipped without hanging', () => {
     const target = join(dir, 'target.log');
     writeFileSync(target, `${new Date().toISOString()}\tsecret\tshow\tok\t1ms\ts1\n`, 'utf-8');
     symlinkSync(target, join(dir, '.nb-usage.log'));
@@ -826,15 +826,37 @@ describe('nb-janitor resilience, prototype safety and rotation dedup', () => {
       expect(rFifo.status).toBe(0);
       expect(JSON.parse(rFifo.stdout).usageRows).toBe(0);
       expect(rFifo.stderr).toContain('not a regular file');
-      rmSync(join(dir, '.nb-usage.log'));
     }
+  });
 
-    for (let i = 0; i < 30; i++) writeFileSync(join(dir, `shelf-${i}.md`), '1\tlesson text\n', 'utf-8');
-    const rPipe = spawnSync('sh', ['-c', 'node "$1" | head -n 1', 'sh', janitor], {
-      env: { ...process.env, NB_DIR: dir },
-      encoding: 'utf-8',
-      timeout: 5000,
+  test.skipIf(isWin)('human mode exits 0 with empty stderr when reader closes pipe early (EPIPE)', async () => {
+    // Generate >128 KiB of human output (silentShelves in section 4 is uncapped) using a
+    // shared `.`-namespace stem so shelfDups stays O(1) per pair, and close the read end
+    // immediately on first data so node genuinely hits EPIPE; assert node's own exit code
+    // is 0 and stderr is empty (a shell pipeline would hide node exiting 1).
+    const pad = 'x'.repeat(80);
+    for (let i = 0; i < 1200; i++) writeFileSync(join(dir, `ep.${String(i).padStart(4, '0')}-${pad}.md`), '1\tlesson text\n', 'utf-8');
+    const pipeResult = await new Promise<{ code: number | null; stderr: string; bytes: number }>((resolve, reject) => {
+      const child = spawn(process.execPath, [janitor], {
+        env: { ...process.env, NB_DIR: dir },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stderr = '';
+      let bytes = 0;
+      let closed = false;
+      child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf-8'); });
+      child.stdout.on('data', (chunk: Buffer) => {
+        bytes += chunk.length;
+        if (!closed) {
+          closed = true;
+          child.stdout.destroy();
+        }
+      });
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, stderr, bytes }));
     });
-    expect(rPipe.status).toBe(0);
+    expect(pipeResult.bytes).toBeGreaterThan(0);
+    expect(pipeResult.code).toBe(0);
+    expect(pipeResult.stderr).toBe('');
   });
 });

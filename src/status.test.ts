@@ -681,7 +681,9 @@ describe('the facts are read from two logs, merged by timestamp, and never throw
     expect(gatherFacts(input(), { ...base, readdir: err('EACCES') }).live.folder).toBe('unreadable');
     expect(gatherFacts(input(), { ...base, writable: () => { throw new Error('EACCES'); } }).live.log).toBe('unwritable');
     expect(gatherFacts(input(), { ...base, lstat: err('ENOENT') }).live.log).toBe('absent');
-    expect(gatherFacts(input(), { ...base, lstat: err('ENOENT'), writable: () => false }).live.log).toBe('unwritable');
+    const checked: string[] = [];
+    expect(gatherFacts(input(), { ...base, lstat: err('ENOENT'), writable: (p) => { checked.push(p); return false; } }).live.log).toBe('unwritable');
+    expect(checked).toEqual(['/nb/shared']);
     expect(gatherFacts(input(), { ...base, lstat: err('ENOENT'), writable: () => { throw new Error('EROFS'); } }).live.log).toBe('unwritable');
     expect(decideStatus(gatherFacts(input(), { ...base, lstat: err('ENOENT'), writable: () => false }), NOW).code).toBe('broken_log');
     expect(gatherFacts(input(), base).live.log).toBe('ok');

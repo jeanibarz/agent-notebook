@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeEach, afterEach } from 'vitest';
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -421,9 +421,8 @@ describe('nb brief validation, trimming and Unicode safety', () => {
       expect(res.status, args.join(' ')).toBe(1);
     }
     expect(spawnSync(process.execPath, [CLI, 'place', '--json'], { cwd: r, env, encoding: 'utf-8' }).stdout).not.toContain('"kind":"own"');
-    expect(() => readOrEmpty(join(projects, 'acme-widget'))).not.toThrow();
-    expect(readOrEmpty(join(projects, 'acme-widget'))).toBeNull();
-    expect(readOrEmpty(join(projects, '.seen-acme-widget'))).toBeNull();
+    expect(existsSync(join(projects, 'acme-widget'))).toBe(false);
+    expect(existsSync(join(projects, '.seen-acme-widget'))).toBe(false);
   });
 
   test('layered nb brief truncates descriptions by code points before escaping', () => {
@@ -449,11 +448,3 @@ describe('nb brief validation, trimming and Unicode safety', () => {
     expect(r.out).toMatch(/# \d+ more notebooks not shown \(this index is capped at 4000 characters\) — nb list --limit 250/);
   });
 });
-
-function readOrEmpty(p: string): string | null {
-  try {
-    return execFileSync('node', ['-e', 'const fs=require("fs");process.stdout.write(String(fs.existsSync(process.argv[1])))', p], { encoding: 'utf-8' }) === 'true' ? p : null;
-  } catch {
-    return null;
-  }
-}

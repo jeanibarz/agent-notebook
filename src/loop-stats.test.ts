@@ -86,9 +86,9 @@ describe('nb stats performance and signal invariants', () => {
     const t3 = at(1 * 3600_000);
     const rows = [
       `${t1}\tshelfA\tvote\tok\t2ms\ts1\te1\tup`,
+      `${t3}\tshelfA\tvote\tok\t2ms\ts2\te2\tdown`, // cross-session reversal & newest vote placed before older vote
       `${t2}\tshelfA\tvote\tok\t2ms\ts1\te1\tdown`, // same-session reversal: NOT cross-session
       `${t2}\tshelfA\tvote\tok\t2ms\ts1\te2\tup`,
-      `${t3}\tshelfA\tvote\tok\t2ms\ts2\te2\tdown`, // cross-session reversal: IS flagged
       `${t1}\tshelfA\tsearch\tok\t2ms\ts2\t\tno-match\t\t\t\tmissing term`,
       `${t3}\tshelfA\tadd\tok\t2ms\ts2\te3\taccepted`,
     ];

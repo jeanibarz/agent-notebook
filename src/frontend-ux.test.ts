@@ -50,9 +50,9 @@ describe('docs/visual-explainer.html print visibility', () => {
   test('@media print makes unrevealed .reveal sections visible', () => {
     const html = readFileSync(join(root, 'docs', 'visual-explainer.html'), 'utf-8');
     const printBlock = /@media\s+print\s*\{[\s\S]*?\}\s*\}/i.exec(html)?.[0] ?? '';
-    expect(printBlock).toContain('.js .reveal:not(.in)');
-    expect(printBlock).toContain('opacity: 1');
-    expect(printBlock).toContain('transform: none');
+    const revealRule = /\.js\s+\.reveal:not\(\.in\)\s*\{[^}]*\}/.exec(printBlock)?.[0] ?? '';
+    expect(revealRule).toContain('opacity: 1');
+    expect(revealRule).toContain('transform: none');
   });
 });
 
