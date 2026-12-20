@@ -26,7 +26,7 @@
 import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, renameSync, rmdirSync, unlinkSync, type BigIntStats } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
-import { acquireLock, readShelf, releaseLock, staleLockMs, type LockHandle } from './notebook.js';
+import { acquireLock, NbError, readShelf, releaseLock, staleLockMs, type LockHandle } from './notebook.js';
 
 /** Test-only hooks, called synchronously inside the locked section (issue #551). Never set outside tests. */
 export interface PlaceHooks {
@@ -150,14 +150,26 @@ export function sharedName(shelf: string, project: string): string {
   return shelf.toLowerCase().endsWith(`@${project}`) ? shelf : `${shelf}@${project}`;
 }
 
+/**
+ * Read directory entries, treating only `ENOENT` as empty (mirrors `listShelves`
+ * in `notebook.ts`). Any other error throws with the directory and errno code.
+ */
+function readDirOrEmpty(dir: string): string[] {
+  try {
+    return readdirSync(dir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === 'ENOENT') return [];
+    if (typeof code !== 'string' || code === '') throw err;
+    throw Object.assign(new Error(`cannot read directory ${JSON.stringify(dir)} (${code})`, { cause: err }), {
+      code,
+    });
+  }
+}
+
 /** The shelves of a folder whose name ends in `@<project>` (in any letter case, as the write guard reads it), regular files only. */
 export function projectShelves(dir: string, project: string): string[] {
-  let names: string[];
-  try {
-    names = readdirSync(dir);
-  } catch {
-    return [];
-  }
+  const names = readDirOrEmpty(dir);
   const suffix = `@${project}.md`;
   return names
     .filter((n) => n.toLowerCase().endsWith(suffix) && !n.startsWith('.') && isFile(join(dir, n)))
@@ -175,12 +187,7 @@ function isFile(p: string): boolean {
 
 /** Every regular `*.md` shelf of a folder, as shelf names. */
 export function allShelves(dir: string): string[] {
-  let names: string[];
-  try {
-    names = readdirSync(dir);
-  } catch {
-    return [];
-  }
+  const names = readDirOrEmpty(dir);
   return names.filter((n) => n.endsWith('.md') && !n.startsWith('.') && isFile(join(dir, n))).map((n) => n.slice(0, -3)).sort();
 }
 
@@ -456,7 +463,14 @@ function present(p: string): boolean {
  */
 export async function placeOwn(shared: string, projectsDir: string, project: string, hooks: PlaceHooks = {}, opts: PlaceOwnOptions = {}): Promise<PlaceMove> {
   const target = join(projectsDir, project);
+  const parent = dirname(projectsDir);
+  const notOwnDir = (p: string): NbError =>
+    new NbError('bad_args', `${p} is not a plain folder of yours (a link, a file, or another user's folder), so nb does not write in it.`);
+  if (present(parent) && !isOwnRealDir(parent)) throw notOwnDir(parent);
+  if (present(projectsDir) && !isOwnRealDir(projectsDir)) throw notOwnDir(projectsDir);
   mkdirSync(projectsDir, { recursive: true, mode: 0o700 });
+  if (!isOwnRealDir(parent)) throw notOwnDir(parent);
+  if (!isOwnRealDir(projectsDir)) throw notOwnDir(projectsDir);
   mkdirSync(shared, { recursive: true });
   // A new folder is filled while it is still a staging folder, then renamed into
   // place. An existing folder is filled holding its own lock as well, since its
@@ -486,10 +500,10 @@ export async function placeOwn(shared: string, projectsDir: string, project: str
     if (created && present(target)) {
       throw new Error(`projects/${project} exists but is not a folder nb can use (a link, or another user's); nothing changed.`);
     }
-    const into = created ? join(projectsDir, `.new-${project}-${process.pid}`) : target;
-    if (created) mkdirSync(into, { mode: 0o700 });
     const shelves = projectShelves(shared, project);
     const lessons = new Map(shelves.map((s) => [s, lessonsIn(shared, s)]));
+    const into = created ? join(projectsDir, `.new-${project}-${process.pid}`) : target;
+    if (created) mkdirSync(into, { mode: 0o700 });
     let linked: Map<string, BigIntStats>;
     try {
       hooks.beforeLink?.();
@@ -555,12 +569,7 @@ function sameFile(a: string, b: string): boolean {
  */
 export function sharedBlockers(shared: string, own: string, project: string): { foreign: string[]; clashes: string[] } {
   const foreign: string[] = [];
-  let names: string[] = [];
-  try {
-    names = readdirSync(own);
-  } catch {
-    // unreadable: the move below reports the error
-  }
+  const names = readDirOrEmpty(own);
   for (const n of names) {
     if (n === '.nb.lock') continue; // held by a running call, or stale: `withLock` handles it
     if (isNbOwnFile(n)) continue;

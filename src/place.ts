@@ -106,6 +106,16 @@ function currentUid(): number | null {
 export function scanProjects(projectsDir: string, uid: number | null = currentUid()): { folders: string[]; rejected: Map<string, string>; error: string | null } {
   const folders: string[] = [];
   const rejected = new Map<string, string>();
+  let st;
+  try {
+    st = lstatSync(projectsDir);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    return { folders, rejected, error: code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : (code ?? 'error') };
+  }
+  if (st.isSymbolicLink()) return { folders, rejected, error: 'a symbolic link' };
+  if (!st.isDirectory()) return { folders, rejected, error: 'not a folder' };
+  if (uid !== null && st.uid !== uid) return { folders, rejected, error: 'owned by another user' };
   let names: string[];
   try {
     names = readdirSync(projectsDir);

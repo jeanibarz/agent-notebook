@@ -150,34 +150,235 @@ GIT_LOCK_WAIT_S="${NB_BACKUP_GIT_LOCK_WAIT:-12}"
 case "$GIT_LOCK_WAIT_S" in ''|*[!0-9]*) GIT_LOCK_WAIT_S=12 ;; esac
 GIT_LOCK_STALE_S=30
 GIT_LOCK_HELD=0
+GIT_LOCK_OWNER=""
 GIT_LOCK_FAIL=""       # why acquire_git_lock gave up: "busy" | "unwritable"
 GIT_LOCK_ELAPSED=0     # seconds actually spent waiting, for the "busy" message
+GIT_OP_TIMEOUT=20      # per-op timeout (< GIT_LOCK_STALE_S) for git add/diff/commit
+
+HAS_TIMEOUT=0
+if command -v timeout >/dev/null 2>&1 && timeout 1 true >/dev/null 2>&1; then
+    HAS_TIMEOUT=1
+fi
+
+run_git_timed() {
+    if [ "$HAS_TIMEOUT" -eq 1 ]; then
+        timeout "$GIT_OP_TIMEOUT" git "$@"
+    else
+        git "$@"
+    fi
+}
+
+rand_hex() {
+    local h=""
+    if [ -r /dev/urandom ]; then
+        h="$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \t\n\r')"
+    fi
+    if [ -z "$h" ]; then
+        h="$(printf '%04x%04x%04x%04x' "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM")"
+    fi
+    printf '%s\n' "$h"
+}
+
+is_real_dir() { [ ! -L "$1" ] && [ -d "$1" ]; }
+is_real_file() { [ ! -L "$1" ] && [ -f "$1" ]; }
 
 lock_mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null; }
+lock_id() { stat -c '%d:%i' "$1" 2>/dev/null || stat -f '%d:%i' "$1" 2>/dev/null; }
+lock_birthtime() {
+    local b=""
+    b="$(stat -c %W "$1" 2>/dev/null || stat -f %B "$1" 2>/dev/null)" || true
+    case "$b" in ''|0|-*|*[!0-9]*) printf '0\n' ;; *) printf '%s\n' "$b" ;; esac
+}
 
+read_lock_owner() {
+    local owner="$1/owner" val=""
+    is_real_file "$owner" || return 1
+    IFS= read -r val < "$owner" 2>/dev/null || [ -n "$val" ] || return 1
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    [ -n "$val" ] || return 1
+    printf '%s\n' "$val"
+}
+
+# Write `<lock>/owner` exclusively (noclobber = O_CREAT|O_EXCL, no symlink follow).
+# Returns: 0 = ok, 1 = lock vanished or foreign owner present (do NOT hold),
+#          2 = other write error (caller tracks empty-owner fallback).
+write_lock_owner() {
+    local lock="$1" token="$2" owner="$1/owner"
+    is_real_dir "$lock" || return 1
+    if ( set -C; printf '%s' "$token" > "$owner" ) 2>/dev/null; then
+        return 0
+    fi
+    if ! is_real_dir "$lock" || [ -e "$owner" ] || [ -L "$owner" ]; then
+        return 1
+    fi
+    return 2
+}
+
+remove_lock_dir() {
+    local lock="$1"
+    rm -f "${lock}/owner" 2>/dev/null || true
+    rmdir "${lock}/reap" 2>/dev/null || true
+    rmdir "$lock" 2>/dev/null || true
+}
+
+# Release `.nb-git.lock` only if it is still a real directory carrying our own
+# `owner` token (issue #624). Serializes on `<lock>/reap` with stale stealers.
 release_git_lock() {
-    if [ "$GIT_LOCK_HELD" -eq 1 ]; then
-        rmdir "$GIT_LOCK" 2>/dev/null || true
-        GIT_LOCK_HELD=0
+    if [ "$GIT_LOCK_HELD" -ne 1 ]; then
+        return 0
+    fi
+    GIT_LOCK_HELD=0
+    local token="$GIT_LOCK_OWNER"
+    GIT_LOCK_OWNER=""
+    if [ -z "$token" ]; then
+        if is_real_dir "$GIT_LOCK"; then
+            remove_lock_dir "$GIT_LOCK"
+        fi
+        return 0
+    fi
+    local reap="${GIT_LOCK}/reap" have_mutex=0 cant_reap=0 absent=0 i=0 cur=""
+    while [ "$i" -lt 20 ]; do
+        if mkdir "$reap" 2>/dev/null; then
+            have_mutex=1
+            break
+        fi
+        if ! is_real_dir "$GIT_LOCK"; then
+            return 0
+        fi
+        if [ ! -e "$reap" ] && [ ! -L "$reap" ]; then
+            absent=$((absent + 1))
+            if [ "$absent" -ge 3 ]; then
+                cant_reap=1
+                break
+            fi
+        else
+            absent=0
+        fi
+        sleep 0.02 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
+    if [ "$have_mutex" -ne 1 ] && [ "$cant_reap" -ne 1 ]; then
+        return 0
+    fi
+    if is_real_dir "$GIT_LOCK"; then
+        cur="$(read_lock_owner "$GIT_LOCK" || true)"
+        if [ "$cur" = "$token" ]; then
+            remove_lock_dir "$GIT_LOCK"
+            have_mutex=0
+        fi
+    fi
+    if [ "$have_mutex" -eq 1 ]; then
+        rmdir "$reap" 2>/dev/null || true
     fi
 }
 trap release_git_lock EXIT
 
+# Reclaim a stale `.nb-git.lock` using the same owner-token + `reap`-mutex
+# protocol as nb-git-wrapper.mjs and src/notebook.ts (issue #624).
+try_steal_stale_git_lock() {
+    local lock="$1"
+    local observed="" mt="" now="" pre_id="" pre_birth=""
+    local reap="${lock}/reap" rm_mt=""
+    local cur="" mt2="" id2="" birth2="" aside=""
+    observed="$(read_lock_owner "$lock" || true)"
+    is_real_dir "$lock" || return 1
+    now="$(date +%s)"
+    if [ -n "$observed" ]; then
+        is_real_file "${lock}/owner" || return 1
+        mt="$(lock_mtime "${lock}/owner")"
+    else
+        mt="$(lock_mtime "$lock")"
+    fi
+    if [ -z "$mt" ] || [ $((now - mt)) -le "$GIT_LOCK_STALE_S" ]; then
+        return 1
+    fi
+    pre_id="$(lock_id "$lock")"
+    pre_birth="$(lock_birthtime "$lock")"
+    if ! mkdir "$reap" 2>/dev/null; then
+        # Clear an abandoned `reap` left by a crashed stealer/releaser.
+        if is_real_dir "$reap"; then
+            rm_mt="$(lock_mtime "$reap")"
+            if [ -n "$rm_mt" ] && [ $(( $(date +%s) - rm_mt )) -gt "$GIT_LOCK_STALE_S" ]; then
+                rmdir "$reap" 2>/dev/null || true
+            fi
+        fi
+        return 1
+    fi
+    if ! is_real_dir "$lock"; then
+        rmdir "$reap" 2>/dev/null || true
+        return 1
+    fi
+    cur="$(read_lock_owner "$lock" || true)"
+    if [ "$cur" != "$observed" ]; then
+        rmdir "$reap" 2>/dev/null || true
+        return 1
+    fi
+    if [ -n "$observed" ]; then
+        if ! is_real_file "${lock}/owner"; then
+            rmdir "$reap" 2>/dev/null || true
+            return 1
+        fi
+        mt2="$(lock_mtime "${lock}/owner")"
+        if [ -z "$mt2" ] || [ $(( $(date +%s) - mt2 )) -le "$GIT_LOCK_STALE_S" ]; then
+            rmdir "$reap" 2>/dev/null || true
+            return 1
+        fi
+    else
+        # Ownerless: mkdir(reap) bumped lock mtime, so confirm same dir identity
+        # (dev:ino + birthtime equality) and re-confirm still ownerless above.
+        id2="$(lock_id "$lock")"
+        birth2="$(lock_birthtime "$lock")"
+        if [ -z "$pre_id" ] || [ "$id2" != "$pre_id" ]; then
+            rmdir "$reap" 2>/dev/null || true
+            return 1
+        fi
+        if [ "$pre_birth" -gt 0 ] && [ "$birth2" -gt 0 ] && [ "$birth2" -ne "$pre_birth" ]; then
+            rmdir "$reap" 2>/dev/null || true
+            return 1
+        fi
+    fi
+    aside="${lock}.stale.$$.$(rand_hex)"
+    if [ ! -e "$aside" ] && [ ! -L "$aside" ] && mv "$lock" "$aside" 2>/dev/null; then
+        rm -rf "$aside"
+        return 0
+    fi
+    rmdir "$reap" 2>/dev/null || true
+    return 1
+}
+
 acquire_git_lock() {
-    local waited=0 absent=0 mt now aside start
+    local waited=0 absent=0 start token wrc
     start="$(date +%s)"
     while :; do
         if mkdir "$GIT_LOCK" 2>/dev/null; then
-            GIT_LOCK_HELD=1
-            return 0
+            token="$$.$(rand_hex)"
+            wrc=0
+            write_lock_owner "$GIT_LOCK" "$token" || wrc=$?
+            if [ "$wrc" -eq 0 ]; then
+                GIT_LOCK_OWNER="$token"
+                GIT_LOCK_HELD=1
+                return 0
+            elif [ "$wrc" -eq 2 ]; then
+                GIT_LOCK_OWNER=""
+                GIT_LOCK_HELD=1
+                return 0
+            fi
+            if [ "$waited" -ge $((GIT_LOCK_WAIT_S * 5)) ]; then
+                GIT_LOCK_FAIL=busy
+                GIT_LOCK_ELAPSED=$(( $(date +%s) - start ))
+                return 1
+            fi
+            waited=$((waited + 1))
+            continue
         fi
-        # mkdir failed but the lock directory is absent. Either the holder
-        # released it between our mkdir and this check (a real race — just retry,
-        # issue #371), or the store is unwritable and waiting won't help. Tell
-        # them apart by retrying: a released lock is free on the next mkdir, an
-        # unwritable store keeps failing, so give up only after 3 consecutive
-        # absent-and-failed attempts (the wrapper's errno check has no such window).
-        if [ ! -d "$GIT_LOCK" ]; then
+        # Symlink or non-directory at GIT_LOCK: never follow, steal, or remove.
+        if [ -L "$GIT_LOCK" ] || { [ -e "$GIT_LOCK" ] && [ ! -d "$GIT_LOCK" ]; }; then
+            absent=0
+        elif [ ! -e "$GIT_LOCK" ]; then
+            # mkdir failed but the lock directory is absent. Either the holder
+            # released it between our mkdir and this check (a real race — just retry,
+            # issue #371), or the store is unwritable and waiting won't help.
             absent=$((absent + 1))
             if [ "$absent" -ge 3 ]; then
                 GIT_LOCK_FAIL=unwritable
@@ -185,19 +386,9 @@ acquire_git_lock() {
             fi
             sleep 0.05 2>/dev/null || true
             continue
-        fi
-        absent=0
-        mt="$(lock_mtime "$GIT_LOCK")"
-        now="$(date +%s)"
-        if [ -n "$mt" ] && [ $((now - mt)) -gt "$GIT_LOCK_STALE_S" ]; then
-            # Claim the stale lock atomically by renaming it aside: only one
-            # racer's mv wins, so two waiters can't both delete a fresh successor.
-            aside="${GIT_LOCK}.stale.$$"
-            if mv "$GIT_LOCK" "$aside" 2>/dev/null; then
-                rm -rf "$aside"
-            fi
-            # Retry the mkdir, but still count this pass toward the wait budget
-            # below, so an undeletable stale lock can't spin us forever.
+        else
+            absent=0
+            try_steal_stale_git_lock "$GIT_LOCK" || true
         fi
         if [ "$waited" -ge $((GIT_LOCK_WAIT_S * 5)) ]; then
             GIT_LOCK_FAIL=busy
@@ -235,32 +426,47 @@ if INPROGRESS="$(in_progress_reason)"; then
     exit 1
 fi
 
-# 1) Commit any straggler changes (per-change auto-commit may be off). First make
-#    sure this script's own transient files are ignored, so `git add -A` can't
-#    sweep the backup log it just wrote back into history and churn a commit every
-#    run (issue #274).
-ensure_gitignore
+# 1) Commit any straggler changes (per-change auto-commit may be off). Seed/top
+#    up `.gitignore` INSIDE `.nb-git.lock` so we never race with nb-git-wrapper's
+#    locked ensureGitignore (issue #624), and so `git add -A` can't sweep the
+#    backup log back into history (issue #274).
 if acquire_git_lock; then
     if INPROGRESS="$(in_progress_reason)"; then
         log "MERGE IN PROGRESS (${INPROGRESS}) — resolve it, then rerun; commit and push skipped"
         release_git_lock
         exit 1
     fi
-    if ! git add -A 2>>"$LOG_FILE"; then
+    ensure_gitignore
+    ADD_RC=0
+    # Exclude the transient git lock dir/owner file (and any stale-steal debris)
+    # so holding `.nb-git.lock` during `git add -A` never commits `.nb-git.lock/owner`
+    # or breaks idempotency on stores whose `.gitignore` predates issue #624.
+    run_git_timed add -A -- . ':(exclude).nb-git.lock' ':(exclude).nb-git.lock.stale.*' 2>>"$LOG_FILE" || ADD_RC=$?
+    if [ "$ADD_RC" -eq 124 ]; then
+        log "ADD TIMED OUT after ${GIT_OP_TIMEOUT}s — commit and push skipped"
+        release_git_lock
+        exit 1
+    elif [ "$ADD_RC" -ne 0 ]; then
         log "ADD FAILED — see log; commit and push skipped"
         release_git_lock
         exit 1
     fi
     DIFF_RC=0
-    git diff --cached --quiet || DIFF_RC=$?
+    run_git_timed diff --cached --quiet || DIFF_RC=$?
     if [ "$DIFF_RC" -ne 0 ] && [ "$DIFF_RC" -ne 1 ]; then
         log "DIFF FAILED (exit ${DIFF_RC}) — see log; commit and push skipped"
         release_git_lock
         exit 1
     fi
     if [ "$DIFF_RC" -eq 1 ]; then
-        if git commit --quiet -m "nb-backup ${DATESTAMP}" 2>>"$LOG_FILE"; then
+        COMMIT_RC=0
+        run_git_timed commit --quiet -m "nb-backup ${DATESTAMP}" 2>>"$LOG_FILE" || COMMIT_RC=$?
+        if [ "$COMMIT_RC" -eq 0 ]; then
             log "committed straggler changes"
+        elif [ "$COMMIT_RC" -eq 124 ]; then
+            log "COMMIT TIMED OUT after ${GIT_OP_TIMEOUT}s — push skipped"
+            release_git_lock
+            exit 1
         elif [ -z "$(git config user.email 2>/dev/null)" ] || [ -z "$(git config user.name 2>/dev/null)" ]; then
             # The quick-start versioning setup is `git init` only
             # (docs/harness-setup.md#git-versioning) and never sets a commit
@@ -337,7 +543,7 @@ if [[ ! "$PUSH_TIMEOUT" =~ $PUSH_TIMEOUT_RE ]]; then
     log "CONFIG ERROR: NB_BACKUP_PUSH_TIMEOUT='${PUSH_TIMEOUT}' is not a valid timeout duration (expected e.g. 300 or 5m); falling back to 300"
     PUSH_TIMEOUT=300
 fi
-if [ "$PUSH_TIMEOUT" != "0" ] && command -v timeout >/dev/null 2>&1 && timeout 1 true >/dev/null 2>&1; then
+if [ "$PUSH_TIMEOUT" != "0" ] && [ "$HAS_TIMEOUT" -eq 1 ]; then
     push() { timeout "$PUSH_TIMEOUT" git push --quiet origin "$BRANCH"; }
 else
     push() { git push --quiet origin "$BRANCH"; }

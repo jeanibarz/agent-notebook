@@ -60,9 +60,25 @@
 //   written first and is never delayed or lost by a git concern.
 
 import { createRequire } from 'node:module';
+import { randomBytes } from 'node:crypto';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
-import { existsSync, writeFileSync, mkdirSync, rmdirSync, rmSync, renameSync, statSync, readdirSync } from 'node:fs';
+import {
+  existsSync,
+  writeFileSync,
+  mkdirSync,
+  rmdirSync,
+  rmSync,
+  renameSync,
+  lstatSync,
+  openSync,
+  fstatSync,
+  readSync,
+  closeSync,
+  unlinkSync,
+  readdirSync,
+  constants as fsConstants,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 
@@ -185,21 +201,200 @@ const GIT_LOCK_STALE_MS = 30_000;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const OWNER_FILE = 'owner';
+const REAP_DIR = 'reap';
+
+function lstatOrNull(path) {
+  try {
+    return lstatSync(path);
+  } catch {
+    return null;
+  }
+}
+
+/** Read `<lock>/owner` without following symlinks or blocking on a FIFO. */
+function readLockOwner(lock) {
+  const ownerPath = join(lock, OWNER_FILE);
+  let fd;
+  try {
+    if (!lstatSync(ownerPath).isFile()) return null;
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+    fd = openSync(ownerPath, flags);
+    if (!fstatSync(fd).isFile()) return null;
+    const buf = Buffer.alloc(128);
+    const n = readSync(fd, buf, 0, buf.length, 0);
+    return buf.toString('utf-8', 0, n).trim() || null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* best-effort close */
+      }
+    }
+  }
+}
+
+/** Empty and remove a lock dir (throws if already gone or non-empty). */
+function removeLockDir(lock) {
+  try {
+    unlinkSync(join(lock, OWNER_FILE));
+  } catch {
+    /* legacy lock has none */
+  }
+  try {
+    rmdirSync(join(lock, REAP_DIR));
+  } catch {
+    /* no reap dir */
+  }
+  rmdirSync(lock);
+}
+
+/**
+ * Reclaim a stale `.nb-git.lock` using the same owner-token + `reap`-mutex
+ * protocol as `src/notebook.ts` (issue #624):
+ *   - Read `owner` before `lstat` so (token, stale) comes from one generation.
+ *   - Never follow, rename, or remove a symlink or non-directory at `lock`.
+ *   - Acquire `<lock>/reap` via atomic `mkdir`, then re-verify inside `reap`
+ *     that `lock` is still a real directory, `owner` still matches `observed`,
+ *     and it is still stale (via `owner` mtime, or dev/ino + birthtime identity
+ *     for legacy ownerless locks since `mkdir(reap)` bumps the dir mtime).
+ *   - Rename aside with a random nonce before removing.
+ */
+function tryStealStaleGitLock(lock, staleMs) {
+  const now = Date.now();
+  const observed = readLockOwner(lock);
+  const st = lstatOrNull(lock);
+  if (!st || !st.isDirectory()) return false;
+  if (observed !== null) {
+    const ost = lstatOrNull(join(lock, OWNER_FILE));
+    if (!ost || !ost.isFile() || now - ost.mtimeMs <= staleMs) return false;
+  } else if (now - st.mtimeMs <= staleMs) {
+    return false;
+  }
+  const preDev = st.dev;
+  const preIno = st.ino;
+  const preBirth = st.birthtimeMs || 0;
+  const reap = join(lock, REAP_DIR);
+  let haveMutex = false;
+  try {
+    mkdirSync(reap);
+    haveMutex = true;
+  } catch (err) {
+    const code = err && err.code;
+    if (code === 'EEXIST') {
+      // Abandoned `reap` from a stealer/releaser that crashed mid-flight.
+      const rst = lstatOrNull(reap);
+      if (rst && rst.isDirectory() && Date.now() - rst.mtimeMs > staleMs) {
+        try {
+          rmdirSync(reap);
+        } catch {
+          /* raced */
+        }
+      }
+    }
+    return false;
+  }
+  try {
+    const st2 = lstatOrNull(lock);
+    if (!st2 || !st2.isDirectory()) return false;
+    if (readLockOwner(lock) !== observed) return false;
+    if (observed !== null) {
+      const ost2 = lstatOrNull(join(lock, OWNER_FILE));
+      if (!ost2 || !ost2.isFile() || Date.now() - ost2.mtimeMs <= staleMs) return false;
+    } else {
+      if (st2.dev !== preDev || st2.ino !== preIno) return false;
+      if (preBirth > 0 && st2.birthtimeMs > 0 && st2.birthtimeMs !== preBirth) return false;
+    }
+    const aside = `${lock}.stale.${process.pid}.${randomBytes(8).toString('hex')}`;
+    renameSync(lock, aside);
+    haveMutex = false; // `reap` moved with `aside`
+    rmSync(aside, { recursive: true, force: true });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (haveMutex) {
+      try {
+        rmdirSync(reap);
+      } catch {
+        /* gone */
+      }
+    }
+  }
+}
+
+/**
+ * Release `.nb-git.lock` only if it is still a real directory carrying our own
+ * `owner` token (issue #624). Serializes on `<lock>/reap` so a stealer cannot
+ * interleave between our check and removal.
+ */
+async function releaseGitLock(lock, token) {
+  if (token === null) {
+    const st = lstatOrNull(lock);
+    if (st && st.isDirectory()) {
+      try {
+        removeLockDir(lock);
+      } catch {
+        /* already gone */
+      }
+    }
+    return;
+  }
+  const reap = join(lock, REAP_DIR);
+  let haveMutex = false;
+  let cantCreateReap = false;
+  for (let i = 0; i < 20 && !haveMutex; i++) {
+    try {
+      mkdirSync(reap);
+      haveMutex = true;
+    } catch (err) {
+      const code = err && err.code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') return;
+      if (code !== 'EEXIST') {
+        cantCreateReap = true;
+        break;
+      }
+      await sleep(10);
+    }
+  }
+  if (!haveMutex && !cantCreateReap) return;
+  try {
+    const st = lstatOrNull(lock);
+    if (!st || !st.isDirectory()) return;
+    if (readLockOwner(lock) !== token) return;
+    removeLockDir(lock);
+    haveMutex = false;
+  } catch {
+    /* already gone or stolen */
+  } finally {
+    if (haveMutex) {
+      try {
+        rmdirSync(reap);
+      } catch {
+        /* gone */
+      }
+    }
+  }
+}
+
 /**
  * Run `fn` while holding a per-NB_DIR lock that serializes the GIT SECTION (never
  * the CLI write) across concurrent wrapper processes, so their `git` invocations
  * cannot collide on `.git/index.lock`.
  *
- * The lock is an empty `.nb-git.lock` DIRECTORY — mkdir is atomic (it succeeds
- * only if the name did not already exist) and git never commits an empty dir, so
- * it needs no .gitignore entry. It is kept distinct from the package's own
- * `.nb.lock`, which it never touches.
+ * The lock is a `.nb-git.lock` DIRECTORY containing an exclusive `owner` token
+ * file (`<pid>.<randhex>`), matching `nb-backup.sh` and `src/notebook.ts`. mkdir
+ * is atomic (it succeeds only if the name did not already exist) and it is kept
+ * distinct from the package's own `.nb.lock`, which it never touches.
  *
  * Crash recovery: a holder that dies leaves the lock behind, so a lock older than
- * the stale threshold is reclaimed. The threshold sits well above the git-only
- * critical section, so a live holder is never stolen mid-commit. The steal is
- * atomic — the lock is renamed aside first, so two waiters can't both delete it
- * and then clobber each other's fresh lock.
+ * the stale threshold is reclaimed under a `<lock>/reap` mutex after re-checking
+ * directory type, owner token, and staleness, then renamed aside with a random
+ * nonce before removal. Release verifies the owner token under the same mutex so
+ * a slow holder whose lock was stolen never deletes the new holder's lock.
  *
  * FAIL-OPEN: a backup commit must never block or fail a lesson (already on disk
  * before this is ever called). On a non-EEXIST mkdir error (an unwritable store:
@@ -210,25 +405,27 @@ async function withGitLock(dir, fn) {
   const lock = join(dir, '.nb-git.lock');
   const deadline = Date.now() + GIT_LOCK_WAIT_MS;
   let held = false;
+  let heldToken = null;
   for (;;) {
     try {
-      mkdirSync(lock); // atomic empty-dir lock: succeeds only if it did not exist
+      mkdirSync(lock); // atomic dir lock: succeeds only if it did not exist
+      const token = `${process.pid}.${randomBytes(8).toString('hex')}`;
+      try {
+        writeFileSync(join(lock, OWNER_FILE), token, { encoding: 'utf-8', flag: 'wx' });
+        heldToken = token;
+      } catch (werr) {
+        if (werr && (werr.code === 'ENOENT' || werr.code === 'EEXIST')) {
+          // Lock vanished or a foreign owner appeared before our token landed.
+          if (Date.now() > deadline) break;
+          continue;
+        }
+        heldToken = null; // cannot prove ownership (e.g. ENOSPC); best-effort release
+      }
       held = true;
       break;
     } catch (e) {
       if (e && e.code && e.code !== 'EEXIST') break; // fail fast on an unwritable store (#263)
-      // Reclaim a crashed holder's lock. Claim it atomically by renaming it aside
-      // first: only one racer's rename wins, so no two waiters both delete the
-      // lock and then clobber a fresh successor.
-      try {
-        if (Date.now() - statSync(lock).mtimeMs > GIT_LOCK_STALE_MS) {
-          const aside = `${lock}.stale.${process.pid}`;
-          renameSync(lock, aside); // ENOENT here ⇒ another waiter already claimed it
-          rmSync(aside, { recursive: true, force: true });
-        }
-      } catch {
-        /* vanished, or we lost the steal race — just retry */
-      }
+      tryStealStaleGitLock(lock, GIT_LOCK_STALE_MS);
       if (Date.now() > deadline) break; // fail-open: commit WITHOUT serialization
       await sleep(20);
     }
@@ -237,13 +434,7 @@ async function withGitLock(dir, fn) {
     return await fn();
   } finally {
     if (held) {
-      // Our section is far shorter than the stale threshold, so our lock is never
-      // stolen from under us; a plain rmdir removes our own, still-empty lock.
-      try {
-        rmdirSync(lock);
-      } catch {
-        /* best-effort release */
-      }
+      await releaseGitLock(lock, heldToken);
     }
   }
 }
@@ -347,8 +538,9 @@ async function autoCommit(dir, argv, sessionTrailer = '', paths = null) {
       if (isGitInProgress(dir, env)) return; // never stage/commit a conflicted merge or rebase (issue #399)
       ensureGitignore(dir); // seed the ignore file BEFORE staging so the log is never added
       // Stage every NON-shelf change (the seeded .gitignore, and whatever a bare
-      // `git add -A` would sweep)...
-      run(['add', '-A', '--', '.', ':(exclude)*.md']);
+      // `git add -A` would sweep), excluding the transient lock dir/owner file
+      // and any stale-lock rename-aside debris so they are never committed...
+      run(['add', '-A', '--', '.', ':(exclude)*.md', ':(exclude).nb-git.lock', ':(exclude).nb-git.lock.stale.*']);
       // ...then add back ONLY the shelves THIS command wrote. A sibling wrapper's
       // already-written .md is a different path, so it is never bundled into our
       // commit — one commit per change, with an accurate message.

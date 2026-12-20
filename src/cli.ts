@@ -77,6 +77,7 @@ import {
   staleCandidates,
   split,
   stripControlChars,
+  stripLineControls,
   usageFile,
   vote,
   voteMany,
@@ -99,7 +100,7 @@ import {
   type ConfigSource,
   type ConfigStatus,
 } from './config-report.js';
-import { describeSource, resolveEnabled, stateWord } from './enabled.js';
+import { describeSource, resolveEnabled, stateWord, type EnabledState } from './enabled.js';
 import { describeProject, projectRecordKey, resolveProject, type ProjectState } from './project.js';
 import { isWindowsDeviceName, placeRefusal, projectsDirOf, resolvePlace, scanProjects, sharedWriteRefusal, type Place } from './place.js';
 import { LAYOUT_VALUES, defaultDone, effectiveLayout, layoutJson, layoutLine, renderDefault, type Layout, type LayoutRead } from './layout.js';
@@ -877,9 +878,16 @@ export async function runNbCli(
   // The answer to "where should notes be kept?" is applied by `nb brief` only (issue #560,
   // FR-SETUP-004), before the place is resolved so this very start already uses the folder.
   // Only valid `nb brief` invocations apply it so malformed flags/operands never mutate disk.
-  if (cmd === 'brief' && briefArgsValid(head, operands)) await applyLayoutAtStart(process.env);
+  // Per-invocation memoizers for git-backed lookups (issue #628): never module-global,
+  // keyed by `env` identity and `resolve(cwd)`. Layout/folder writes never affect
+  // `enabled` or `project`; `resolvePlace` still re-runs after `applyLayoutAtStart`.
+  const memoEnabled = memoizeByEnvAndCwd(resolveEnabled);
+  const memoProject = memoizeByEnvAndCwd(resolveProject);
+  if (cmd === 'brief' && briefArgsValid(head, operands)) await applyLayoutAtStart(process.env, { enabled: memoEnabled, project: memoProject });
   const place: Place | null =
-    PLACE_FREE_COMMANDS.has(cmd) || !(KNOWN_COMMANDS as readonly string[]).includes(cmd) ? null : resolvePlace(process.env, currentDir());
+    PLACE_FREE_COMMANDS.has(cmd) || !(KNOWN_COMMANDS as readonly string[]).includes(cmd)
+      ? null
+      : resolvePlace(process.env, currentDir(), { project: memoProject });
   // `unknown` has no folder: the call refuses below, and its usage row goes to the shared log.
   const dir = place?.dir ?? sharedDir;
   const started = Date.now();
@@ -1040,7 +1048,7 @@ export async function runNbCli(
             // Print the one-line description (if any) as a header above the lessons,
             // so a reader sees what the notebook is *for* before its contents.
             const descRaw = getMetaValue(metaLines, DESC_KEY);
-            const desc = descRaw === null ? null : stripControlChars(descRaw);
+            const desc = descRaw === null ? null : stripLineControls(descRaw).trim();
             if (desc) process.stdout.write(`# desc: ${desc}\n`);
             // A shelf that was never created (e.g. a typo) must not read as a real
             // empty notebook — that would mislead (DP-5, issue #166). Say "no
@@ -1410,7 +1418,7 @@ export async function runNbCli(
           if (r.created) writeCreatedNote(shelf, r.similarShelves ?? []);
         } else {
           const descRaw = getDescription(dir, shelf);
-          const desc = descRaw === null ? null : stripControlChars(descRaw);
+          const desc = descRaw === null ? null : stripLineControls(descRaw).trim();
           if (json) process.stdout.write(JSON.stringify({ role: shelf, shelf, desc, set: false }) + '\n');
           else if (desc) process.stdout.write(desc + '\n');
           else process.stderr.write(`no description set for shelf "${shelf}" — set one with \`nb describe ${shelf} "<text>"\`\n`);
@@ -1892,13 +1900,15 @@ export async function runNbCli(
               { command: cmd, flag: '--max-chars', value: maxRaw, usedDefault: BRIEF_MAX_CHARS_DEFAULT },
             );
         }
-        const plan = startPlan(place!, welcome, sessionRaw, maxChars);
+        const plan = startPlan(place!, welcome, sessionRaw, maxChars, { enabled: memoEnabled, project: memoProject });
         const r = brief({
           dir,
           cwd: currentDir(),
           maxChars,
           nbDir: sharedDir,
           isDeviceName: isWindowsDeviceName,
+          enabled: memoEnabled,
+          project: memoProject,
           ...briefPlace(place),
           ...(plan.group ? { layoutGroup: true } : {}),
           ...(plan.note !== null ? { note: setupNoteText(plan.note.kind, plan.note.name) } : {}),
@@ -1908,7 +1918,7 @@ export async function runNbCli(
         if (sessionRaw !== undefined) meta.session = cleanSessionId(sessionRaw);
         if (hook !== undefined) {
           meta.note = cleanHookLabel(hook);
-          meta.project = hookProjectKey(currentDir(), place?.project ?? null);
+          meta.project = hookProjectKey(currentDir(), place?.project ?? null, memoProject);
         }
         process.stdout.write(json ? JSON.stringify({ outcome: r.outcome, text: r.text }) + '\n' : r.text);
         break;
@@ -1947,7 +1957,16 @@ export async function runNbCli(
         const confirmed = sessionRaw !== '' && !(process.env.NB_DIR && process.env.NB_DIR.trim() !== '') && confirmFirstStart(projectsDirOf(), cleanSessionId(sessionRaw));
         const r = confirmed
           ? { outcome: 'deferred' as const, text: '', session: cleanSessionId(sessionRaw), err: '' }
-          : retro({ session: sessionRaw, workDir, dir: sharedDir, cwd: currentDir(), nbDir: sharedDir, isDeviceName: isWindowsDeviceName });
+          : retro({
+              session: sessionRaw,
+              workDir,
+              dir: sharedDir,
+              cwd: currentDir(),
+              nbDir: sharedDir,
+              isDeviceName: isWindowsDeviceName,
+              enabled: memoEnabled,
+              project: memoProject,
+            });
         if (r.err) process.stderr.write(r.err);
         meta.outcome = r.outcome;
         meta.session = r.session;
@@ -1955,7 +1974,7 @@ export async function runNbCli(
           meta.note = cleanHookLabel(hook);
           // In `--work-dir` when it is a valid absolute folder, else in the working folder.
           const work = existingAbsoluteDir(workDir);
-          meta.project = work !== null ? hookProjectKey(work, null) : hookProjectKey(currentDir(), place?.project ?? null);
+          meta.project = work !== null ? hookProjectKey(work, null, memoProject) : hookProjectKey(currentDir(), place?.project ?? null, memoProject);
         }
         // A repeated stop logs no row (FR-USAGE-001's named exception): every
         // later stop of a session would otherwise add one and shorten the
@@ -2198,14 +2217,48 @@ function gitMayExist(cwd: string, env: NodeJS.ProcessEnv): boolean {
   }
 }
 
+type EnabledResolver = (env: NodeJS.ProcessEnv, cwd: string) => EnabledState;
+type ProjectResolver = (env: NodeJS.ProcessEnv, cwd: string) => ProjectState;
+
+interface HookMemo {
+  enabled?: EnabledResolver;
+  project?: ProjectResolver;
+}
+
+/**
+ * Memoize an `(env, cwd)` lookup for one `runNbCli` invocation. Keyed by `env`
+ * identity and `resolve(cwd)`; if `cwd` cannot be resolved (deleted folder),
+ * falls through without caching so env-only paths still succeed.
+ */
+function memoizeByEnvAndCwd<T>(fn: (env: NodeJS.ProcessEnv, cwd: string) => T): (env: NodeJS.ProcessEnv, cwd: string) => T {
+  const cache = new WeakMap<NodeJS.ProcessEnv, Map<string, T>>();
+  return (env, cwd) => {
+    let key: string;
+    try {
+      key = resolve(cwd);
+    } catch {
+      return fn(env, cwd);
+    }
+    let byCwd = cache.get(env);
+    if (byCwd === undefined) {
+      byCwd = new Map<string, T>();
+      cache.set(env, byCwd);
+    }
+    if (byCwd.has(key)) return byCwd.get(key)!;
+    const value = fn(env, cwd);
+    byCwd.set(key, value);
+    return value;
+  };
+}
+
 /** The project of the working directory for the paths of issue #560: no git process unless `gitMayExist`; `null` when there is none to ask. */
-function projectForLayout(place: Place): ProjectState | null {
+function projectForLayout(place: Place, project: ProjectResolver = resolveProject): ProjectState | null {
   if (place.project !== null) return place.project;
   const cwd = currentDir();
   const slug = process.env.NB_PROJECT_SLUG;
   if (cwd === null && !slug) return null;
   if (!slug && !gitMayExist(cwd!, process.env)) return null;
-  return resolveProject(process.env, cwd ?? '.');
+  return project(process.env, cwd ?? '.');
 }
 
 /** What `.layout` says for a call: nothing when `NB_DIR` is set (project folders and the answer are not read then). */
@@ -2224,14 +2277,16 @@ function statusLayout(r: LayoutRead): StatusLayout | null {
  * index is grouped by the derived project name. The one place `nb brief` reads or writes
  * `.first-start` and `.seen-<name>`; never throws.
  */
-function startPlan(place: Place, welcome: boolean, sessionRaw: string | undefined, maxChars: number): SessionStartPlan {
+function startPlan(place: Place, welcome: boolean, sessionRaw: string | undefined, maxChars: number, memo: HookMemo = {}): SessionStartPlan {
   const env = process.env;
   const cwd = currentDir();
+  const enabled = memo.enabled ?? resolveEnabled;
+  const project = memo.project ?? resolveProject;
   const home = dirname(dirname(place.projectsDir));
   let name: string | null | undefined;
   const projectName = (): string | null => {
     if (name === undefined) {
-      const st = projectForLayout(place);
+      const st = projectForLayout(place, project);
       name = remoteNamed(st) ? st.name : null;
     }
     return name;
@@ -2247,7 +2302,7 @@ function startPlan(place: Place, welcome: boolean, sessionRaw: string | undefine
     placeKind: place.kind,
     projectName,
     canName: () => cwd !== null && (env.NB_PROJECT_SLUG ? true : gitMayExist(cwd, env)),
-    switchOn: () => cwd === null || resolveEnabled(env, cwd).enabled,
+    switchOn: () => cwd === null || enabled(env, cwd).enabled,
     fits: (n) => setupNoteFits(setupNoteText(n.kind, n.name), maxChars),
   });
 }
@@ -2307,7 +2362,9 @@ const START_LOCK_WAIT_MS = 250;
  * file. A lock that is held, an unreadable or odd `.layout`, a read-only home: nothing
  * happens and nothing is said. Never throws.
  */
-async function applyLayoutAtStart(env: NodeJS.ProcessEnv): Promise<void> {
+async function applyLayoutAtStart(env: NodeJS.ProcessEnv, memo: HookMemo = {}): Promise<void> {
+  const enabled = memo.enabled ?? resolveEnabled;
+  const project = memo.project ?? resolveProject;
   try {
     if (env.NB_DIR && env.NB_DIR.trim() !== '') return;
     if (env.NB_PROJECT_SLUG) return;
@@ -2316,8 +2373,8 @@ async function applyLayoutAtStart(env: NodeJS.ProcessEnv): Promise<void> {
     if (lay.state !== 'chosen' || lay.value !== 'own') return;
     const cwd = currentDir();
     if (cwd === null || !gitMayExist(cwd, env)) return;
-    if (!resolveEnabled(env, cwd).enabled) return;
-    const st = resolveProject(env, cwd);
+    if (!enabled(env, cwd).enabled) return;
+    const st = project(env, cwd);
     if (!remoteNamed(st) || seenExists(projectsDir, st.name)) return;
     const p = resolvePlace(env, cwd, { project: () => st });
     // `own`: the folder exists, nothing to do. `unknown`: nb cannot tell, so it does nothing.
@@ -2392,7 +2449,11 @@ function presentFolders(p: Place): string[] {
 /** The shelves of an own project still in the shared notebook (written there before the folder existed). */
 function strandedShelves(p: Place): string[] {
   if (p.kind !== 'own') return [];
-  return allShelves(p.shared).filter((x) => x.toLowerCase().endsWith(`@${p.project!.name}`));
+  try {
+    return allShelves(p.shared).filter((x) => x.toLowerCase().endsWith(`@${p.project!.name}`));
+  } catch {
+    return [];
+  }
 }
 
 /** Whether a folder can be read or entered by the group or by others (POSIX only). */
@@ -2440,7 +2501,14 @@ function renderPlace(p: Place, layout: LayoutRead): string {
     const left = strandedShelves(p);
     if (left.length > 0) lines.push(`  ${shelfCount(left.length)} of ${name} ${left.length === 1 ? 'is' : 'are'} still in the shared notebook; \`nb place own\` moves them.`);
     const old = p.project!.oldName;
-    const oldLeft = old === '' ? 0 : allShelves(p.shared).filter((x) => x.endsWith(`@${old}`)).length;
+    let oldLeft = 0;
+    if (old !== '') {
+      try {
+        oldLeft = allShelves(p.shared).filter((x) => x.endsWith(`@${old}`)).length;
+      } catch {
+        oldLeft = 0;
+      }
+    }
     if (oldLeft > 0) lines.push(`  ${shelfCount(oldLeft)} ending in @${old} (this project's name before nb 0.13, \`nb project --why\`) ${oldLeft === 1 ? 'is' : 'are'} in the shared notebook.`);
     if (readableByOthers(p.dir!)) lines.push('  warning: other users of this computer can read this folder; `chmod 700` it to keep its lessons private.');
   } else {
@@ -2483,7 +2551,11 @@ function unfinishedOf(p: Place): ReturnType<typeof unfinishedMoves> {
   }
   // The same rule as `hasUnfinished`, so a folder listed here is one `nb place shared` finishes.
   if (st === null || st.name === '' || (st.source !== 'env' && st.source !== 'remote')) return [];
-  return unfinishedMoves(p.projectsDir, st.name).filter((u) => u.inProgress || u.shelves.length > 0);
+  try {
+    return unfinishedMoves(p.projectsDir, st.name).filter((u) => u.inProgress || u.shelves.length > 0);
+  } catch {
+    return [];
+  }
 }
 
 /** Whether `nb place shared` has an unfinished move of this project to finish, outside an own notebook. */
@@ -2542,10 +2614,10 @@ function currentDir(): string | null {
  * from one fresh `resolveProject`. A removed working directory has no git to ask:
  * the `NB_PROJECT_SLUG` name when set, else `?`. Never throws.
  */
-function hookProjectKey(cwd: string | null, known: ProjectState | null): string {
+function hookProjectKey(cwd: string | null, known: ProjectState | null, project: ProjectResolver = resolveProject): string {
   try {
-    if (cwd === null) return process.env.NB_PROJECT_SLUG ? projectRecordKey('.', resolveProject(process.env, '.')) : '?';
-    return projectRecordKey(cwd, known ?? resolveProject(process.env, cwd));
+    if (cwd === null) return process.env.NB_PROJECT_SLUG ? projectRecordKey('.', project(process.env, '.')) : '?';
+    return projectRecordKey(cwd, known ?? project(process.env, cwd));
   } catch {
     return '?';
   }

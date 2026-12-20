@@ -17,6 +17,7 @@ import {
   listNotebooks,
   escapeDiskName,
   stripControlChars,
+  stripLineControls,
   type ConflictShelf,
   type NotebookSummary,
   type SearchResult,
@@ -133,7 +134,16 @@ export function renderList(
         : 'no notebooks yet — add one with `nb add <shelf> "<lesson>"`\n';
     return { out: '', err: skipErr + err };
   }
-  return { out: formatListing(listing.rows, listing.total, { dir, prefix, explicitLimit }).join('\n') + '\n', err: skipErr };
+  return {
+    out:
+      formatListing(listing.rows, listing.total, {
+        dir,
+        prefix,
+        explicitLimit,
+        clean: stripLineControls,
+      }).join('\n') + '\n',
+    err: skipErr,
+  };
 }
 
 /**
@@ -161,8 +171,8 @@ export function formatListing(
   const { prefix } = opts;
   const shown = rows.length;
   const countClause = shown < total ? `${shown} of ${total}` : `${total}`;
-  const match = prefix ? ` matching "${prefix}"` : '';
-  const lines = [`agent-notebook notebooks — ${countClause}${match} in ${clean(opts.dir)}`];
+  const match = prefix ? ` matching "${clean(prefix)}"` : '';
+  const lines = [`agent-notebook notebooks — ${countClause}${match} in ${escapeDiskName(opts.dir)}`];
   const names = rows.map((r) => clean(r.shelf));
   const nameWidth = names.reduce((w, n) => Math.max(w, n.length), 0);
   const countWidth = rows.reduce((w, r) => Math.max(w, String(r.lessons).length), 0);
@@ -493,7 +503,8 @@ export function renderStats(rep: StatsReport, shelf: string | undefined): string
       `${cr.tempReaps} leftover temp${cr.tempReaps === 1 ? '' : 's'} reaped (window)${crMark}`,
   );
   // Log-derived strings (command, shelf, session, note) are caller-influenced and an
-  // older `nb` may have stored control characters (issue #375): strip them from the
-  // whole rendering. Newlines are kept.
-  return stripControlChars(lines.join('\n'));
+  // older `nb` may have stored control characters (issues #375, #627): strip them
+  // and collapse CR/VT/FF/U+2028/U+2029 to spaces across the whole rendering while
+  // keeping `\n` line breaks.
+  return stripControlChars(lines.join('\n')).replace(/[\r\v\f\u2028\u2029]+/g, ' ');
 }

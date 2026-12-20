@@ -1,10 +1,10 @@
-import { describe, test, expect, beforeEach, afterEach } from 'vitest';
+import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest';
 import { chmodSync, existsSync, linkSync, mkdirSync, renameSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { isNbOwnFile, linkAll, placeOwn, placeShared, sharedBlockers, sharedName, unfinishedMoves, unlinkSame } from './place-ops.js';
+import { allShelves, isNbOwnFile, linkAll, placeOwn, placeShared, projectShelves, sharedBlockers, sharedName, unfinishedMoves, unlinkSame } from './place-ops.js';
 import { releaseHeldLock, setLockTestHook } from './notebook.js';
 
 // Issue #548, FR-PLACE-003: `nb place own` and `nb place shared` move whole shelf
@@ -727,5 +727,141 @@ describe('nb place own / shared through the built CLI (FR-PLACE-003)', { timeout
     expect(git(shared, 'log', '-1', '--format=%s').trim()).toBe('nb place own');
     expect(git(shared, 'status', '--porcelain', '--', '*.md').trim()).toBe('');
     expect(git(shared, 'ls-files').split('\n')).not.toContain('build@acme-app.md');
+  });
+});
+
+describe('placeOwn trusts only plain directories of this user (#622)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  test.skipIf(isWin)('projectsDir as a symbolic link is refused with NbError and target is untouched', async () => {
+    const real = join(tmp, 'real-projects');
+    mkdirSync(real);
+    mkdirSync(join(home, '.agent-notebook'), { recursive: true });
+    symlinkSync(real, projects);
+    writeFileSync(join(shared, 'build@acme-app.md'), SHELF);
+    await expect(placeOwn(shared, projects, 'acme-app')).rejects.toMatchObject({
+      errorClass: 'bad_args',
+      message: expect.stringContaining('not a plain folder of yours'),
+    });
+    expect(readdirSync(real)).toEqual([]);
+    expect(shelves(shared)).toEqual(['build@acme-app.md']);
+  });
+
+  test.skipIf(isWin)('dangling projectsDir symbolic link is refused with NbError', async () => {
+    mkdirSync(join(home, '.agent-notebook'), { recursive: true });
+    symlinkSync(join(tmp, 'nowhere'), projects);
+    await expect(placeOwn(shared, projects, 'acme-app')).rejects.toMatchObject({
+      errorClass: 'bad_args',
+      message: expect.stringContaining('not a plain folder of yours'),
+    });
+    expect(existsSync(join(tmp, 'nowhere'))).toBe(false);
+  });
+
+  test.skipIf(isWin)('parent of projectsDir as a symbolic link is refused before mkdirSync', async () => {
+    const altHome = join(tmp, 'alt-home');
+    const altProjects = join(altHome, '.agent-notebook', 'projects');
+    const real = join(tmp, 'real-parent');
+    mkdirSync(real);
+    mkdirSync(altHome, { recursive: true });
+    symlinkSync(real, dirname(altProjects));
+    await expect(placeOwn(shared, altProjects, 'acme-app')).rejects.toMatchObject({
+      errorClass: 'bad_args',
+      message: expect.stringContaining('not a plain folder of yours'),
+    });
+    expect(readdirSync(real)).toEqual([]);
+  });
+
+  test('projectsDir as a regular file is refused with NbError', async () => {
+    mkdirSync(dirname(projects), { recursive: true });
+    writeFileSync(projects, 'not a dir');
+    await expect(placeOwn(shared, projects, 'acme-app')).rejects.toMatchObject({
+      errorClass: 'bad_args',
+      message: expect.stringContaining('not a plain folder of yours'),
+    });
+    expect(readFileSync(projects, 'utf-8')).toBe('not a dir');
+  });
+
+  test.skipIf(isWin)('projectsDir owned by another user is refused with NbError', async () => {
+    mkdirSync(projects, { recursive: true, mode: 0o700 });
+    writeFileSync(join(shared, 'build@acme-app.md'), SHELF);
+    vi.spyOn(process, 'getuid').mockReturnValue(4_000_000);
+    await expect(placeOwn(shared, projects, 'acme-app')).rejects.toMatchObject({
+      errorClass: 'bad_args',
+      message: expect.stringContaining('not a plain folder of yours'),
+    });
+    expect(readdirSync(projects)).toEqual([]);
+    expect(shelves(shared)).toEqual(['build@acme-app.md']);
+  });
+});
+
+describe('unreadable folders abort instead of looking empty (#623)', () => {
+  test('missing directory (ENOENT) still returns empty lists', () => {
+    const missing = join(tmp, 'does-not-exist');
+    expect(projectShelves(missing, 'acme-app')).toEqual([]);
+    expect(allShelves(missing)).toEqual([]);
+    expect(sharedBlockers(shared, missing, 'acme-app')).toEqual({ foreign: [], clashes: [] });
+  });
+
+  test.skipIf(isWin || isRoot)('chmod 0o300 on shelf helpers throws with directory and EACCES', () => {
+    const locked = join(tmp, 'unreadable');
+    mkdirSync(locked, { mode: 0o700 });
+    writeFileSync(join(locked, 'build@acme-app.md'), SHELF);
+    chmodSync(locked, 0o300);
+    try {
+      expect(() => projectShelves(locked, 'acme-app')).toThrow(new RegExp(`${locked.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}.*EACCES`));
+      expect(() => allShelves(locked)).toThrow(new RegExp(`${locked.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}.*EACCES`));
+      expect(() => sharedBlockers(shared, locked, 'acme-app')).toThrow(new RegExp(`${locked.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}.*EACCES`));
+    } finally {
+      chmodSync(locked, 0o700);
+    }
+  });
+
+  test.skipIf(isWin || isRoot)('placeOwn aborts without creating own or staging folder when shared is unreadable', async () => {
+    writeFileSync(join(shared, 'build@acme-app.md'), SHELF);
+    mkdirSync(projects, { recursive: true, mode: 0o700 });
+    chmodSync(shared, 0o300);
+    try {
+      await expect(placeOwn(shared, projects, 'acme-app')).rejects.toMatchObject({ code: 'EACCES', message: expect.stringContaining(shared) });
+      await expect(placeOwn(shared, projects, 'acme-app', {}, { onlyIfNoShelves: true })).rejects.toMatchObject({
+        code: 'EACCES',
+        message: expect.stringContaining(shared),
+      });
+    } finally {
+      chmodSync(shared, 0o700);
+    }
+    expect(readdirSync(projects)).toEqual([]);
+    expect(shelves(shared)).toEqual(['build@acme-app.md']);
+  });
+
+  test.skipIf(isWin || isRoot)('placeShared aborts before renaming when own is unreadable', async () => {
+    mkdirSync(own, { recursive: true, mode: 0o700 });
+    writeFileSync(join(own, 'build.md'), SHELF);
+    chmodSync(own, 0o300);
+    try {
+      await expect(placeShared(shared, own, 'acme-app')).rejects.toMatchObject({ code: 'EACCES', message: expect.stringContaining(own) });
+    } finally {
+      chmodSync(own, 0o700);
+    }
+    expect(readdirSync(projects)).toEqual(['acme-app']);
+    expect(shelves(own)).toEqual(['build.md']);
+    expect(shelves(shared)).toEqual([]);
+  });
+
+  test.skipIf(isWin || isRoot)('unreadable leftover .old folder aborts placeOwn and placeShared without deleting it', async () => {
+    const oldDir = join(projects, '.old-acme-app-999999999-0123456789abcdef');
+    mkdirSync(oldDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(oldDir, 'build.md'), SHELF);
+    chmodSync(oldDir, 0o300);
+    try {
+      await expect(placeOwn(shared, projects, 'acme-app')).rejects.toMatchObject({ code: 'EACCES', message: expect.stringContaining(oldDir) });
+      await expect(placeShared(shared, own, 'acme-app')).rejects.toMatchObject({ code: 'EACCES', message: expect.stringContaining(oldDir) });
+    } finally {
+      chmodSync(oldDir, 0o700);
+    }
+    expect(existsSync(oldDir)).toBe(true);
+    expect(shelves(oldDir)).toEqual(['build.md']);
+    expect(shelves(shared)).toEqual([]);
   });
 });

@@ -571,7 +571,16 @@ export function escapeDiskName(raw: string): string {
 
 /** {@link stripControlChars} that passes `null` through — for the optional description value. */
 function stripControlCharsNullable(raw: string | null): string | null {
-  return raw === null ? null : stripControlChars(raw);
+  return raw === null ? null : stripLineControls(raw).trim();
+}
+
+/**
+ * Drop control/invisible/bidi characters ({@link stripControlChars}) and collapse
+ * whitespace line-break controls (tab, LF, VT, FF, CR, U+2028, U+2029) to a single
+ * space, so a single-line field or description cannot spoof terminal lines.
+ */
+export function stripLineControls(raw: string): string {
+  return stripControlChars(raw).replace(/[\t\r\n\v\f\u2028\u2029]+/g, ' ');
 }
 
 /**
@@ -1018,20 +1027,38 @@ function ownLock(dir: string, lock: string, token: string): Held | null {
   };
 }
 
+/** Lock directory identity captured before taking `reap` (issue #620). */
+type LockIdentity = { dev: bigint; ino: bigint; birthtimeNs?: bigint };
+
+function sameLockIdentity(
+  st: { dev: bigint; ino: bigint; birthtimeNs?: bigint },
+  expected: LockIdentity,
+): boolean {
+  if (st.dev !== expected.dev || st.ino !== expected.ino) return false;
+  if (expected.birthtimeNs !== undefined && expected.birthtimeNs > 0n && st.birthtimeNs !== undefined) {
+    return st.birthtimeNs === expected.birthtimeNs;
+  }
+  return true;
+}
+
 /**
  * Steal `lock` when its holder has been silent longer than `staleMs`; true when
  * this call removed it. Read the token BEFORE the mtime: a stale mtime that follows
  * a token read can only belong to that same lock generation (a replacement lock is
  * fresh), so the (token, stale) pair is consistent (issue #331). A lock that is not
  * a real folder (a file or a link planted at `.nb.lock`) is never stolen, so its
- * target is never touched (issue #576). Every failure reads as "not stolen".
+ * target is never touched (issue #576). Capture `(dev, ino[, birthtimeNs])` so
+ * `stealStale` cannot delete a replacement generation created before it enters
+ * `reap` (issue #620). Every failure reads as "not stolen".
  */
 function stealIfStale(lock: string, staleMs: number): boolean {
   try {
     const observed = readOwner(lock);
-    const st = lstatSync(lock);
-    if (!st.isDirectory() || Date.now() - st.mtimeMs <= staleMs) return false;
-    if (!stealStale(lock, observed, staleMs)) return false;
+    const st = lstatSync(lock, { bigint: true });
+    if (!st.isDirectory() || Date.now() - Number(st.mtimeMs) <= staleMs) return false;
+    const id: LockIdentity =
+      st.birthtimeNs > 0n ? { dev: st.dev, ino: st.ino, birthtimeNs: st.birthtimeNs } : { dev: st.dev, ino: st.ino };
+    if (!stealStale(lock, observed, staleMs, id)) return false;
     // A stale lock we just stole is evidence its holder crashed while holding it —
     // tally the steal (issue #309), only after a confirmed removal so a lost race
     // never counts a phantom steal.
@@ -1091,7 +1118,12 @@ export function releaseLock(handle: LockHandle): void {
  * still stale) fails, so we back off instead of removing a live lock. Returns
  * true only when this call removed the stale lock.
  */
-export function stealStale(lock: string, observed: string | null, staleMs = staleLockMs()): boolean {
+export function stealStale(
+  lock: string,
+  observed: string | null,
+  staleMs = staleLockMs(),
+  expected?: { dev: bigint; ino: bigint; birthtimeNs?: bigint },
+): boolean {
   const reap = join(lock, REAP_DIR);
   try {
     mkdirSync(reap);
@@ -1099,8 +1131,13 @@ export function stealStale(lock: string, observed: string | null, staleMs = stal
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code !== 'EEXIST') {
       // `reap` cannot be created (ENOSPC/EDQUOT/EACCES, or the lock vanished):
-      // do not wedge — fall back to a token-checked removal without the mutex.
+      // do not wedge — fall back to a type-, identity-, age-, and token-checked
+      // removal without the mutex (issue #620).
       try {
+        const st = lstatSync(lock, { bigint: true });
+        if (!st.isDirectory()) return false;
+        if (expected !== undefined && !sameLockIdentity(st, expected)) return false;
+        if (Date.now() - Number(st.mtimeMs) <= staleMs) return false;
         if (readOwner(lock) !== observed) return false;
         removeLockDir(lock);
         return true;
@@ -1116,17 +1153,33 @@ export function stealStale(lock: string, observed: string | null, staleMs = stal
     return false;
   }
   try {
+    // Re-check that `lock` is still a real directory matching the observed
+    // generation before removing it (issue #620).
+    const st = lstatSync(lock, { bigint: true });
+    if (!st.isDirectory() || (expected !== undefined && !sameLockIdentity(st, expected))) {
+      try { rmdirSync(reap); } catch { /* lock gone */ }
+      return false;
+    }
     // The lock-dir mtime cannot be re-checked here (creating `reap` just bumped
     // it). A token-bearing lock is re-proven stale via its owner file's mtime,
-    // which `reap` does not touch; the unique token pins the generation. A
-    // token-less lock (legacy / just-created) can only be confirmed token-less.
-    let stale = true;
+    // which `reap` does not touch; the unique token pins the generation. For a
+    // token-less lock, require a supported birthtime older than `staleMs` when
+    // available — Linux ext4/tmpfs can recycle both inode and coarse birthtimeNs
+    // across a quick remove+mkdir, so identity alone cannot reject a fresh
+    // generation 2. When birthtime is unsupported (0), fall back to `expected`
+    // (already mtime-checked by `stealIfStale`); direct callers without
+    // `expected` back off rather than delete an unproven ownerless lock.
+    let stale: boolean;
     if (observed !== null) {
       try {
         stale = Date.now() - statSync(join(lock, OWNER_FILE)).mtimeMs > staleMs;
       } catch {
         stale = false;
       }
+    } else if (st.birthtimeMs > 0n) {
+      stale = Date.now() - Number(st.birthtimeMs) > staleMs;
+    } else {
+      stale = expected !== undefined;
     }
     if (readOwner(lock) !== observed || !stale) {
       try { rmdirSync(reap); } catch { /* lock gone */ }
@@ -1274,9 +1327,74 @@ export interface ShelfContents {
  * stays a tolerated score-0 lesson ([FR-MODEL-003]). A missing file yields empty
  * metadata and entries, never an error.
  */
+/** Hard cap on a single shelf file read (16 MiB) so an oversized file cannot OOM nb. */
+const SHELF_MAX_BYTES = 16 * 1024 * 1024;
+
+function errnoError(code: string, message: string): NodeJS.ErrnoException {
+  return Object.assign(new Error(message), { code });
+}
+
+/**
+ * Read a shelf file safely without blocking or following symlinks, bounded to
+ * `maxBytes` bytes (issue #626). Throws an Error carrying a POSIX errno `code`
+ * on refusal (`EISDIR`, `ELOOP`, `ENXIO` for non-regular files such as FIFOs
+ * or devices, or `EFBIG` when larger than `maxBytes`), or lets filesystem
+ * errors (`ENOENT`, `EACCES`, …) propagate with their original `code`.
+ *
+ * Internal: exported for `doctor.ts`, not on the package root (`index.ts`).
+ */
+export function readShelfFile(path: string, maxBytes = SHELF_MAX_BYTES): string {
+  const st = lstatSync(path);
+  if (st.isDirectory()) throw errnoError('EISDIR', `EISDIR: illegal operation on a directory, read '${path}'`);
+  if (st.isSymbolicLink()) throw errnoError('ELOOP', `ELOOP: refusing to follow symlink '${path}'`);
+  if (!st.isFile()) throw errnoError('ENXIO', `ENXIO: not a regular file '${path}'`);
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    const fst = fstatSync(fd);
+    if (fst.isDirectory()) throw errnoError('EISDIR', `EISDIR: illegal operation on a directory, read '${path}'`);
+    if (!fst.isFile()) throw errnoError('ENXIO', `ENXIO: not a regular file '${path}'`);
+    if (O_NOFOLLOW === 0) {
+      const again = lstatSync(path);
+      if (again.isSymbolicLink()) throw errnoError('ELOOP', `ELOOP: refusing to follow symlink '${path}'`);
+      if (!again.isFile()) throw errnoError('ENXIO', `ENXIO: not a regular file '${path}'`);
+    }
+    if (fst.size > maxBytes) {
+      throw errnoError('EFBIG', `EFBIG: file '${path}' exceeds maximum size of ${maxBytes} bytes`);
+    }
+    const cap = maxBytes + 1;
+    let total = 0;
+    const chunks: Buffer[] = [];
+    const chunkSize = Math.min(cap, Math.max(4096, Math.min(fst.size + 1, 64 * 1024)));
+    while (total < cap) {
+      const want = Math.min(chunkSize, cap - total);
+      const buf = Buffer.allocUnsafe(want);
+      const n = readSync(fd, buf, 0, want, total);
+      if (n === 0) break;
+      chunks.push(n === want ? buf : buf.subarray(0, n));
+      total += n;
+    }
+    if (total > maxBytes) {
+      throw errnoError('EFBIG', `EFBIG: file '${path}' exceeds maximum size of ${maxBytes} bytes`);
+    }
+    return chunks.length === 0
+      ? ''
+      : chunks.length === 1
+        ? chunks[0].toString('utf8')
+        : Buffer.concat(chunks, total).toString('utf8');
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // best-effort close on read-only descriptor
+      }
+    }
+  }
+}
+
 export function readShelf(dir: string, shelf: string): ShelfContents {
   const file = shelfFile(dir, shelf);
-  if (!existsSync(file)) return { metaLines: [], entries: [], conflict: null };
   const metaLines: string[] = [];
   const entries: Entry[] = [];
   let conflict: string | null = null;
@@ -1291,13 +1409,12 @@ export function readShelf(dir: string, shelf: string): ShelfContents {
   // line `\uFEFF# desc: x`, which fails the `^#` META_RE and would demote the
   // description to a junk score-0 lesson (issue #299).
   let inMeta = true;
-  // Reads are lock-free, so a concurrent `nb rm` can unlink a phantom (empty,
-  // undescribed) shelf between the existsSync above and this read. Treat that
-  // ENOENT as the same "missing shelf → empty" contract; other errors propagate
-  // (issue #300).
+  // Reads are lock-free and avoid an `existsSync` pre-check: treat ENOENT as the
+  // "missing shelf → empty" contract; other errors (including ELOOP/ENXIO/EFBIG
+  // from readShelfFile) propagate (issues #300, #626).
   let raw: string;
   try {
-    raw = readFileSync(file, 'utf-8');
+    raw = readShelfFile(file);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { metaLines: [], entries: [], conflict: null };
     throw err;
@@ -1366,23 +1483,46 @@ function writeEntries(dir: string, shelf: string, entries: Entry[], metaLines?: 
   writeFileDurable(file, tmp, lines.length ? body + '\n' : '');
 }
 
+function unlinkQuietly(path: string): void {
+  try {
+    unlinkSync(path);
+  } catch {
+    /* best-effort cleanup; never mask the primary error */
+  }
+}
+
 /**
  * Write `data` to `tmp`, flush it to stable storage, then atomically rename it
  * over `file` and flush the parent directory so the rename itself survives a
  * crash or power-loss. The rename alone is atomic but not durable: without the
  * fsyncs the data and/or the rename can still be lost after the call returns,
  * which would let `nb add` report success for a lesson that never reached disk.
+ *
+ * Uses `O_CREAT | O_EXCL | O_NOFOLLOW` so a pre-existing file or symlink at
+ * `tmp` is refused instead of followed or truncated, and removes `tmp` if
+ * writing, fsyncing, closing, or renaming fails without masking the primary
+ * error (issue #626).
  */
 function writeFileDurable(file: string, tmp: string, data: string): void {
-  const fd = openSync(tmp, 'w');
+  let fd: number | undefined = openSync(
+    tmp,
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW,
+  );
   try {
     preserveMode(file, fd);
     writeFileSync(fd, data, 'utf-8');
     fsyncSync(fd); // body hits stable storage before the rename
-  } finally {
-    closeSync(fd);
+    const toClose = fd;
+    fd = undefined;
+    closeSync(toClose);
+    renameSync(tmp, file); // atomic replace
+  } catch (err) {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* do not mask the primary error */ }
+    }
+    unlinkQuietly(tmp);
+    throw err;
   }
-  renameSync(tmp, file); // atomic replace
   fsyncDir(dirname(file)); // make the rename itself durable
 }
 
@@ -1391,7 +1531,8 @@ function writeFileDurable(file: string, tmp: string, data: string): void {
  * The temp-file-and-rename write would otherwise give the new file the process
  * umask default, silently undoing a `chmod 600` or a group-shared `660`. Only
  * the permission bits move (owner and group are not preserved), and only when
- * `file` already exists, so a newly created file keeps the umask default.
+ * `file` already exists as a regular file (never following symlinks, issue
+ * #626), so a newly created file keeps the umask default.
  * `target` is the temp file's open fd or its path. Best effort: a missing
  * original or a filesystem that rejects chmod must never fail the write.
  *
@@ -1399,7 +1540,9 @@ function writeFileDurable(file: string, tmp: string, data: string): void {
  */
 export function preserveMode(file: string, target: number | string): void {
   try {
-    const mode = statSync(file).mode & 0o777;
+    const st = lstatSync(file);
+    if (!st.isFile()) return;
+    const mode = st.mode & 0o777;
     if (typeof target === 'number') fchmodSync(target, mode);
     else chmodSync(target, mode);
   } catch {
@@ -2526,7 +2669,10 @@ export function listNotebooks(dir: string, opts: ListOptions = {}): NotebookList
       }
       const { metaLines, entries, conflict } = read.value!;
       if (conflict !== null) conflicts.push({ shelf, marker: conflict });
-      const desc = stripControlCharsNullable(getMetaValue(metaLines, DESC_KEY));
+      // Keep VT/FF here so `nb brief` can escape them visibly as `\u000b`/`\u000c`
+      // (FR-BRIEF-003); `renderList` cleans them for human `nb list` output.
+      const descRaw = getMetaValue(metaLines, DESC_KEY);
+      const desc = descRaw === null ? null : stripControlChars(descRaw);
       // Fall back to the top-scored lesson only when there is no explicit
       // description; `ordered` is score-desc with an insertion-order tie-break.
       const auto = desc === null && entries.length > 0 ? stripControlChars(ordered(entries)[0].e.text) : null;
