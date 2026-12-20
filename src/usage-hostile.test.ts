@@ -684,4 +684,37 @@ describe('the one-line notice (issue #576)', () => {
     expect(usageNotice('failed', home)).toBeNull();
     expect(usageNotice({ tooLarge: true, path: '/x/.nb-usage.log' }, home)).toMatch(/has grown past \d+ MB and the notebook could not start a new one/);
   });
+
+  test('countRows streams across 64 KiB chunks accurately (with and without trailing newline) and short-circuits at ring', () => {
+    const d = join(tmp, 'chunked');
+    mkdirSync(d);
+    const log = join(d, '.nb-usage.log');
+    const countFile = join(d, '.nb-usage.log.count');
+    // Build a >70 KiB file of 400 rows (each >175 bytes) — crosses the 65536-byte chunk boundary.
+    const pad = 'x'.repeat(150);
+    const rows = Array.from({ length: 400 }, (_, i) => `2026-01-01T00:00:00.000Z\tshelf\tshow\tok\t1ms\t\t\t\t\t${pad}-${i}`);
+    // With trailing newline and no sidecar: appendUsage counts 400, appends 1 -> sidecar records 401.
+    writeFileSync(log, rows.join('\n') + '\n', 'utf-8');
+    expect(statSync(log).size).toBeGreaterThan(65536);
+    expect(appendUsage(d, 'shelf', 'show', true, 1)).toBe('written');
+    expect(Number(readFileSync(countFile, 'utf-8').split('\t')[0])).toBe(401);
+    // Without trailing newline and no sidecar: final unterminated row counts as 400 -> 401 after append.
+    rmSync(countFile);
+    writeFileSync(log, rows.join('\n'), 'utf-8');
+    expect(appendUsage(d, 'shelf', 'show', true, 1)).toBe('written');
+    expect(Number(readFileSync(countFile, 'utf-8').split('\t')[0])).toBe(401);
+    // Ring cap reached mid-file: triggers rotation even with size well under budget.
+    const prevRing = process.env.NB_USAGE_RING;
+    process.env.NB_USAGE_RING = '200';
+    try {
+      rmSync(countFile);
+      writeFileSync(log, rows.join('\n') + '\n', 'utf-8');
+      expect(appendUsage(d, 'shelf', 'show', true, 1)).toBe('written');
+      expect(existsSync(join(d, '.nb-usage.log.1'))).toBe(true);
+      expect(Number(readFileSync(countFile, 'utf-8').split('\t')[0])).toBe(1);
+    } finally {
+      if (prevRing === undefined) delete process.env.NB_USAGE_RING;
+      else process.env.NB_USAGE_RING = prevRing;
+    }
+  });
 });

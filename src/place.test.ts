@@ -234,6 +234,10 @@ describe('sharedWriteRefusal: the write guard (FR-PLACE-001)', () => {
     ['the suffix in another letter case, from own of that project', own, ['add', 'x@ACME-APP', 'l'], false],
     ['own of another project', { ...own, folders: ['acme-app', 'beta'] }, ['add', 'x@beta', 'l'], true],
     ['NB_DIR set', { ...base, kind: 'env', folders: [] }, ['add', 'x@acme-app', 'l'], false],
+    ['leading space on command word is trimmed', base, [' add', 'x@acme-app', 'l'], true],
+    ['surrounding whitespace on command word is trimmed', base, [' vote ', 'x@acme-app', 'abc123', '+1'], true],
+    ['prototype key toString is not a guarded command', base, ['toString', 'x@acme-app', 'l'], false],
+    ['prototype key constructor is not a guarded command', base, ['constructor', 'x@acme-app', 'l'], false],
   ])('%s', (_label, p, args, refused) => {
     const r = sharedWriteRefusal(p, args);
     expect(r !== null).toBe(refused);

@@ -451,18 +451,35 @@ function readRange(fd: number, start: number, len: number): Buffer {
   return buf.subarray(0, got);
 }
 
+const COUNT_CHUNK_BYTES = 65536;
+
 /**
  * The rows of the live file, counted without building a string (issue #576): the
  * newline bytes of a file of at most `budget` bytes; a larger file counts as at
  * least `ring` rows (it is rotated anyway). A last row without its `\n` counts.
  */
-function countRows(fd: number, size: number, ring: number, budget: number): number {
+function countRows(fd: number, size: number, ring: number, budget: number, stopAt?: number): number {
   if (size === 0) return 0;
   if (size > budget) return ring;
-  const buf = readRange(fd, 0, size);
+  const buf = Buffer.allocUnsafe(Math.min(size, COUNT_CHUNK_BYTES));
   let n = 0;
-  for (let i = 0; i < buf.length; i++) if (buf[i] === 0x0a) n++;
-  return buf.length > 0 && buf[buf.length - 1] !== 0x0a ? n + 1 : n;
+  let pos = 0;
+  let lastByte = -1;
+  while (pos < size) {
+    const toRead = Math.min(buf.length, size - pos);
+    const got = readSync(fd, buf, 0, toRead, pos);
+    if (got <= 0) break;
+    for (let i = 0; i < got; i++) {
+      if (buf[i] === 0x0a) {
+        n++;
+        if (stopAt !== undefined && n >= stopAt) return n;
+      }
+    }
+    lastByte = buf[got - 1]!;
+    pos += got;
+  }
+  if (pos === 0) return 0;
+  return lastByte !== 0x0a ? n + 1 : n;
 }
 
 /** Whether the file's last byte is a newline (an empty file counts as one). */
@@ -678,7 +695,7 @@ function rotateUsage(dir: string, ring: number, budget: number, rowBytes: number
     let due: boolean;
     try {
       const size = fstatSync(o.fd).size;
-      due = countRows(o.fd, size, ring, budget) + 1 >= ring || size + rowBytes >= budget;
+      due = size + rowBytes >= budget || countRows(o.fd, size, ring, budget, ring) + 1 >= ring;
     } finally {
       closeQuietly(o.fd);
     }

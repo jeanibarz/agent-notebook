@@ -61,7 +61,7 @@
 
 import { createRequire } from 'node:module';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { existsSync, writeFileSync, mkdirSync, rmdirSync, rmSync, renameSync, statSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { execFileSync } from 'node:child_process';
@@ -302,6 +302,32 @@ function shelfFiles(dir) {
   }
 }
 
+/** True when `dir` holds unmerged index paths or an in-progress merge/rebase (mirrors nb-backup.sh #399). */
+function isGitInProgress(dir, env) {
+  const read = (args) =>
+    execFileSync('git', ['-C', dir, ...args], { stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000, env, encoding: 'utf-8' }).trim();
+  if (read(['ls-files', '-u']) !== '') return true;
+  for (const gp of ['MERGE_HEAD', 'rebase-merge', 'rebase-apply']) {
+    let gpath = '';
+    try {
+      gpath = read(['rev-parse', '--git-path', gp]);
+    } catch {
+      continue;
+    }
+    if (gpath !== '' && existsSync(resolve(dir, gpath))) return true;
+  }
+  return false;
+}
+
+/** Whether this invocation may auto-commit (skips read-only commands, bare `nb describe <shelf>`, and NB_GIT_AUTOCOMMIT=0). */
+function shouldAutoCommit(argv) {
+  if (process.env.NB_GIT_AUTOCOMMIT === '0') return false;
+  const cmd = (argv[0] ?? '').trim();
+  if (!MUTATING.has(cmd)) return false;
+  if (cmd === 'describe' && cliPositionals(argv).length < 3) return false;
+  return true;
+}
+
 /** Commit a notebook change when NB_DIR is a git repo. Best-effort, fail-open.
  *  Runs AFTER the lesson is already on disk; only the git calls are serialized. */
 async function autoCommit(dir, argv, sessionTrailer = '', paths = null) {
@@ -318,6 +344,7 @@ async function autoCommit(dir, argv, sessionTrailer = '', paths = null) {
   const shelf = (args[1] ?? '').trim();
   await withGitLock(dir, () => {
     try {
+      if (isGitInProgress(dir, env)) return; // never stage/commit a conflicted merge or rebase (issue #399)
       ensureGitignore(dir); // seed the ignore file BEFORE staging so the log is never added
       // Stage every NON-shelf change (the seeded .gitignore, and whatever a bare
       // `git add -A` would sweep)...
@@ -330,8 +357,8 @@ async function autoCommit(dir, argv, sessionTrailer = '', paths = null) {
       try {
         run(['diff', '--cached', '--quiet']); // exit 0 → nothing staged → nothing to commit
         return;
-      } catch {
-        /* exit 1 → staged changes present → fall through to commit */
+      } catch (e) {
+        if (e?.status !== 1) return; // only exit 1 means staged changes; timeout/error/ENOENT must not commit
       }
       const msg = `nb ${cmd}${shelf ? ` ${shelf}` : ''}`.slice(0, 72);
       run(['commit', '--quiet', '-m', msg, ...(sessionTrailer ? ['-m', sessionTrailer] : [])]);
@@ -406,7 +433,8 @@ async function main() {
   mod.installPipeGuards?.();
   mod.installSignalLockRelease?.();
   const argv = process.argv.slice(2);
-  const dir = await placeDir(entry);
+  const wantCommit = shouldAutoCommit(argv);
+  const dir = wantCommit ? await placeDir(entry) : '';
 
   // Lesson first: the CLI writes it before any lock or git call, so a git problem
   // can never delay or lose it. Only AFTER it is on disk do we commit a successful
@@ -424,7 +452,7 @@ async function main() {
     if (changed.length > 0) await autoCommit(shared, argv, await sessionTrailerFor(entry, shared), changed);
     return;
   }
-  if (code === 0 && MUTATING.has((argv[0] ?? '').trim())) {
+  if (code === 0 && wantCommit) {
     await autoCommit(dir, argv, await sessionTrailerFor(entry, dir));
   }
 }

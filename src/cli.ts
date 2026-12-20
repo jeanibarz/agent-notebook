@@ -980,7 +980,7 @@ export async function runNbCli(
         `could not tell which notebook this project uses (${place.reason}); your lessons are untouched and nothing was read or written. If it persists, set NB_PROJECT_SLUG or NB_DIR (see \`nb place\`).`,
       );
     }
-    const refusal = place === null ? null : sharedWriteRefusal(place, args);
+    const refusal = place === null ? null : sharedWriteRefusal(place, [cmd, ...args.slice(1)]);
     if (refusal !== null) throw new NbError('bad_args', refusal);
     // Asked again under the shared notebook's lock (issue #548): `nb place own` creates
     // the project folder while holding that lock, so a write that resolved the shared
@@ -989,7 +989,7 @@ export async function runNbCli(
       const p = place;
       setCallLockCheck((locked) => {
         if (locked !== p.shared) return;
-        const late = sharedWriteRefusal({ ...p, folders: presentFolders(p) }, args);
+        const late = sharedWriteRefusal({ ...p, folders: presentFolders(p) }, [cmd, ...args.slice(1)]);
         if (late !== null) throw new NbError('bad_args', late);
       });
     }
@@ -1080,6 +1080,9 @@ export async function runNbCli(
         // from the pre-`--` region and re-append `operands` so a flag-shaped
         // operand after `--` is not consumed as the flag (issue #277).
         const { value: limitRaw, rest: staleRest } = extractOption(flagArgs, '--limit');
+        if (staleRest.includes('--limit')) {
+          throw new NbError('bad_args', `--limit given more than once for \`nb ${cmd}\` — pass it once`);
+        }
         const staleArgs = staleRest.concat(operands);
         let limit = STALE_DEFAULT_LIMIT;
         if (limitRaw !== undefined) {
@@ -1428,6 +1431,9 @@ export async function runNbCli(
         // `list`: an unparseable value warns on stderr (stdout/JSON stays clean)
         // and falls back to the default rather than rejecting.
         const { value: limitRaw, rest } = extractOption(withoutAny, '--limit');
+        if (rest.includes('--limit')) {
+          throw new NbError('bad_args', `--limit given more than once for \`nb ${cmd}\` — pass it once`);
+        }
         const searchArgs = rest.concat(operands);
         let limit = SEARCH_DEFAULT_LIMIT;
         if (limitRaw !== undefined) {
@@ -1519,6 +1525,9 @@ export async function runNbCli(
         // takes no value, so it never shifts the `--since` value index.
         const wantExitCode = rest.includes('--exit-code');
         const sinceIdx = rest.indexOf('--since');
+        if (sinceIdx >= 0 && rest.indexOf('--since', sinceIdx + 1) >= 0) {
+          throw new NbError('bad_args', '--since given more than once for `nb stats` — pass it once');
+        }
         const sinceVal = sinceIdx >= 0 ? rest[sinceIdx + 1] : undefined;
         // Share `nb add`'s refusal to silently mislead: a mistyped --since
         // otherwise falls back to 7d while the user believes they filtered.
@@ -2001,6 +2010,9 @@ export async function runNbCli(
         // prefix as args[1] (a literal `--limit` prefix after `--` is not consumed
         // as the flag — issue #277).
         const { value: limitRaw, rest: listRest } = extractOption(flagArgs, '--limit');
+        if (listRest.includes('--limit')) {
+          throw new NbError('bad_args', `--limit given more than once for \`nb ${cmd}\` — pass it once`);
+        }
         const listArgs = listRest.concat(operands);
         let limit = LIST_DEFAULT_LIMIT;
         let explicitLimitGiven = false;
