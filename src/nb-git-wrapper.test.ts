@@ -420,4 +420,93 @@ describe('the wrapper follows the place nb resolves (issue #548)', () => {
     expect(commitCount(own)).toBe(ownBefore + 1);
     expect(commitCount(shared)).toBe(sharedBefore);
   });
+
+  test('non-mutating commands and NB_GIT_AUTOCOMMIT=0 skip wrapper resolvePlace git spawns', () => {
+    mkdirSync(own, { recursive: true });
+    const binDir = join(tmp, 'fake-bin');
+    const logFile = join(tmp, 'git-calls.log');
+    mkdirSync(binDir);
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf-8' }).trim();
+    const fakeGit = join(binDir, 'git');
+    writeFileSync(fakeGit, `#!/bin/sh\necho "$*" >> "${logFile}"\nexec "${realGit}" "$@"\n`);
+    chmodSync(fakeGit, 0o755);
+    const runWithLog = (args: string[], extra: NodeJS.ProcessEnv = {}) => {
+      rmSync(logFile, { force: true });
+      const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, USERPROFILE: home, PATH: `${binDir}:${process.env.PATH ?? ''}`, ...extra };
+      for (const k of Object.keys(env)) if (k.startsWith('NB_') && !(k in extra)) delete env[k];
+      for (const k of Object.keys(env)) if (k.startsWith('GIT_')) delete env[k];
+      const r = spawnSync('node', [wrapper, ...args], { cwd: project, env, encoding: 'utf-8', timeout: 20000 });
+      const calls = existsSync(logFile) ? readFileSync(logFile, 'utf-8').trim().split('\n').filter(Boolean).length : 0;
+      return { status: r.status ?? 1, calls };
+    };
+    // `completion` is place-free inside runNbCli, so any git call here came from the wrapper's placeDir.
+    const r = runWithLog(['completion', 'bash']);
+    expect(r.status).toBe(0);
+    expect(r.calls).toBe(0);
+    // Read-only `describe <shelf>` skips autoCommit too.
+    seedRepo(own);
+    expect(run(['add', 'x@acme-app', 'desc check'])).toBe(0);
+    const ownBefore = commitCount(own);
+    writeFileSync(join(own, 'extra.txt'), 'untracked\n');
+    expect(run(['describe', 'x@acme-app'])).toBe(0);
+    expect(commitCount(own)).toBe(ownBefore);
+  });
+});
+
+describe('nb-git-wrapper commit safety guards', () => {
+  test('mid-merge: writes the clean shelf but leaves MERGE_HEAD, unmerged paths, and HEAD untouched', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'nb-git-wrap-merge-'));
+    try {
+      const remote = join(tmp, 'r.git');
+      const b = join(tmp, 'B');
+      execFileSync('git', ['init', '-q', '-b', 'main', '--bare', remote]);
+      execFileSync('git', ['-C', nbDir, 'branch', '-M', 'main']);
+      execFileSync('git', ['-C', nbDir, 'remote', 'add', 'origin', remote]);
+      writeFileSync(join(nbDir, 'conflict.md'), '+1\tbase\n');
+      execFileSync('git', ['-C', nbDir, 'add', '-A']);
+      execFileSync('git', ['-C', nbDir, 'commit', '-qm', 'base']);
+      execFileSync('git', ['-C', nbDir, 'push', '-q', 'origin', 'main']);
+      execFileSync('git', ['clone', '-q', remote, b]);
+      execFileSync('git', ['-C', b, 'config', 'user.email', 't@t']);
+      execFileSync('git', ['-C', b, 'config', 'user.name', 't']);
+      writeFileSync(join(b, 'conflict.md'), '+1\tfrom B\n');
+      execFileSync('git', ['-C', b, 'commit', '-qam', 'b']);
+      execFileSync('git', ['-C', b, 'push', '-q', 'origin', 'HEAD:main']);
+      writeFileSync(join(nbDir, 'conflict.md'), '+1\tfrom A\n');
+      execFileSync('git', ['-C', nbDir, 'commit', '-qam', 'a']);
+      execFileSync('git', ['-C', nbDir, 'fetch', '-q', 'origin']);
+      spawnSync('git', ['-C', nbDir, 'merge', 'origin/main']);
+      expect(existsSync(join(nbDir, '.git', 'MERGE_HEAD'))).toBe(true);
+      const before = commitCount(nbDir);
+      const r = runWrapper(['add', 'clean', 'new lesson during merge']);
+      expect(r.status).toBe(0);
+      expect(readFileSync(join(nbDir, 'clean.md'), 'utf-8')).toContain('new lesson during merge');
+      expect(commitCount(nbDir)).toBe(before);
+      expect(existsSync(join(nbDir, '.git', 'MERGE_HEAD'))).toBe(true);
+      expect(execFileSync('git', ['-C', nbDir, 'ls-files', '-u'], { encoding: 'utf-8' }).trim()).not.toBe('');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('non-1 exit from `git diff --cached --quiet` does not fall through to commit', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'nb-git-wrap-diffrc-'));
+    try {
+      const binDir = join(tmp, 'bin');
+      mkdirSync(binDir);
+      const realGit = execFileSync('which', ['git'], { encoding: 'utf-8' }).trim();
+      const fakeGit = join(binDir, 'git');
+      writeFileSync(fakeGit, `#!/bin/sh\ncase "$*" in *"diff --cached --quiet"*) exit 128;; esac\nexec "${realGit}" "$@"\n`);
+      chmodSync(fakeGit, 0o755);
+      // Pre-stage an unrelated file so a fall-through `git commit` would succeed.
+      writeFileSync(join(nbDir, 'staged.txt'), 'staged\n');
+      execFileSync('git', ['-C', nbDir, 'add', 'staged.txt']);
+      const before = commitCount(nbDir);
+      const r = runWrapper(['add', 'notes', 'lesson'], { PATH: `${binDir}:${process.env.PATH ?? ''}` });
+      expect(r.status).toBe(0);
+      expect(commitCount(nbDir)).toBe(before);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

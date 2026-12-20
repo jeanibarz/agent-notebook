@@ -170,7 +170,7 @@ export interface MessageListing {
   exists: boolean;
   /** The error code when `unreadable`, else `''`. */
   code: string;
-  /** The notebooks folder the containment check used, when `inside-nb-dir`. */
+  /** The notebooks folder the containment check uses, when `present` or `inside-nb-dir`. */
   nbDir: string;
   /** Every entry name, sorted; empty unless `present` or `inside-nb-dir`. */
   names: string[];
@@ -262,8 +262,9 @@ export function listMessages(home: string, nbDir: string): MessageListing {
   }
   const found = { names, projectFiles, ignored, ignoredTotal, exists: true };
   // Inside the notebooks folder the names are listed (so a file that exists can be reported
-  // as not used) but no file is ever opened.
-  return inside ? { ...base, ...found, state: 'inside-nb-dir', nbDir } : { ...base, ...found, state: 'present' };
+  // as not used) but no file is ever opened. Keep `nbDir` on `present` listings too so
+  // `readOne` rejects per-file symlinks whose target lies inside the notebooks folder.
+  return inside ? { ...base, ...found, state: 'inside-nb-dir', nbDir } : { ...base, ...found, state: 'present', nbDir };
 }
 
 // ---------------------------------------------------------------------------
@@ -284,8 +285,12 @@ export interface MessageSet {
 
 function readOne(listing: MessageListing, file: string, kind: MessageKind): MessageFile {
   if (!listing.names.includes(file)) return { file, status: 'absent' };
+  const fullPath = join(listing.dir, file);
+  if (listing.nbDir !== '' && isInside(realLoose(fullPath), realLoose(listing.nbDir))) {
+    return { file, status: 'refused', reason: INSIDE_NOTEBOOKS_WHY };
+  }
   const cap = MESSAGE_CHAR_CAP[kind];
-  const r = readCheckedFile(join(listing.dir, file), messageByteCap(kind), { refuseUtf16Bom: true });
+  const r = readCheckedFile(fullPath, messageByteCap(kind), { refuseUtf16Bom: true });
   if (!r.ok) {
     if (r.errno === 'ENOENT') return r.dangling === true ? { file, status: 'refused', reason: 'a broken link' } : { file, status: 'absent' };
     return { file, status: 'refused', reason: r.errno !== undefined ? `unreadable (${r.errno})` : r.why };

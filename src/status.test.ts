@@ -677,6 +677,8 @@ describe('the facts are read from two logs, merged by timestamp, and never throw
     expect(gatherFacts(input(), { ...base, stat: err('ENOENT') }).notebook.shelves).toBe(0);
     expect(gatherFacts(input(), { ...base, stat: err('EACCES') }).notebook.shelves).toBeNull();
     expect(gatherFacts(input(), { ...base, stat: err('EACCES') }).live.folder).toBe('unreadable');
+    expect(gatherFacts(input(), { ...base, stat: err('ENOTDIR') }).live.folder).toBe('not-folder');
+    expect(gatherFacts(input(), { ...base, stat: err('ENOTDIR') }).notebook.shelves).toBeNull();
     expect(gatherFacts(input(), { ...base, stat: () => ({ isFile: () => true, isDirectory: () => false }) }).live.folder).toBe('not-folder');
     expect(gatherFacts(input(), { ...base, readdir: err('EACCES') }).live.folder).toBe('unreadable');
     expect(gatherFacts(input(), { ...base, writable: () => { throw new Error('EACCES'); } }).live.log).toBe('unwritable');

@@ -81,10 +81,10 @@
     const g = c.getContext('2d');
     FILM.hooks.push(function (t) {
       g.clearRect(0, 0, c.width, c.height);
-      const step = 48, off = (t * 6) % step;
+      const step = 48, period = step * 2, off = ((t * 6) % period + period) % period;
       g.fillStyle = 'rgba(140,151,168,0.10)';
-      for (let y = -step + off; y < c.height + step; y += step)
-        for (let x = (y / step) % 2 ? 0 : step / 2; x < c.width; x += step) g.fillRect(x, y, 2, 2);
+      for (let y = -period + off, r = 0; y < c.height + step; y += step, r++)
+        for (let x = r % 2 ? 0 : step / 2; x < c.width; x += step) g.fillRect(x, y, 2, 2);
     });
   };
 })();

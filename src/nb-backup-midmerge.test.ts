@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -82,6 +82,85 @@ describe('nb-backup.sh refuses to conclude a conflicted merge/rebase (issue #399
     expect(status).not.toBe(0);
     expect(log).toContain('MERGE IN PROGRESS');
     expect(remoteReview()).toBe(before);
+  });
+
+  test('mid-merge with a busy .nb-git.lock: still exits before push and leaves lock intact', () => {
+    conflict('merge');
+    const lock = join(a, '.nb-git.lock');
+    mkdirSync(lock);
+    const before = remoteReview();
+    const r = spawnSync('bash', [script], {
+      env: { ...process.env, NB_DIR: a, NB_BACKUP_GIT_LOCK_WAIT: '0' },
+      encoding: 'utf-8',
+    });
+    const log = readFileSync(join(a, '.nb-backup.log'), 'utf-8');
+    expect(r.status).not.toBe(0);
+    expect(log).toContain('MERGE IN PROGRESS');
+    expect(log).not.toContain('pushed');
+    expect(existsSync(lock)).toBe(true);
+    expect(remoteReview()).toBe(before);
+  });
+
+  test('git add -A failure skips commit and push and releases lock', () => {
+    writeFileSync(join(a, 'review.md'), '+1\tbase\n');
+    git(a, 'add', '-A');
+    git(a, 'commit', '-qm', 'init');
+    git(a, 'push', '-q', 'origin', 'main');
+    const before = remoteReview();
+    writeFileSync(join(a, 'review.md'), '+1\tchanged\n');
+    const binDir = join(tmp, 'bin-add');
+    mkdirSync(binDir);
+    const realGit = git(tmp, '--exec-path').stdout.trim() ? spawnSync('which', ['git'], { encoding: 'utf-8' }).stdout.trim() : 'git';
+    writeFileSync(join(binDir, 'git'), `#!/bin/sh\nif [ "$1" = "add" ] && [ "$2" = "-A" ]; then exit 128; fi\nexec "${realGit}" "$@"\n`);
+    chmodSync(join(binDir, 'git'), 0o755);
+    const r = spawnSync('bash', [script], {
+      env: { ...process.env, NB_DIR: a, PATH: `${binDir}:${process.env.PATH ?? ''}` },
+      encoding: 'utf-8',
+    });
+    const log = readFileSync(join(a, '.nb-backup.log'), 'utf-8');
+    expect(r.status).not.toBe(0);
+    expect(log).toContain('ADD FAILED');
+    expect(log).not.toContain('committed straggler');
+    expect(log).not.toContain('pushed');
+    expect(existsSync(join(a, '.nb-git.lock'))).toBe(false);
+    expect(remoteReview()).toBe(before);
+  });
+
+  test('git diff --cached --quiet non-1 exit skips commit and push and releases lock', () => {
+    writeFileSync(join(a, 'review.md'), '+1\tbase\n');
+    git(a, 'add', '-A');
+    git(a, 'commit', '-qm', 'init');
+    git(a, 'push', '-q', 'origin', 'main');
+    const before = remoteReview();
+    writeFileSync(join(a, 'review.md'), '+1\tchanged\n');
+    const binDir = join(tmp, 'bin-diff');
+    mkdirSync(binDir);
+    const realGit = spawnSync('which', ['git'], { encoding: 'utf-8' }).stdout.trim();
+    writeFileSync(join(binDir, 'git'), `#!/bin/sh\ncase "$*" in *"diff --cached --quiet"*) exit 128;; esac\nexec "${realGit}" "$@"\n`);
+    chmodSync(join(binDir, 'git'), 0o755);
+    const r = spawnSync('bash', [script], {
+      env: { ...process.env, NB_DIR: a, PATH: `${binDir}:${process.env.PATH ?? ''}` },
+      encoding: 'utf-8',
+    });
+    const log = readFileSync(join(a, '.nb-backup.log'), 'utf-8');
+    expect(r.status).not.toBe(0);
+    expect(log).toContain('DIFF FAILED (exit 128)');
+    expect(log).not.toContain('committed straggler');
+    expect(log).not.toContain('pushed');
+    expect(existsSync(join(a, '.nb-git.lock'))).toBe(false);
+    expect(remoteReview()).toBe(before);
+  });
+
+  test('detached HEAD with a remote refuses to push', () => {
+    writeFileSync(join(a, 'review.md'), '+1\tbase\n');
+    git(a, 'add', '-A');
+    git(a, 'commit', '-qm', 'init');
+    git(a, 'push', '-q', 'origin', 'main');
+    git(a, 'checkout', '-q', '--detach', 'HEAD');
+    const { status, log } = run();
+    expect(status).not.toBe(0);
+    expect(log).toContain('DETACHED HEAD');
+    expect(log).not.toContain('pushed');
   });
 
   test('control: ordinary uncommitted changes still commit and push', () => {

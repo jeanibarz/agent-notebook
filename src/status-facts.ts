@@ -344,7 +344,7 @@ export function gatherFacts(input: FactsInput, overrides: Partial<FactsDeps> = {
       }
     } catch (e) {
       const code = (e as NodeJS.ErrnoException | null)?.code;
-      folder = code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : 'unreadable';
+      folder = code === 'ENOENT' ? 'missing' : code === 'ENOTDIR' ? 'not-folder' : 'unreadable';
       // A folder that does not exist yet holds no shelves (`brief` creates it; status creates nothing).
       if (folder === 'missing') shelves = 0;
     }

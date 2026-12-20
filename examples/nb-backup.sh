@@ -209,35 +209,56 @@ acquire_git_lock() {
     done
 }
 
+# Never stage, commit or push a store that is mid-merge/rebase or holds
+# unmerged paths: `git add -A` would mark conflicted files resolved, the
+# commit would conclude the merge, and the push would publish conflict
+# markers to every other clone (issue #399). Leave everything for a human.
+in_progress_reason() {
+    if [ -n "$(git ls-files -u 2>/dev/null)" ]; then
+        printf '%s\n' "unmerged paths"
+        return 0
+    fi
+    local gp gpath
+    for gp in MERGE_HEAD rebase-merge rebase-apply; do
+        gpath="$(git rev-parse --git-path "$gp" 2>/dev/null)" || continue
+        if [ -n "$gpath" ] && [ -e "$gpath" ]; then
+            printf '%s\n' "$gp present"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Check before locking too, so a busy/unwritable lock cannot fall through to push.
+if INPROGRESS="$(in_progress_reason)"; then
+    log "MERGE IN PROGRESS (${INPROGRESS}) — resolve it, then rerun; commit and push skipped"
+    exit 1
+fi
+
 # 1) Commit any straggler changes (per-change auto-commit may be off). First make
 #    sure this script's own transient files are ignored, so `git add -A` can't
 #    sweep the backup log it just wrote back into history and churn a commit every
 #    run (issue #274).
 ensure_gitignore
 if acquire_git_lock; then
-    # Never stage, commit or push a store that is mid-merge/rebase or holds
-    # unmerged paths: `git add -A` would mark conflicted files resolved, the
-    # commit would conclude the merge, and the push would publish conflict
-    # markers to every other clone (issue #399). Leave everything for a human.
-    INPROGRESS=""
-    if [ -n "$(git ls-files -u 2>/dev/null)" ]; then
-        INPROGRESS="unmerged paths"
-    else
-        for gp in MERGE_HEAD rebase-merge rebase-apply; do
-            gpath="$(git rev-parse --git-path "$gp" 2>/dev/null)" || continue
-            if [ -n "$gpath" ] && [ -e "$gpath" ]; then
-                INPROGRESS="$gp present"
-                break
-            fi
-        done
-    fi
-    if [ -n "$INPROGRESS" ]; then
+    if INPROGRESS="$(in_progress_reason)"; then
         log "MERGE IN PROGRESS (${INPROGRESS}) — resolve it, then rerun; commit and push skipped"
         release_git_lock
         exit 1
     fi
-    git add -A 2>>"$LOG_FILE"
-    if ! git diff --cached --quiet; then
+    if ! git add -A 2>>"$LOG_FILE"; then
+        log "ADD FAILED — see log; commit and push skipped"
+        release_git_lock
+        exit 1
+    fi
+    DIFF_RC=0
+    git diff --cached --quiet || DIFF_RC=$?
+    if [ "$DIFF_RC" -ne 0 ] && [ "$DIFF_RC" -ne 1 ]; then
+        log "DIFF FAILED (exit ${DIFF_RC}) — see log; commit and push skipped"
+        release_git_lock
+        exit 1
+    fi
+    if [ "$DIFF_RC" -eq 1 ]; then
         if git commit --quiet -m "nb-backup ${DATESTAMP}" 2>>"$LOG_FILE"; then
             log "committed straggler changes"
         elif [ -z "$(git config user.email 2>/dev/null)" ] || [ -z "$(git config user.name 2>/dev/null)" ]; then
@@ -266,6 +287,10 @@ fi
 if [ -z "$(git remote 2>/dev/null)" ]; then
     log "no git remote configured — commits retained locally, nothing pushed"
     exit 0
+fi
+if [ "$BRANCH" = "HEAD" ]; then
+    log "DETACHED HEAD — refusing to push HEAD; check out a branch and rerun"
+    exit 1
 fi
 
 # Fail fast instead of hanging forever on a credential/askpass prompt. This job

@@ -333,6 +333,21 @@ describe('the messages folder is found, listed and refused as the design says (F
     expect(listMessages(home, store).state).toBe('inside-nb-dir');
   });
 
+  test.skipIf(isWin)('a message file that is a link into NB_DIR is refused without opening it (realpath)', () => {
+    mkdirSync(msgDir, { recursive: true });
+    const insideGlobal = join(store, 'brief.txt');
+    const insideProject = join(store, 'acme.brief.txt');
+    writeFileSync(insideGlobal, 'planted global');
+    writeFileSync(insideProject, 'planted project');
+    symlinkSync(insideGlobal, join(msgDir, 'brief.txt'));
+    symlinkSync(insideProject, join(msgDir, 'acme.brief.txt'));
+    const l = listMessages(home, store);
+    expect(l.state).toBe('present');
+    const set = readMessages(l, 'brief', 'acme');
+    expect(set.global).toMatchObject({ status: 'refused', reason: expect.stringMatching(/inside the notebooks folder/) });
+    expect(set.project).toMatchObject({ status: 'refused', reason: expect.stringMatching(/inside the notebooks folder/) });
+  });
+
   test('a project name selects only its own cleaned file; a name that could leave the folder selects nothing', () => {
     put('x.brief.txt', 'project x');
     const l = listMessages(home, store);

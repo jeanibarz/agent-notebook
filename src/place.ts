@@ -182,8 +182,8 @@ const GUARDED: Record<string, number> = { add: 1, vote: 1, merge: 1, split: 1, d
  */
 export function sharedWriteRefusal(place: Place, args: readonly string[]): string | null {
   if (place.kind === 'env' || place.kind === 'unknown' || place.folders.length === 0) return null;
-  const cmd = args[0] ?? '';
-  const at = GUARDED[cmd];
+  const cmd = (args[0] ?? '').trim();
+  const at = Object.hasOwn(GUARDED, cmd) ? GUARDED[cmd] : undefined;
   if (at === undefined) return null;
   // `describe <shelf>` with no text only reads.
   if (cmd === 'describe' && args.length < 3) return null;

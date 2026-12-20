@@ -5894,4 +5894,24 @@ describe('merge, split, move and the stats inventory pluralise "line" (issue #46
     expect(s.out.split('\n').map((l) => l.trim())).toContain('notebooks: 1 shelf, 1 line (cap 50/shelf)');
     expect(s.out).not.toContain('1 lines');
   });
+
+  test('repeated --limit and --since flags are refused instead of parsed as positionals', async () => {
+    await run(['add', 'patcher', 'only lesson']);
+    for (const args of [
+      ['list', '--limit', '10', '--limit', '20'],
+      ['ls', '--limit', '10', '--limit', '20'],
+      ['stale', '--limit', '5', '--limit', '10', 'patcher'],
+      ['search', '--limit', '5', '--limit', '10', 'lesson'],
+    ]) {
+      const r = await run(args);
+      expect(r.code).toBe(1);
+      expect(r.err).toContain('--limit given more than once');
+    }
+    const st = await run(['stats', '--since', '1d', '--since', '7d']);
+    expect(st.code).toBe(1);
+    expect(st.err).toContain('--since given more than once');
+    // A literal `--limit` after `--` stays a positional prefix, never a duplicate flag.
+    const lit = await run(['list', '--limit', '10', '--', '--limit']);
+    expect(lit.code).toBe(0);
+  });
 });
