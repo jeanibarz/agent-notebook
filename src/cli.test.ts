@@ -1206,7 +1206,9 @@ describe('runNbCli', () => {
     // show up in both the human stats table and --json, without failing the add.
     const lock = join(dir, '.nb.lock');
     mkdirSync(lock); // a crashed nb left the lock behind
+    writeFileSync(join(lock, 'owner'), 'dead.token', 'utf-8');
     const aged = Date.now() / 1000 - 20; // > 10s default stale threshold
+    utimesSync(join(lock, 'owner'), aged, aged);
     utimesSync(lock, aged, aged);
     writeFileSync(join(dir, 'scout.md.99999.tmp'), 'half-written', 'utf-8'); // crash-left temp
 

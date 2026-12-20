@@ -1018,20 +1018,38 @@ function ownLock(dir: string, lock: string, token: string): Held | null {
   };
 }
 
+/** Lock directory identity captured before taking `reap` (issue #620). */
+type LockIdentity = { dev: bigint; ino: bigint; birthtimeNs?: bigint };
+
+function sameLockIdentity(
+  st: { dev: bigint; ino: bigint; birthtimeNs?: bigint },
+  expected: LockIdentity,
+): boolean {
+  if (st.dev !== expected.dev || st.ino !== expected.ino) return false;
+  if (expected.birthtimeNs !== undefined && expected.birthtimeNs > 0n && st.birthtimeNs !== undefined) {
+    return st.birthtimeNs === expected.birthtimeNs;
+  }
+  return true;
+}
+
 /**
  * Steal `lock` when its holder has been silent longer than `staleMs`; true when
  * this call removed it. Read the token BEFORE the mtime: a stale mtime that follows
  * a token read can only belong to that same lock generation (a replacement lock is
  * fresh), so the (token, stale) pair is consistent (issue #331). A lock that is not
  * a real folder (a file or a link planted at `.nb.lock`) is never stolen, so its
- * target is never touched (issue #576). Every failure reads as "not stolen".
+ * target is never touched (issue #576). Capture `(dev, ino[, birthtimeNs])` so
+ * `stealStale` cannot delete a replacement generation created before it enters
+ * `reap` (issue #620). Every failure reads as "not stolen".
  */
 function stealIfStale(lock: string, staleMs: number): boolean {
   try {
     const observed = readOwner(lock);
-    const st = lstatSync(lock);
-    if (!st.isDirectory() || Date.now() - st.mtimeMs <= staleMs) return false;
-    if (!stealStale(lock, observed, staleMs)) return false;
+    const st = lstatSync(lock, { bigint: true });
+    if (!st.isDirectory() || Date.now() - Number(st.mtimeMs) <= staleMs) return false;
+    const id: LockIdentity =
+      st.birthtimeNs > 0n ? { dev: st.dev, ino: st.ino, birthtimeNs: st.birthtimeNs } : { dev: st.dev, ino: st.ino };
+    if (!stealStale(lock, observed, staleMs, id)) return false;
     // A stale lock we just stole is evidence its holder crashed while holding it —
     // tally the steal (issue #309), only after a confirmed removal so a lost race
     // never counts a phantom steal.
@@ -1091,7 +1109,12 @@ export function releaseLock(handle: LockHandle): void {
  * still stale) fails, so we back off instead of removing a live lock. Returns
  * true only when this call removed the stale lock.
  */
-export function stealStale(lock: string, observed: string | null, staleMs = staleLockMs()): boolean {
+export function stealStale(
+  lock: string,
+  observed: string | null,
+  staleMs = staleLockMs(),
+  expected?: { dev: bigint; ino: bigint; birthtimeNs?: bigint },
+): boolean {
   const reap = join(lock, REAP_DIR);
   try {
     mkdirSync(reap);
@@ -1099,8 +1122,13 @@ export function stealStale(lock: string, observed: string | null, staleMs = stal
     const code = (err as NodeJS.ErrnoException)?.code;
     if (code !== 'EEXIST') {
       // `reap` cannot be created (ENOSPC/EDQUOT/EACCES, or the lock vanished):
-      // do not wedge — fall back to a token-checked removal without the mutex.
+      // do not wedge — fall back to a type-, identity-, age-, and token-checked
+      // removal without the mutex (issue #620).
       try {
+        const st = lstatSync(lock, { bigint: true });
+        if (!st.isDirectory()) return false;
+        if (expected !== undefined && !sameLockIdentity(st, expected)) return false;
+        if (Date.now() - Number(st.mtimeMs) <= staleMs) return false;
         if (readOwner(lock) !== observed) return false;
         removeLockDir(lock);
         return true;
@@ -1116,17 +1144,33 @@ export function stealStale(lock: string, observed: string | null, staleMs = stal
     return false;
   }
   try {
+    // Re-check that `lock` is still a real directory matching the observed
+    // generation before removing it (issue #620).
+    const st = lstatSync(lock, { bigint: true });
+    if (!st.isDirectory() || (expected !== undefined && !sameLockIdentity(st, expected))) {
+      try { rmdirSync(reap); } catch { /* lock gone */ }
+      return false;
+    }
     // The lock-dir mtime cannot be re-checked here (creating `reap` just bumped
     // it). A token-bearing lock is re-proven stale via its owner file's mtime,
-    // which `reap` does not touch; the unique token pins the generation. A
-    // token-less lock (legacy / just-created) can only be confirmed token-less.
-    let stale = true;
+    // which `reap` does not touch; the unique token pins the generation. For a
+    // token-less lock, require a supported birthtime older than `staleMs` when
+    // available — Linux ext4/tmpfs can recycle both inode and coarse birthtimeNs
+    // across a quick remove+mkdir, so identity alone cannot reject a fresh
+    // generation 2. When birthtime is unsupported (0), fall back to `expected`
+    // (already mtime-checked by `stealIfStale`); direct callers without
+    // `expected` back off rather than delete an unproven ownerless lock.
+    let stale: boolean;
     if (observed !== null) {
       try {
         stale = Date.now() - statSync(join(lock, OWNER_FILE)).mtimeMs > staleMs;
       } catch {
         stale = false;
       }
+    } else if (st.birthtimeMs > 0n) {
+      stale = Date.now() - Number(st.birthtimeMs) > staleMs;
+    } else {
+      stale = expected !== undefined;
     }
     if (readOwner(lock) !== observed || !stale) {
       try { rmdirSync(reap); } catch { /* lock gone */ }

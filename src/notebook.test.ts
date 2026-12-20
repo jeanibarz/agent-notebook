@@ -1,5 +1,5 @@
 import { describe, test, test as baseTest, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, mkdirSync, utimesSync, readdirSync, chmodSync, statSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, utimesSync, readdirSync, chmodSync, statSync, lstatSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
@@ -17,7 +17,7 @@ const CLI = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 // throws. Everything delegates to the real fs; when `events` is null and
 // `failDirFsync` is false (the default, reset in afterEach) behavior is identical
 // to the unwrapped module, so every other test is unaffected.
-const fsHook = vi.hoisted(() => ({ events: null as string[] | null, renames: null as string[] | null, reads: null as string[] | null, readBytes: null as { path: string; n: number }[] | null, failDirFsync: false, failBodyFsync: false, failRenameTo: null as string | null, failLockMkdirCode: null as string | null, failReadOnceCode: null as string | null, failCodelessRead: false, failReaddirCode: null as string | null, lockProbe: null as { op: 'rename' | 'unlink'; path: string; locked: boolean }[] | null }));
+const fsHook = vi.hoisted(() => ({ events: null as string[] | null, renames: null as string[] | null, reads: null as string[] | null, readBytes: null as { path: string; n: number }[] | null, failDirFsync: false, failBodyFsync: false, failRenameTo: null as string | null, failLockMkdirCode: null as string | null, failReapMkdirCode: null as string | null, failReadOnceCode: null as string | null, failCodelessRead: false, failReaddirCode: null as string | null, lockProbe: null as { op: 'rename' | 'unlink'; path: string; locked: boolean }[] | null }));
 const fdPaths = vi.hoisted(() => new Map<number, string>());
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
@@ -100,6 +100,11 @@ vi.mock('node:fs', async (importOriginal) => {
       if (fsHook.failLockMkdirCode !== null && String(path).endsWith('.nb.lock')) {
         const err = new Error(`${fsHook.failLockMkdirCode}: injected mkdir failure for ${path}`) as NodeJS.ErrnoException;
         err.code = fsHook.failLockMkdirCode;
+        throw err;
+      }
+      if (fsHook.failReapMkdirCode !== null && String(path).endsWith('.nb.lock/reap') || (fsHook.failReapMkdirCode !== null && String(path).endsWith('.nb.lock\\reap'))) {
+        const err = new Error(`${fsHook.failReapMkdirCode}: injected reap mkdir failure for ${path}`) as NodeJS.ErrnoException;
+        err.code = fsHook.failReapMkdirCode;
         throw err;
       }
       return actual.mkdirSync(path, opts as never);
@@ -237,6 +242,7 @@ afterEach(() => {
   }
   fsHook.reads = null; // leave the shared read hook off for tests that don't opt in
   fsHook.failLockMkdirCode = null; // clear lock-mkdir fault injection (issue #263) so it can never leak into another test
+  fsHook.failReapMkdirCode = null;
   fsHook.failReadOnceCode = null; // clear one-shot read fault injection (issue #300)
   fsHook.failCodelessRead = false; // clear codeless-throw fault injection (issue #332)
   fsHook.failReaddirCode = null; // clear readdir fault injection (issue #383)
@@ -2202,12 +2208,99 @@ describe('lock ownership (issue #331)', () => {
   });
 
   test('a legacy token-less stale lock is still stolen', async () => {
+    process.env.NB_STALE_LOCK_MS = '100';
     mkdirSync(lock());
     const aged = Date.now() / 1000 - 20;
     utimesSync(lock(), aged, aged);
+    // Wait past staleMs so the directory's birthtime is genuinely aged (utimesSync cannot back-date birthtime).
+    await new Promise((r) => setTimeout(r, 120));
     const r = await addEntry(dir, 'legacy', 'stolen from a token-less lock');
     expect(r.added).toBe(true);
     expect(drainPendingRecovery().lockSteals).toBe(1);
+  });
+
+  test('observed === null refuses to steal a replacement lock generation (issue #620)', () => {
+    mkdirSync(lock());
+    const aged = Date.now() / 1000 - 20;
+    utimesSync(lock(), aged, aged);
+    const gen1 = lstatSync(lock(), { bigint: true });
+    // Keep gen 1 aside so gen 2 is guaranteed a distinct inode on POSIX as well.
+    renameSync(lock(), join(dir, '.nb.lock.gen1'));
+    mkdirSync(lock());
+    const gen2 = lstatSync(lock(), { bigint: true });
+    expect(stealStale(lock(), null, 10_000, { dev: gen1.dev, ino: gen1.ino, birthtimeNs: gen1.birthtimeNs })).toBe(false);
+    expect(existsSync(lock())).toBe(true);
+    expect(lstatSync(lock(), { bigint: true }).ino).toBe(gen2.ino);
+    expect(existsSync(join(lock(), 'reap'))).toBe(false);
+  });
+
+  test('observed === null refuses a fresh ownerless lock even with matching identity (recycled inode/birthtime, issue #620)', () => {
+    mkdirSync(lock());
+    const st = lstatSync(lock(), { bigint: true });
+    if (st.birthtimeMs > 0n) {
+      // Simulate the recycled-inode + recycled-coarse-birthtimeNs case on Linux.
+      expect(stealStale(lock(), null, 10_000, { dev: st.dev, ino: st.ino, birthtimeNs: st.birthtimeNs })).toBe(false);
+      expect(existsSync(lock())).toBe(true);
+      expect(existsSync(join(lock(), 'reap'))).toBe(false);
+    }
+  });
+
+  test('observed === null without expected identity refuses to steal a fresh ownerless lock (issue #620)', () => {
+    mkdirSync(lock());
+    const st = lstatSync(lock(), { bigint: true });
+    // On platforms with birthtime support, a freshly created ownerless lock is never reaped.
+    if (st.birthtimeMs > 0n) {
+      expect(stealStale(lock(), null, 10_000)).toBe(false);
+      expect(existsSync(lock())).toBe(true);
+      expect(existsSync(join(lock(), 'reap'))).toBe(false);
+    }
+  });
+
+  test('non-EEXIST reap fallback refuses fresh, non-directory, and replaced locks (issue #620)', () => {
+    fsHook.failReapMkdirCode = 'ENOSPC';
+    // Fresh lock is refused.
+    mkdirSync(lock());
+    const freshId = lstatSync(lock(), { bigint: true });
+    expect(stealStale(lock(), null, 10_000, { dev: freshId.dev, ino: freshId.ino, birthtimeNs: freshId.birthtimeNs })).toBe(false);
+    expect(existsSync(lock())).toBe(true);
+
+    // Replaced lock is refused even if its mtime is back-dated.
+    const aged = Date.now() / 1000 - 20;
+    utimesSync(lock(), aged, aged);
+    const oldId = lstatSync(lock(), { bigint: true });
+    rmSync(lock(), { recursive: true });
+    mkdirSync(lock());
+    utimesSync(lock(), aged, aged);
+    expect(stealStale(lock(), null, 10_000, { dev: oldId.dev, ino: oldId.ino, birthtimeNs: oldId.birthtimeNs })).toBe(false);
+    expect(existsSync(lock())).toBe(true);
+
+    // Non-directory lock (regular file) is refused.
+    rmSync(lock(), { recursive: true });
+    writeFileSync(lock(), 'not a dir', 'utf-8');
+    utimesSync(lock(), aged, aged);
+    expect(stealStale(lock(), null, 10_000)).toBe(false);
+    expect(existsSync(lock())).toBe(true);
+
+    // Matching stale directory is still stolen so ENOSPC does not wedge recovery.
+    rmSync(lock());
+    mkdirSync(lock());
+    utimesSync(lock(), aged, aged);
+    const staleId = lstatSync(lock(), { bigint: true });
+    expect(stealStale(lock(), null, 10_000, { dev: staleId.dev, ino: staleId.ino, birthtimeNs: staleId.birthtimeNs })).toBe(true);
+    expect(existsSync(lock())).toBe(false);
+  });
+
+  test('non-EEXIST reap fallback refuses a symlink at .nb.lock (issue #620)', (ctx) => {
+    if (process.platform === 'win32') ctx.skip();
+    fsHook.failReapMkdirCode = 'ENOSPC';
+    const target = join(dir, 'real-dir');
+    mkdirSync(target);
+    const aged = Date.now() / 1000 - 20;
+    utimesSync(target, aged, aged);
+    symlinkSync(target, lock(), 'dir');
+    expect(stealStale(lock(), null, 10_000)).toBe(false);
+    expect(lstatSync(lock()).isSymbolicLink()).toBe(true);
+    expect(existsSync(target)).toBe(true);
   });
 });
 
@@ -2217,7 +2310,9 @@ describe('crash-recovery observability (issue #309)', () => {
     // recorded (the tally) WITHOUT changing the recovery action — the add still lands.
     const lock = join(dir, '.nb.lock');
     mkdirSync(lock); // a crashed nb left the lock dir behind
+    writeFileSync(join(lock, 'owner'), 'dead.token', 'utf-8');
     const aged = Date.now() / 1000 - 20; // back-date mtime 20s (> 10s default stale threshold)
+    utimesSync(join(lock, 'owner'), aged, aged);
     utimesSync(lock, aged, aged);
     const r = await addEntry(dir, 'stale', 'written after stealing a stale lock');
     expect(r.added).toBe(true); // recovery behavior is unchanged — the mutation completes
@@ -2283,7 +2378,9 @@ describe('crash-recovery observability (issue #309)', () => {
   test('a steal and a reap on the same call combine into one recovered pair', async () => {
     const lock = join(dir, '.nb.lock');
     mkdirSync(lock);
+    writeFileSync(join(lock, 'owner'), 'dead.token', 'utf-8');
     const aged = Date.now() / 1000 - 20;
+    utimesSync(join(lock, 'owner'), aged, aged);
     utimesSync(lock, aged, aged);
     writeFileSync(join(dir, 'ghost.md.88888.tmp'), 'half-written', 'utf-8'); // crash-left shelf temp
     await addEntry(dir, 'both', 'stole a lock and reaped a temp in one call');
@@ -2295,7 +2392,9 @@ describe('crash-recovery observability (issue #309)', () => {
   test('a mutation whose body throws after a steal still tallies the recovery', async () => {
     const lock = join(dir, '.nb.lock');
     mkdirSync(lock);
+    writeFileSync(join(lock, 'owner'), 'dead.token', 'utf-8');
     const aged = Date.now() / 1000 - 20;
+    utimesSync(join(lock, 'owner'), aged, aged);
     utimesSync(lock, aged, aged);
     // The steal happens during lock acquire, BEFORE fn runs; a throwing fn must
     // not lose the recovery — the next logUsage (the CLI's finally on an error
@@ -4759,7 +4858,9 @@ describe('locking (mkdir spinlock)', () => {
   test('reclaims an already-stale .nb.lock (mtime older than the stale threshold) and completes', async () => {
     const lock = join(dir, '.nb.lock');
     mkdirSync(lock); // a crashed nb process left the lock dir behind
+    writeFileSync(join(lock, 'owner'), 'dead.token', 'utf-8');
     const agedSeconds = Date.now() / 1000 - 20; // back-date mtime 20s into the past (> 10s default threshold)
+    utimesSync(join(lock, 'owner'), agedSeconds, agedSeconds);
     utimesSync(lock, agedSeconds, agedSeconds);
     // The next op must steal the aged lock immediately rather than wait out the deadline.
     const r = await addEntry(dir, 'stale', 'written after stealing a stale lock');
