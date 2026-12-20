@@ -33,7 +33,7 @@ import {
   maxChars,
   releaseLock,
   sanitizeLesson,
-  stripControlChars,
+  stripLineControls,
   tryAcquireLock,
   usageFile,
   usageRing,
@@ -175,10 +175,11 @@ export function normalizeReason(
  * so it is left byte-identical.
  */
 function sanitizeUsageField(raw: string): string {
-  // Also drop terminal-manipulating control characters (issue #375): `nb stats`
-  // renders these fields, so an ESC/BEL in a command, session or note must never
-  // be stored. A well-formed field has none, so it stays byte-identical.
-  return stripControlChars(raw.replace(/[\t\r\n]+/g, ' '));
+  // Drop terminal-manipulating control characters (issue #375) and collapse
+  // TSV/line-break controls (tab, CR, LF, VT, FF, U+2028, U+2029) to spaces so
+  // an attacker-influenced value cannot inject columns/rows or spoof terminal
+  // output in `nb stats` (issue #627). A well-formed field stays byte-identical.
+  return stripLineControls(raw);
 }
 
 /**
@@ -925,7 +926,8 @@ export function parseUsage(dir: string, opts: ParseUsageOptions = {}): UsageRow[
 
 function parseRows(text: string): UsageRow[] {
   const rows: UsageRow[] = [];
-  for (const line of text.split('\n')) {
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
     if (line.trim() === '') continue;
     // Positional parse, tolerant of old five-column rows: the richer columns
     // (session…recovered) are undefined on a pre-upgrade row and default to

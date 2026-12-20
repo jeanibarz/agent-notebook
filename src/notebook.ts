@@ -571,7 +571,16 @@ export function escapeDiskName(raw: string): string {
 
 /** {@link stripControlChars} that passes `null` through — for the optional description value. */
 function stripControlCharsNullable(raw: string | null): string | null {
-  return raw === null ? null : stripControlChars(raw);
+  return raw === null ? null : stripLineControls(raw).trim();
+}
+
+/**
+ * Drop control/invisible/bidi characters ({@link stripControlChars}) and collapse
+ * whitespace line-break controls (tab, LF, VT, FF, CR, U+2028, U+2029) to a single
+ * space, so a single-line field or description cannot spoof terminal lines.
+ */
+export function stripLineControls(raw: string): string {
+  return stripControlChars(raw).replace(/[\t\r\n\v\f\u2028\u2029]+/g, ' ');
 }
 
 /**
@@ -2660,7 +2669,10 @@ export function listNotebooks(dir: string, opts: ListOptions = {}): NotebookList
       }
       const { metaLines, entries, conflict } = read.value!;
       if (conflict !== null) conflicts.push({ shelf, marker: conflict });
-      const desc = stripControlCharsNullable(getMetaValue(metaLines, DESC_KEY));
+      // Keep VT/FF here so `nb brief` can escape them visibly as `\u000b`/`\u000c`
+      // (FR-BRIEF-003); `renderList` cleans them for human `nb list` output.
+      const descRaw = getMetaValue(metaLines, DESC_KEY);
+      const desc = descRaw === null ? null : stripControlChars(descRaw);
       // Fall back to the top-scored lesson only when there is no explicit
       // description; `ordered` is score-desc with an insertion-order tie-break.
       const auto = desc === null && entries.length > 0 ? stripControlChars(ordered(entries)[0].e.text) : null;

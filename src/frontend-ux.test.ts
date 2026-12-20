@@ -4,8 +4,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-import { renderList } from './render.js';
-import { vote } from './notebook.js';
+import { formatListing, renderList, renderStats } from './render.js';
+import { search, showJson, stripLineControls, vote } from './notebook.js';
+import { logUsage, parseUsage } from './usage.js';
+import { stats } from './stats.js';
+import { runNbCli } from './cli.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..');
@@ -239,5 +242,175 @@ describe('media/launch-video/player.js playback resilience', () => {
     p.bar.emit('input');
     expect(p.btn.textContent).toBe('Play');
     expect(p.bar.getAttribute('aria-valuetext')).toBe('0:05 of 0:10');
+  });
+});
+
+describe('terminal-spoofing control chars (issue #627)', () => {
+  const SPOOF_RE = /[\r\v\f\u2028\u2029]/;
+  const EVIL_RUN = 'a\rb\vc\fd\u2028e\u2029f\t\ng';
+
+  let dir: string;
+  let savedDir: string | undefined;
+  let savedSession: string | undefined;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'nb-ctrl-627-'));
+    savedDir = process.env.NB_DIR;
+    savedSession = process.env.NB_SESSION;
+    process.env.NB_DIR = dir;
+    delete process.env.NB_SESSION;
+  });
+
+  afterEach(() => {
+    if (savedDir === undefined) delete process.env.NB_DIR;
+    else process.env.NB_DIR = savedDir;
+    if (savedSession === undefined) delete process.env.NB_SESSION;
+    else process.env.NB_SESSION = savedSession;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  async function runCaptured(argv: string[]): Promise<{ code: number; out: string; err: string }> {
+    let out = '';
+    let err = '';
+    const origOut = process.stdout.write.bind(process.stdout);
+    const origErr = process.stderr.write.bind(process.stderr);
+    process.stdout.write = ((chunk: string | Uint8Array) => {
+      out += String(chunk);
+      return true;
+    }) as typeof process.stdout.write;
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      err += String(chunk);
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      const code = await runNbCli(argv);
+      return { code, out, err };
+    } finally {
+      process.stdout.write = origOut;
+      process.stderr.write = origErr;
+    }
+  }
+
+  test('stripLineControls collapses tab, CR, LF, VT, FF, U+2028, and U+2029 to spaces', () => {
+    expect(stripLineControls(EVIL_RUN)).toBe('a b c d e f g');
+    expect(stripLineControls('x\u001b[31m\vy\u2028\u2029z')).toBe('x[31m y z');
+    expect(stripLineControls('plain ASCII 123')).toBe('plain ASCII 123');
+  });
+
+  test('logUsage sanitizes VT, FF, CR, U+2028, and U+2029 in command, session, and note', () => {
+    logUsage(dir, 'alpha', `add\v\f\u2028\u2029x`, true, 1, {
+      session: EVIL_RUN,
+      note: `note\v\f\r\u2028\u2029end`,
+    });
+    const rows = parseUsage(dir);
+    expect(rows).toHaveLength(1);
+    const row = rows[0]!;
+    expect(row.command).toBe('add x');
+    expect(row.session).toBe('a b c d e f g');
+    expect(row.note).toBe('note end');
+    expect(row.command + row.session + row.note).not.toMatch(SPOOF_RE);
+  });
+
+  test('parseUsage splits CRLF and trailing bare CR while renderStats scrubs legacy control chars', () => {
+    const ts = new Date().toISOString();
+    const logPath = join(dir, '.nb-usage.log');
+    // Row 1: CRLF ending with bare CR, VT, FF, U+2028, U+2029 inside session/command.
+    // Row 2: trailing bare CR at EOF without LF.
+    const row1 = `${ts}\talpha\tadd\v\f\u2028x\tok\t2ms\tsess\r\u2029y\t\t\t\t\t\tnote\r\n`;
+    const row2 = `${ts}\talpha\tshow\tok\t3ms\tsess2\t\t\t\t\t\tnote2\t\t\t\t\t1.0.0\tproj\r`;
+    writeFileSync(logPath, row1 + row2, 'utf-8');
+
+    const rows = parseUsage(dir);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.note).toBe('note');
+    expect(rows[1]!.project).toBe('proj');
+
+    const rep = stats(dir);
+    const rendered = renderStats(rep, undefined);
+    expect(rendered).toContain('\n');
+    expect(rendered).not.toMatch(SPOOF_RE);
+    expect(rendered).toContain('add x');
+  });
+
+  test('renderStats scrubs CR, VT, FF, U+2028, and U+2029 in anomalies and signals while preserving newlines', () => {
+    const rep = stats(dir);
+    rep.anomalies.push({
+      kind: 'loop',
+      command: `add\r\v`,
+      shelf: `s\f`,
+      detail: `d\u2028e\u2029f`,
+    });
+    rep.signals.push({
+      kind: 'vote-reversal',
+      role: `t\v`,
+      shelf: `t\v`,
+      session: `sess\r\u2028`,
+      detail: `rev\f\u2029x`,
+    });
+    const out = renderStats(rep, undefined);
+    expect(out).toContain('\n');
+    expect(out).not.toMatch(SPOOF_RE);
+    expect(out).toContain('[loop] add  (shelf s ): d e f');
+    expect(out).toContain('[vote-reversal] shelf t  session "sess ": rev x');
+  });
+
+  test('description reads and CLI show/describe/list/search emit no raw VT, FF, CR, U+2028, or U+2029', async () => {
+    writeFileSync(join(dir, 'ctrl.md'), '# desc: hello\vworld\fnext\n+1\tsome lesson\n', 'utf-8');
+    writeFileSync(join(dir, 'sep.md'), '# desc: line\u2028break\u2029para\rret\n+1\tother lesson\n', 'utf-8');
+    writeFileSync(join(dir, 'onlyctrl.md'), '# desc: \v\f\n+1\tthird lesson\n', 'utf-8');
+
+    expect(showJson(dir, 'ctrl').description).toBe('hello world next');
+    expect(showJson(dir, 'onlyctrl').description).toBe('');
+    expect(search(dir, 'world').groups[0]?.desc).toBe('hello world next');
+
+    const showOut = await runCaptured(['show', 'ctrl']);
+    expect(showOut.code).toBe(0);
+    expect(showOut.out).toContain('# desc: hello world next\n');
+    expect(showOut.out).not.toMatch(SPOOF_RE);
+
+    const showOnlyCtrl = await runCaptured(['show', 'onlyctrl']);
+    expect(showOnlyCtrl.code).toBe(0);
+    expect(showOnlyCtrl.out).not.toContain('# desc:');
+
+    const showSep = await runCaptured(['show', 'sep']);
+    expect(showSep.code).toBe(0);
+    expect(showSep.out).not.toMatch(SPOOF_RE);
+
+    const descText = await runCaptured(['describe', 'ctrl']);
+    expect(descText.code).toBe(0);
+    expect(descText.out).toBe('hello world next\n');
+
+    const descJson = await runCaptured(['describe', 'ctrl', '--json']);
+    expect(descJson.code).toBe(0);
+    expect(JSON.parse(descJson.out).desc).toBe('hello world next');
+
+    const listOut = await runCaptured(['list']);
+    expect(listOut.code).toBe(0);
+    expect(listOut.out).toContain('hello world next');
+    expect(listOut.out).not.toMatch(SPOOF_RE);
+  });
+
+  test('formatListing and renderList escape control chars in opts.dir and clean prefix', () => {
+    const evilDir = `/tmp/nb\x1b[31m\r\v\f\n\u2028\u2029dir`;
+    const lines = formatListing([{ role: 'a', shelf: 'a', lessons: 1, desc: 'ok\vdesc', auto: null }], 1, {
+      dir: evilDir,
+      prefix: `p\v\u2028`,
+      clean: stripLineControls,
+    });
+    expect(lines[0]).toContain('matching "p "');
+    expect(lines[0]).toContain('\\u001b[31m\\u000d\\u000b\\u000c\\u000a\\u2028\\u2029dir');
+    expect(lines[0]).not.toMatch(/[\x1b\r\v\f\n\u2028\u2029]/);
+
+    // renderList also cleans row desc/auto and prefix while escaping dir.
+    const specialDir = mkdtempSync(join(tmpdir(), 'nb-dir-\v\f-'));
+    try {
+      writeFileSync(join(specialDir, 'a.md'), '# desc: one\vtwo\ftri\n+1\tlesson\n', 'utf-8');
+      const { out } = renderList(specialDir, undefined, 50);
+      expect(out).toContain('\\u000b\\u000c');
+      expect(out).toContain('one two tri');
+      expect(out).not.toMatch(SPOOF_RE);
+    } finally {
+      rmSync(specialDir, { recursive: true, force: true });
+    }
   });
 });

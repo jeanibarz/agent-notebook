@@ -77,6 +77,7 @@ import {
   staleCandidates,
   split,
   stripControlChars,
+  stripLineControls,
   usageFile,
   vote,
   voteMany,
@@ -1040,7 +1041,7 @@ export async function runNbCli(
             // Print the one-line description (if any) as a header above the lessons,
             // so a reader sees what the notebook is *for* before its contents.
             const descRaw = getMetaValue(metaLines, DESC_KEY);
-            const desc = descRaw === null ? null : stripControlChars(descRaw);
+            const desc = descRaw === null ? null : stripLineControls(descRaw).trim();
             if (desc) process.stdout.write(`# desc: ${desc}\n`);
             // A shelf that was never created (e.g. a typo) must not read as a real
             // empty notebook — that would mislead (DP-5, issue #166). Say "no
@@ -1410,7 +1411,7 @@ export async function runNbCli(
           if (r.created) writeCreatedNote(shelf, r.similarShelves ?? []);
         } else {
           const descRaw = getDescription(dir, shelf);
-          const desc = descRaw === null ? null : stripControlChars(descRaw);
+          const desc = descRaw === null ? null : stripLineControls(descRaw).trim();
           if (json) process.stdout.write(JSON.stringify({ role: shelf, shelf, desc, set: false }) + '\n');
           else if (desc) process.stdout.write(desc + '\n');
           else process.stderr.write(`no description set for shelf "${shelf}" — set one with \`nb describe ${shelf} "<text>"\`\n`);
