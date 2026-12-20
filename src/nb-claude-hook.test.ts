@@ -1,7 +1,7 @@
 import { describe, test, expect, beforeEach, afterEach } from 'vitest';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { delimiter, dirname, join, posix, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { BRIEF_EMPTY_LINE, BRIEF_HEADER_LINES, BRIEF_OFF_LINE, FRAMING_LINE, RETRO_LESSONS_LINES, RETRO_NEW_SHELF_LINE } from './agent-text.js';
@@ -181,14 +181,47 @@ describe('the adapter (FR-HOOKS-001)', () => {
     expect(JSON.parse(adapter('stop', { session_id: 'n' }).out).decision).toBe('block');
   });
 
-  test('invalid or empty JSON on stdin is treated as an empty payload, never an error', () => {
+  test('session-start fails open on invalid or empty JSON; stop fails closed without nudging (#629)', () => {
     shelf('build', 1);
     for (const input of ['{not json', '', 'null', '[1,2]']) {
       const start = adapter('session-start', input);
       expect(start.code, input).toBe(0);
       expect(start.out).toContain('  build  1  ');
-      expect(adapter('stop', input).code).toBe(0);
+      const stop = adapter('stop', input);
+      expect(stop.code, input).toBe(0);
+      expect(stop.out, input).toBe('');
+      expect(stop.err.trim().split('\n')).toHaveLength(1);
+      expect(stop.err).toContain('invalid JSON payload');
     }
+    expect(sentinels()).toEqual([]);
+  });
+
+  test('stdin over 1 MiB: stop fails closed with one stderr line and no nudge; session-start fails open (#629)', () => {
+    shelf('build', 1);
+    const over = JSON.stringify({ session_id: 'big', pad: 'x'.repeat(1024 * 1024) });
+    expect(Buffer.byteLength(over, 'utf-8')).toBeGreaterThan(1024 * 1024);
+
+    const stop = adapter('stop', over);
+    expect(stop.code).toBe(0);
+    expect(stop.out).toBe('');
+    expect(stop.err.trim().split('\n')).toHaveLength(1);
+    expect(stop.err).toContain('exceeded 1 MiB');
+    expect(sentinels()).toEqual([]);
+
+    const start = adapter('session-start', over);
+    expect(start.code).toBe(0);
+    expect(start.out).toContain('  build  1  ');
+  });
+
+  test('stdin of exactly 1 MiB is accepted on stop (#629)', () => {
+    const base = '{"session_id":"exact","pad":""}';
+    const exact = JSON.stringify({ session_id: 'exact', pad: 'x'.repeat(1024 * 1024 - Buffer.byteLength(base, 'utf-8')) });
+    expect(Buffer.byteLength(exact, 'utf-8')).toBe(1024 * 1024);
+
+    const stop = adapter('stop', exact);
+    expect(stop.code).toBe(0);
+    expect(JSON.parse(stop.out).decision).toBe('block');
+    expect(sentinels()).toEqual(['.retro-exact']);
   });
 
   // Eleven adapter runs, each a node process: 5.5 s was seen on a loaded Windows runner, over
@@ -457,5 +490,174 @@ describe('the trampolines keep the 0.12 file names working (FR-HOOKS-001)', () =
     chmodSync(join(bin, 'nb'), 0o755);
     const r = script(copy, 'nb-session-start.sh', {}, { PATH: `${bin}${delimiter}${process.env.PATH}` });
     expect(r.out).toContain('  build  1  ');
+  });
+});
+
+describe('bounded stdin reader and Windows .cmd/.bat shim resolution (#629)', () => {
+  // Extracted from the adapter source (same pattern as nb-claude-hook-welcome.test.ts)
+  // so no duplicate implementation drifts from nb-claude-hook.mjs.
+  const src = readFileSync(ADAPTER, 'utf-8').replace(/\r\n/g, '\n');
+
+  test('readStdinBounded retries transient EAGAIN and stops on persistent EAGAIN', () => {
+    const fn = /\/\*\*\n \* Read stdin up to[\s\S]*?\n}\n/.exec(src)![0];
+    const readStdinBounded = new Function(`${fn}\nreturn readStdinBounded;`)() as (
+      maxBytes?: number,
+      read?: (fd: number, buf: Buffer, off: number, len: number, pos: number | null) => number,
+      fd?: number,
+    ) => { text: string; truncated: boolean; readErr: { code?: string } | null };
+
+    let calls = 0;
+    const ok = readStdinBounded(1024, (_fd, buf) => {
+      calls++;
+      if (calls === 1) throw Object.assign(new Error('try again'), { code: 'EAGAIN' });
+      if (calls === 2) return buf.write('{"ok":1}');
+      return 0;
+    });
+    expect(ok).toEqual({ text: '{"ok":1}', truncated: false, readErr: null });
+
+    const stuck = readStdinBounded(1024, () => {
+      throw Object.assign(new Error('try again'), { code: 'EAGAIN' });
+    });
+    expect(stuck.truncated).toBe(false);
+    expect(stuck.text).toBe('');
+    expect(stuck.readErr?.code).toBe('EAGAIN');
+  });
+
+  function makeResolver() {
+    const fn = /\/\*\*\n \* How to run `nb`:[\s\S]*?\n}\n/.exec(src)![0];
+    return new Function('win32', 'posix', `${fn}\nreturn resolveNbCommand;`)(win32, posix) as (opts: {
+      platform: string;
+      env: Record<string, string | undefined>;
+      here: string;
+      cwd: string;
+      execPath: string;
+      isFile: (p: string) => boolean;
+      readJson: (p: string) => unknown;
+    }) => { cmd: string[] | null; error: string | null };
+  }
+
+  function fakeFs(files: Record<string, string>) {
+    const norm = (p: string) => p.toLowerCase();
+    const map = new Map(Object.entries(files).map(([k, v]) => [norm(k), v]));
+    return {
+      isFile: (p: string) => map.has(norm(p)),
+      readJson: (p: string) => {
+        const v = map.get(norm(p));
+        if (v === undefined) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        return JSON.parse(v);
+      },
+    };
+  }
+
+  const PKG_OK = JSON.stringify({ name: 'agent-notebook' });
+  const PKG_OTHER = JSON.stringify({ name: 'something-else' });
+  const NODE = 'C:\\Program Files\\nodejs\\node.exe';
+
+  test('maps global npm, local node_modules/.bin, and plugin bin/nb.cmd shims to dist/cli.js without a shell', () => {
+    const resolveNb = makeResolver();
+
+    const global = fakeFs({
+      'C:\\npm\\nb.cmd': '@node "%dp0%\\node_modules\\agent-notebook\\dist\\cli.js" %*\r\n',
+      'C:\\npm\\node_modules\\agent-notebook\\package.json': PKG_OK,
+      'C:\\npm\\node_modules\\agent-notebook\\dist\\cli.js': '',
+    });
+    expect(resolveNb({ platform: 'win32', env: { PATH: 'C:\\npm' }, here: 'C:\\copied', cwd: 'C:\\proj', execPath: NODE, ...global })).toEqual({
+      cmd: [NODE, 'C:\\npm\\node_modules\\agent-notebook\\dist\\cli.js'],
+      error: null,
+    });
+    expect(resolveNb({ platform: 'win32', env: { NB_BIN: 'C:\\npm\\nb.cmd' }, here: 'C:\\copied', cwd: 'C:\\proj', execPath: NODE, ...global })).toEqual({
+      cmd: [NODE, 'C:\\npm\\node_modules\\agent-notebook\\dist\\cli.js'],
+      error: null,
+    });
+
+    const local = fakeFs({
+      'C:\\proj\\node_modules\\.bin\\nb.bat': '',
+      'C:\\proj\\node_modules\\agent-notebook\\package.json': PKG_OK,
+      'C:\\proj\\node_modules\\agent-notebook\\dist\\cli.js': '',
+    });
+    expect(resolveNb({ platform: 'win32', env: { Path: 'C:\\proj\\node_modules\\.bin' }, here: 'C:\\copied', cwd: 'C:\\proj', execPath: NODE, ...local })).toEqual({
+      cmd: [NODE, 'C:\\proj\\node_modules\\agent-notebook\\dist\\cli.js'],
+      error: null,
+    });
+
+    const plugin = fakeFs({
+      'C:\\plugin\\bin\\nb.CMD': '',
+      'C:\\plugin\\package.json': PKG_OK,
+      'C:\\plugin\\dist\\cli.js': '',
+    });
+    expect(resolveNb({ platform: 'win32', env: { NB_BIN: '.\\bin\\nb.CMD' }, here: 'C:\\copied', cwd: 'C:\\plugin', execPath: NODE, ...plugin })).toEqual({
+      cmd: [NODE, 'C:\\plugin\\dist\\cli.js'],
+      error: null,
+    });
+  });
+
+  test('refuses unmappable .cmd/.bat shims and unrelated dist/cli.js with an actionable error pointing NB_BIN at dist/cli.js', () => {
+    const resolveNb = makeResolver();
+
+    const unrelated = fakeFs({
+      'C:\\tools\\bin\\nb.cmd': '',
+      'C:\\tools\\package.json': PKG_OTHER,
+      'C:\\tools\\dist\\cli.js': '',
+    });
+    const r1 = resolveNb({ platform: 'win32', env: { NB_BIN: 'C:\\tools\\bin\\nb.cmd' }, here: 'C:\\copied', cwd: 'C:\\proj', execPath: NODE, ...unrelated });
+    expect(r1.cmd).toBeNull();
+    expect(r1.error).toContain('point NB_BIN at dist/cli.js');
+    expect(r1.error).toContain('nb.cmd');
+
+    const r2 = resolveNb({ platform: 'win32', env: { PATH: 'C:\\tools\\bin' }, here: 'C:\\copied', cwd: 'C:\\proj', execPath: NODE, ...unrelated });
+    expect(r2.cmd).toBeNull();
+    expect(r2.error).toContain('point NB_BIN at dist/cli.js');
+
+    // Relative PATH entries are never searched on Windows either.
+    const good = fakeFs({
+      'C:\\proj\\nb.cmd': '',
+      'C:\\proj\\node_modules\\agent-notebook\\package.json': PKG_OK,
+      'C:\\proj\\node_modules\\agent-notebook\\dist\\cli.js': '',
+    });
+    expect(resolveNb({ platform: 'win32', env: { PATH: '.' }, here: 'C:\\copied', cwd: 'C:\\proj', execPath: NODE, ...good })).toEqual({
+      cmd: null,
+      error: null,
+    });
+
+    // Missing explicit .cmd path reports ENOENT rather than a misleading shim error.
+    expect(resolveNb({ platform: 'win32', env: { NB_BIN: 'C:\\missing\\nb.cmd' }, here: 'C:\\copied', cwd: 'C:\\proj', execPath: NODE, ...fakeFs({}) })).toEqual({
+      cmd: null,
+      error: 'nb could not run (ENOENT)',
+    });
+
+    // If an earlier unmappable shim precedes a valid shim on PATH, the valid shim wins.
+    const both = fakeFs({
+      'C:\\tools\\bin\\nb.cmd': '',
+      'C:\\npm\\nb.cmd': '',
+      'C:\\npm\\node_modules\\agent-notebook\\package.json': PKG_OK,
+      'C:\\npm\\node_modules\\agent-notebook\\dist\\cli.js': '',
+    });
+    expect(resolveNb({ platform: 'win32', env: { PATH: 'C:\\tools\\bin;C:\\npm' }, here: 'C:\\copied', cwd: 'C:\\proj', execPath: NODE, ...both })).toEqual({
+      cmd: [NODE, 'C:\\npm\\node_modules\\agent-notebook\\dist\\cli.js'],
+      error: null,
+    });
+  });
+
+  test('bare NB_BIN on Windows resolves through absolute PATH entries without a shell, and POSIX lookup stays intact', () => {
+    const resolveNb = makeResolver();
+    const fs = fakeFs({
+      'C:\\npm\\mynb.cmd': '',
+      'C:\\npm\\node_modules\\agent-notebook\\package.json': PKG_OK,
+      'C:\\npm\\node_modules\\agent-notebook\\dist\\cli.js': '',
+    });
+    expect(resolveNb({ platform: 'win32', env: { NB_BIN: 'mynb', PATH: 'C:\\npm' }, here: 'C:\\copied', cwd: 'C:\\proj', execPath: NODE, ...fs })).toEqual({
+      cmd: [NODE, 'C:\\npm\\node_modules\\agent-notebook\\dist\\cli.js'],
+      error: null,
+    });
+
+    const posixFs = fakeFs({ '/usr/local/bin/nb': '' });
+    expect(resolveNb({ platform: 'linux', env: { PATH: '/usr/local/bin' }, here: '/copied', cwd: '/proj', execPath: '/usr/bin/node', ...posixFs })).toEqual({
+      cmd: ['/usr/local/bin/nb'],
+      error: null,
+    });
+    expect(resolveNb({ platform: 'linux', env: { NB_BIN: 'mynb', PATH: '/usr/local/bin' }, here: '/copied', cwd: '/proj', execPath: '/usr/bin/node', ...posixFs })).toEqual({
+      cmd: ['mynb'],
+      error: null,
+    });
   });
 });
