@@ -1,7 +1,7 @@
 import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -5660,6 +5660,60 @@ describe('nb doctor (issue #338)', () => {
   test('an unknown flag is refused (flag validation row exists)', async () => {
     const r = await run(['doctor', '--exitcode']);
     expect(r.code).not.toBe(0);
+  });
+
+  test.skipIf(process.platform === 'win32')('reports symlink and FIFO shelf files as unreadable without blocking (issue #626)', async (ctx) => {
+    const target = join(dir, 'secret.txt');
+    writeFileSync(target, '+1\tsecret\n', 'utf-8');
+    symlinkSync(target, join(dir, 'linked.md'));
+    const fifo = join(dir, 'pipe.md');
+    const mk = spawnSync('mkfifo', [fifo], { encoding: 'utf-8' });
+    if (mk.status !== 0) ctx.skip();
+    const { findings } = await codes();
+    expect(findings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: 'unreadable', shelf: 'linked', message: expect.stringContaining('ELOOP') }),
+        expect.objectContaining({ code: 'unreadable', shelf: 'pipe', message: expect.stringContaining('ENXIO') }),
+      ]),
+    );
+  });
+
+  test.skipIf(process.platform === 'win32')('uses lstatSync for .nb.lock and leftover temps (issue #626)', async () => {
+    const oldTarget = join(dir, 'old-target');
+    mkdirSync(oldTarget);
+    const old = new Date(Date.now() - 3_600_000);
+    utimesSync(oldTarget, old, old);
+    // A symlink at .nb.lock must be flagged unreadable (not stale-lock), even when its target is old.
+    symlinkSync(oldTarget, join(dir, '.nb.lock'), 'dir');
+    // A symlink at a leftover-temp name whose target is old must NOT be flagged as stale via its target's mtime.
+    const oldFile = join(dir, 'old-file.txt');
+    writeFileSync(oldFile, 'x', 'utf-8');
+    utimesSync(oldFile, old, old);
+    symlinkSync(oldFile, join(dir, 'a.md.123.tmp'));
+    const { findings } = await codes();
+    expect(findings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: 'unreadable', shelf: '.nb.lock', message: '.nb.lock is not a directory' }),
+      ]),
+    );
+    expect(findings.map((f) => f.code)).not.toContain('stale-lock');
+    expect(findings.map((f) => f.code)).not.toContain('leftover-temp');
+  });
+
+  test.skipIf(process.getuid?.() === 0 || process.platform === 'win32')('reports an unreadable notebooks directory instead of throwing (issue #626)', async () => {
+    const locked = join(dir, 'locked');
+    mkdirSync(locked);
+    chmodSync(locked, 0o000);
+    process.env.NB_DIR = locked;
+    try {
+      const r = await run(['doctor', '--json', '--exit-code']);
+      expect(r.code).toBe(3);
+      expect(JSON.parse(r.out).findings).toEqual([
+        expect.objectContaining({ code: 'unreadable', shelf: locked, message: expect.stringContaining('EACCES') }),
+      ]);
+    } finally {
+      chmodSync(locked, 0o700);
+    }
   });
 });
 

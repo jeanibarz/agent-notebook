@@ -2,7 +2,7 @@ import { describe, test, test as baseTest, expect, beforeEach, afterEach, vi } f
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, utimesSync, readdirSync, chmodSync, statSync, lstatSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
@@ -17,7 +17,7 @@ const CLI = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 // throws. Everything delegates to the real fs; when `events` is null and
 // `failDirFsync` is false (the default, reset in afterEach) behavior is identical
 // to the unwrapped module, so every other test is unaffected.
-const fsHook = vi.hoisted(() => ({ events: null as string[] | null, renames: null as string[] | null, reads: null as string[] | null, readBytes: null as { path: string; n: number }[] | null, failDirFsync: false, failBodyFsync: false, failRenameTo: null as string | null, failLockMkdirCode: null as string | null, failReapMkdirCode: null as string | null, failReadOnceCode: null as string | null, failCodelessRead: false, failReaddirCode: null as string | null, lockProbe: null as { op: 'rename' | 'unlink'; path: string; locked: boolean }[] | null }));
+const fsHook = vi.hoisted(() => ({ events: null as string[] | null, renames: null as string[] | null, reads: null as string[] | null, readBytes: null as { path: string; n: number }[] | null, failDirFsync: false, failBodyFsync: false, failCloseSync: false, failRenameTo: null as string | null, failLockMkdirCode: null as string | null, failReapMkdirCode: null as string | null, failReadOnceCode: null as string | null, failCodelessRead: false, failReaddirCode: null as string | null, beforeTempOpen: null as ((path: string) => void) | null, lockProbe: null as { op: 'rename' | 'unlink'; path: string; locked: boolean }[] | null }));
 const fdPaths = vi.hoisted(() => new Map<number, string>());
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
@@ -39,10 +39,39 @@ vi.mock('node:fs', async (importOriginal) => {
       return actual.readFileSync(path, opts as never);
     }) as typeof actual.readFileSync,
     openSync: ((path: Parameters<typeof actual.openSync>[0], flags?: Parameters<typeof actual.openSync>[1], mode?: Parameters<typeof actual.openSync>[2]) => {
+      const p = String(path);
+      const isReadOnlyMd =
+        p.endsWith('.md') &&
+        (flags === undefined ||
+          flags === 'r' ||
+          (typeof flags === 'number' && (flags & (actual.constants.O_WRONLY | actual.constants.O_RDWR | actual.constants.O_CREAT)) === 0));
+      if (isReadOnlyMd) {
+        fsHook.reads?.push(p); // capture shelf read paths (opt-in; null by default)
+        if (fsHook.failCodelessRead) {
+          throw new TypeError('simulated parser bug (no errno)');
+        }
+        if (fsHook.failReadOnceCode !== null) {
+          const code = fsHook.failReadOnceCode;
+          fsHook.failReadOnceCode = null;
+          throw Object.assign(new Error(`${code}: injected read failure for ${p}`), { code });
+        }
+      }
+      if (fsHook.beforeTempOpen !== null && p.endsWith(`.${process.pid}.tmp`)) {
+        const fn = fsHook.beforeTempOpen;
+        fsHook.beforeTempOpen = null;
+        fn(p);
+      }
       const fd = actual.openSync(path, flags as never, mode as never);
-      if (fsHook.readBytes !== null) fdPaths.set(fd, String(path)); // which file a later readSync reads (issue #576)
+      if (fsHook.readBytes !== null) fdPaths.set(fd, p); // which file a later readSync reads (issue #576)
       return fd;
     }) as typeof actual.openSync,
+    closeSync: ((fd: number) => {
+      if (fsHook.failCloseSync) {
+        actual.closeSync(fd);
+        throw new Error('EIO: injected closeSync failure');
+      }
+      return actual.closeSync(fd);
+    }) as typeof actual.closeSync,
     readSync: ((fd: number, ...rest: unknown[]) => {
       const n = (actual.readSync as (...a: unknown[]) => number)(fd, ...rest);
       fsHook.readBytes?.push({ path: fdPaths.get(fd) ?? '?', n });
@@ -138,6 +167,8 @@ import {
   noteRecovery,
   drainPendingRecovery,
   stealStale,
+  preserveMode,
+  readShelfFile,
   readEntries,
   reapLeftoverTemps,
   readMetaLines,
@@ -243,6 +274,8 @@ afterEach(() => {
   fsHook.reads = null; // leave the shared read hook off for tests that don't opt in
   fsHook.failLockMkdirCode = null; // clear lock-mkdir fault injection (issue #263) so it can never leak into another test
   fsHook.failReapMkdirCode = null;
+  fsHook.failCloseSync = false;
+  fsHook.beforeTempOpen = null;
   fsHook.failReadOnceCode = null; // clear one-shot read fault injection (issue #300)
   fsHook.failCodelessRead = false; // clear codeless-throw fault injection (issue #332)
   fsHook.failReaddirCode = null; // clear readdir fault injection (issue #383)
@@ -4709,13 +4742,102 @@ describe('durable writes (issue #15)', () => {
     expect(readEntries(dir, 'patcher')).toEqual([{ score: 1, text: 'survives dir fsync failure' }]);
   });
 
-  test('a body-fsync failure is NOT swallowed: the write fails and the prior file is untouched', async () => {
+  test('a body-fsync failure is NOT swallowed: the write fails, removes temp, and leaves the prior file untouched', async () => {
     // Establish a committed baseline, then make the body fsync throw on the next write.
     await addEntry(dir, 'patcher', 'first lesson');
     fsHook.failBodyFsync = true;
     await expect(addEntry(dir, 'patcher', 'second lesson')).rejects.toThrow(/body fsync failed/);
-    // The rename never ran, so the committed notebook is intact and the new lesson is absent.
+    // The rename never ran, so the committed notebook is intact, temp cleaned up, and new lesson absent.
     expect(readEntries(dir, 'patcher')).toEqual([{ score: 1, text: 'first lesson' }]);
+    expect(existsSync(join(dir, `patcher.md.${process.pid}.tmp`))).toBe(false);
+  });
+
+  test('a closeSync failure during body-fsync cleanup does not mask the primary error (issue #626)', async () => {
+    await addEntry(dir, 'patcher', 'first lesson');
+    fsHook.failBodyFsync = true;
+    fsHook.failCloseSync = true;
+    await expect(addEntry(dir, 'patcher', 'second lesson')).rejects.toThrow(/body fsync failed/);
+    expect(readEntries(dir, 'patcher')).toEqual([{ score: 1, text: 'first lesson' }]);
+    expect(existsSync(join(dir, `patcher.md.${process.pid}.tmp`))).toBe(false);
+  });
+
+  test('a rename failure removes the temp file without masking the rename error (issue #626)', async () => {
+    await addEntry(dir, 'patcher', 'first lesson');
+    const file = join(dir, 'patcher.md');
+    fsHook.failRenameTo = file;
+    try {
+      await expect(addEntry(dir, 'patcher', 'second lesson')).rejects.toThrow(/injected rename failure/);
+    } finally {
+      fsHook.failRenameTo = null;
+    }
+    expect(readEntries(dir, 'patcher')).toEqual([{ score: 1, text: 'first lesson' }]);
+    expect(existsSync(`${file}.${process.pid}.tmp`)).toBe(false);
+  });
+
+  test('writeFileDurable refuses a pre-existing file at the temp path (issue #626)', async () => {
+    await addEntry(dir, 'patcher', 'first lesson');
+    const sentinel = 'do-not-overwrite';
+    fsHook.beforeTempOpen = (tmp) => {
+      writeFileSync(tmp, sentinel, 'utf-8');
+    };
+    await expect(addEntry(dir, 'patcher', 'second lesson')).rejects.toThrow(/EEXIST/);
+    expect(readFileSync(join(dir, `patcher.md.${process.pid}.tmp`), 'utf-8')).toBe(sentinel);
+    expect(readEntries(dir, 'patcher')).toEqual([{ score: 1, text: 'first lesson' }]);
+  });
+
+  test('writeFileDurable refuses a pre-existing symlink at the temp path without clobbering its target (issue #626)', async (ctx) => {
+    if (process.platform === 'win32') ctx.skip();
+    await addEntry(dir, 'patcher', 'first lesson');
+    const victim = join(dir, 'victim.txt');
+    writeFileSync(victim, 'untouched', 'utf-8');
+    fsHook.beforeTempOpen = (tmp) => {
+      symlinkSync(victim, tmp);
+    };
+    await expect(addEntry(dir, 'patcher', 'second lesson')).rejects.toThrow(/EEXIST/);
+    expect(readFileSync(victim, 'utf-8')).toBe('untouched');
+    expect(readEntries(dir, 'patcher')).toEqual([{ score: 1, text: 'first lesson' }]);
+  });
+});
+
+describe('readShelfFile and preserveMode hardening (issue #626)', () => {
+  test('readShelfFile refuses a symlink with ELOOP and does not leak target contents', (ctx) => {
+    if (process.platform === 'win32') ctx.skip();
+    const target = join(dir, 'secret.txt');
+    writeFileSync(target, '+1\tsecret lesson\n', 'utf-8');
+    const link = join(dir, 'linked.md');
+    symlinkSync(target, link);
+    expect(() => readShelfFile(link)).toThrow(expect.objectContaining({ code: 'ELOOP' }));
+    expect(() => readShelf(dir, 'linked')).toThrow(expect.objectContaining({ code: 'ELOOP' }));
+  });
+
+  test('readShelfFile refuses a FIFO without blocking (ENXIO)', (ctx) => {
+    if (process.platform === 'win32') ctx.skip();
+    const fifo = join(dir, 'pipe.md');
+    const mk = spawnSync('mkfifo', [fifo], { encoding: 'utf-8' });
+    if (mk.status !== 0) ctx.skip();
+    expect(() => readShelfFile(fifo)).toThrow(expect.objectContaining({ code: 'ENXIO' }));
+  });
+
+  test('readShelfFile refuses an oversized file with EFBIG', () => {
+    const big = join(dir, 'big.md');
+    writeFileSync(big, 'x'.repeat(129), 'utf-8');
+    expect(() => readShelfFile(big, 128)).toThrow(expect.objectContaining({ code: 'EFBIG' }));
+    writeFileSync(big, 'x'.repeat(128), 'utf-8');
+    expect(readShelfFile(big, 128)).toBe('x'.repeat(128));
+  });
+
+  test('preserveMode does not copy mode bits through a symlink', (ctx) => {
+    if (process.platform === 'win32') ctx.skip();
+    const target = join(dir, 'target.md');
+    writeFileSync(target, '+1\tsecret\n', 'utf-8');
+    chmodSync(target, 0o600);
+    const link = join(dir, 'link.md');
+    symlinkSync(target, link);
+    const replacement = join(dir, 'replacement.tmp');
+    writeFileSync(replacement, '+1\tnew\n', 'utf-8');
+    chmodSync(replacement, 0o644);
+    preserveMode(link, replacement);
+    expect(statSync(replacement).mode & 0o777).toBe(0o644);
   });
 });
 

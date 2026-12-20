@@ -11,7 +11,7 @@
  * `isLeftoverTemp`, `maxChars`/`maxLines`, `staleLockMs`) so a definition of
  * "broken" cannot drift between a command's guard and this report.
  */
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   isConflictMarker,
@@ -21,6 +21,7 @@ import {
   listShelves,
   maxChars,
   maxLines,
+  readShelfFile,
   sanitizeLesson,
   staleLockMs,
   stripControlChars,
@@ -66,7 +67,15 @@ const SCORED_LINE_RE = /^[+-]?\d+\t/;
 
 export function doctor(dir: string): DoctorReport {
   const findings: DoctorFinding[] = [];
-  const shelves = listShelves(dir);
+  let shelves: string[];
+  try {
+    shelves = listShelves(dir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (typeof code !== 'string' || code === '') throw err;
+    findings.push({ code: 'unreadable', shelf: dir, message: `cannot read notebooks directory (${code})` });
+    return { schemaVersion: DOCTOR_SCHEMA_VERSION, shelves: 0, findings };
+  }
   const cap = maxLines();
   const maxLen = maxChars();
 
@@ -83,7 +92,7 @@ export function doctor(dir: string): DoctorReport {
     }
     let raw: string;
     try {
-      raw = readFileSync(join(dir, `${shelf}.md`), 'utf-8');
+      raw = readShelfFile(join(dir, `${shelf}.md`));
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code ?? 'EIO';
       if (code === 'ENOENT') continue; // unlinked after the listing (a racing `nb rm`), as readShelf (#300)
@@ -159,14 +168,18 @@ export function doctor(dir: string): DoctorReport {
   let names: string[] = [];
   try {
     names = readdirSync(dir);
-  } catch {
-    /* no directory yet: nothing else to check */
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code !== 'ENOENT') {
+      if (typeof code !== 'string' || code === '') throw err;
+      findings.push({ code: 'unreadable', shelf: dir, message: `cannot read notebooks directory (${code})` });
+    }
   }
   // doctor holds no lock, so a temp may belong to a live writer mid atomic-write;
   // only one older than the stale-lock threshold is crash debris (same bound as the lock).
   const isStale = (name: string): boolean => {
     try {
-      return Date.now() - statSync(join(dir, name)).mtimeMs > staleLockMs();
+      return Date.now() - lstatSync(join(dir, name)).mtimeMs > staleLockMs();
     } catch {
       return false; // renamed or removed by its writer meanwhile
     }
@@ -175,12 +188,21 @@ export function doctor(dir: string): DoctorReport {
     findings.push({ code: 'leftover-temp', shelf: name, message: `${name} is a temp file left by a crashed write` });
   }
   try {
-    const age = Date.now() - statSync(join(dir, '.nb.lock')).mtimeMs;
-    if (age > staleLockMs()) {
-      findings.push({ code: 'stale-lock', shelf: '.nb.lock', message: `.nb.lock untouched for ${Math.round(age / 1000)}s; its holder likely crashed` });
+    const lockSt = lstatSync(join(dir, '.nb.lock'));
+    if (!lockSt.isDirectory()) {
+      findings.push({ code: 'unreadable', shelf: '.nb.lock', message: '.nb.lock is not a directory' });
+    } else {
+      const age = Date.now() - lockSt.mtimeMs;
+      if (age > staleLockMs()) {
+        findings.push({ code: 'stale-lock', shelf: '.nb.lock', message: `.nb.lock untouched for ${Math.round(age / 1000)}s; its holder likely crashed` });
+      }
     }
-  } catch {
-    /* no lock: healthy */
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code !== 'ENOENT') {
+      if (typeof code !== 'string' || code === '') throw err;
+      findings.push({ code: 'unreadable', shelf: '.nb.lock', message: `cannot stat .nb.lock (${code})` });
+    }
   }
 
   return { schemaVersion: DOCTOR_SCHEMA_VERSION, shelves: shelves.length, findings };
