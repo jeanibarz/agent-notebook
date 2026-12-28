@@ -124,7 +124,10 @@ import {
   helpRequest,
   need,
   parseVoteIdList,
-  extractOption,
+  extractSingleOptions,
+  parseNonNegIntFlag,
+  parseBriefArgs,
+  briefArgsValid,
   warnDefaultedFlag,
 } from './cli-args.js';
 import { HELP, scopedHelp, completionScript } from './cli-help.js';
@@ -339,13 +342,12 @@ export async function runNbCli(
     if (Object.hasOwn(KNOWN_FLAGS, cmd) && KNOWN_FLAGS[cmd].includes('--reason')) {
       // Inside the try so a malformed flag (e.g. `--reason` with no value)
       // becomes a handled exit-1 error, not an uncaught rejection.
-      ({ value: reasonArg, rest: args } = extractOption(args, '--reason'));
-      ({ value: noteArg, rest: args } = extractOption(args, '--note'));
-      // `extractOption` removes only the FIRST occurrence; a repeat would stay in
-      // the positional list and be stored as a lesson/description (issue #378).
-      for (const flag of ['--reason', '--note']) {
-        if (args.includes(flag)) throw new NbError('bad_args', `${flag} given more than once for \`nb ${cmd}\` — pass it once`);
-      }
+      // Two-phase extraction removes both flags before checking repeats so a
+      // later flag's value (e.g. `--note --reason`) is accepted (issue #378).
+      const { values: reasonFlags, rest: afterReason } = extractSingleOptions(args, ['--reason', '--note'], cmd);
+      reasonArg = reasonFlags['--reason'];
+      noteArg = reasonFlags['--note'];
+      args = afterReason;
     }
     // `flagArgs` is the flag-eligible region: the command plus the pre-`--`
     // positionals, with the global `--json`/`--reason`/`--note` already removed.
@@ -466,23 +468,16 @@ export async function runNbCli(
         // to the default rather than rejecting, keeping stdout/JSON clean. Parse
         // from the pre-`--` region and re-append `operands` so a flag-shaped
         // operand after `--` is not consumed as the flag (issue #277).
-        const { value: limitRaw, rest: staleRest } = extractOption(flagArgs, '--limit');
-        if (staleRest.includes('--limit')) {
-          throw new NbError('bad_args', `--limit given more than once for \`nb ${cmd}\` — pass it once`);
-        }
+        const { values: staleFlags, rest: staleRest } = extractSingleOptions(flagArgs, ['--limit'], cmd);
+        const limitRaw = staleFlags['--limit'];
         const staleArgs = staleRest.concat(operands);
-        let limit = STALE_DEFAULT_LIMIT;
-        if (limitRaw !== undefined) {
-          if (/^\d+$/.test(limitRaw.trim())) {
-            limit = Number.parseInt(limitRaw, 10);
-          } else {
-            warnDefaultedFlag(
-              json,
-              `nb ${cmd}: unrecognized --limit '${limitRaw}' (use a non-negative integer); showing ${STALE_DEFAULT_LIMIT}\n`,
-              { command: cmd, flag: '--limit', value: limitRaw, usedDefault: STALE_DEFAULT_LIMIT },
-            );
-          }
-        }
+        const { value: limit } = parseNonNegIntFlag(limitRaw, {
+          json,
+          cmd,
+          flag: '--limit',
+          defaultVal: STALE_DEFAULT_LIMIT,
+          verb: 'showing',
+        });
         shelf = need(staleArgs[1], 'shelf');
         const staleConflict = readShelf(dir, shelf).conflict;
         if (staleConflict !== null) process.stderr.write(renderConflict('stale', shelf, staleConflict));
@@ -826,23 +821,16 @@ export async function runNbCli(
         // never mistaken for the name prefix. Forgiving parse, identical to
         // `list`: an unparseable value warns on stderr (stdout/JSON stays clean)
         // and falls back to the default rather than rejecting.
-        const { value: limitRaw, rest } = extractOption(withoutAny, '--limit');
-        if (rest.includes('--limit')) {
-          throw new NbError('bad_args', `--limit given more than once for \`nb ${cmd}\` — pass it once`);
-        }
+        const { values: searchFlags, rest } = extractSingleOptions(withoutAny, ['--limit'], cmd);
+        const limitRaw = searchFlags['--limit'];
         const searchArgs = rest.concat(operands);
-        let limit = SEARCH_DEFAULT_LIMIT;
-        if (limitRaw !== undefined) {
-          if (/^\d+$/.test(limitRaw.trim())) {
-            limit = Number.parseInt(limitRaw, 10);
-          } else {
-            warnDefaultedFlag(
-              json,
-              `nb ${cmd}: unrecognized --limit '${limitRaw}' (use a non-negative integer); showing ${SEARCH_DEFAULT_LIMIT}\n`,
-              { command: cmd, flag: '--limit', value: limitRaw, usedDefault: SEARCH_DEFAULT_LIMIT },
-            );
-          }
-        }
+        const { value: limit } = parseNonNegIntFlag(limitRaw, {
+          json,
+          cmd,
+          flag: '--limit',
+          defaultVal: SEARCH_DEFAULT_LIMIT,
+          verb: 'showing',
+        });
         assertOperandCount('search', searchArgs, SEARCH_MAX_ARGS);
         const query = need(searchArgs[1], 'query');
         const prefix = searchArgs[2]; // optional positional prefix (undefined → all notebooks)
@@ -1261,33 +1249,14 @@ export async function runNbCli(
         // What an assistant sees at the start of a session (issue #538,
         // FR-BRIEF-001..003). Harness-blind; exit 0 in every runtime state.
         meta.version = pkgVersion(); // the record that a hook ran (issue #558, FR-HEARTBEAT-001)
-        let rest = flagArgs;
-        let maxRaw: string | undefined;
-        let sessionRaw: string | undefined;
-        let hook: string | undefined;
-        ({ value: maxRaw, rest } = extractOption(rest, '--max-chars'));
-        ({ value: sessionRaw, rest } = extractOption(rest, '--session'));
-        ({ value: hook, rest } = extractOption(rest, '--hook'));
-        for (const flag of ['--max-chars', '--session', '--hook']) {
-          if (rest.includes(flag)) throw new NbError('bad_args', `${flag} given more than once for \`nb brief\` — pass it once`);
-        }
-        // `--welcome` (issue #560): the plugin's adapter adds it on a fresh start only; it lets the
-        // set-up note be printed. Without it the output is what it always was.
-        const welcome = rest.includes('--welcome');
-        if (rest.indexOf('--welcome') !== rest.lastIndexOf('--welcome')) throw new NbError('bad_args', '--welcome given more than once for `nb brief` — pass it once');
-        rest = rest.filter((a) => a !== '--welcome');
-        const extraOperand = rest.slice(1).concat(operands)[0];
-        if (extraOperand !== undefined) throw new NbError('bad_args', `unexpected extra argument "${extraOperand}" for \`nb brief\``);
-        let maxChars = BRIEF_MAX_CHARS_DEFAULT;
-        if (maxRaw !== undefined) {
-          if (/^\d+$/.test(maxRaw.trim())) maxChars = Number.parseInt(maxRaw, 10);
-          else
-            warnDefaultedFlag(
-              json,
-              `nb brief: unrecognized --max-chars '${maxRaw}' (use a non-negative integer); using ${BRIEF_MAX_CHARS_DEFAULT}\n`,
-              { command: cmd, flag: '--max-chars', value: maxRaw, usedDefault: BRIEF_MAX_CHARS_DEFAULT },
-            );
-        }
+        const { maxRaw, sessionRaw, hook, welcome } = parseBriefArgs(flagArgs, operands);
+        const { value: maxChars } = parseNonNegIntFlag(maxRaw, {
+          json,
+          cmd: 'brief',
+          flag: '--max-chars',
+          defaultVal: BRIEF_MAX_CHARS_DEFAULT,
+          verb: 'using',
+        });
         const plan = startPlan(place!, welcome, sessionRaw, maxChars, { enabled: memoEnabled, project: memoProject });
         const r = brief({
           dir,
@@ -1317,16 +1286,10 @@ export async function runNbCli(
         // directory the assistant last worked in, and its hook label. Exit 0 in
         // every runtime state; only bad usage (a missing --session) exits 1.
         meta.version = pkgVersion(); // the record that a hook ran (issue #558, FR-HEARTBEAT-001)
-        let rest = flagArgs;
-        let sessionRaw: string | undefined;
-        let workDir: string | undefined;
-        let hook: string | undefined;
-        ({ value: sessionRaw, rest } = extractOption(rest, '--session'));
-        ({ value: workDir, rest } = extractOption(rest, '--work-dir'));
-        ({ value: hook, rest } = extractOption(rest, '--hook'));
-        for (const flag of ['--session', '--work-dir', '--hook']) {
-          if (rest.includes(flag)) throw new NbError('bad_args', `${flag} given more than once for \`nb retro\` — pass it once`);
-        }
+        const { values: retroFlags, rest } = extractSingleOptions(flagArgs, ['--session', '--work-dir', '--hook'], 'retro');
+        const sessionRaw = retroFlags['--session'];
+        const workDir = retroFlags['--work-dir'];
+        const hook = retroFlags['--hook'];
         // No positional operand: anything left besides the command word was
         // unexpected (a stray word, or an operand after a `--` terminator).
         const extraOperand = rest.slice(1).concat(operands)[0];
@@ -1416,28 +1379,19 @@ export async function runNbCli(
         // region and re-append `operands`, leaving an optional positional name
         // prefix as args[1] (a literal `--limit` prefix after `--` is not consumed
         // as the flag — issue #277).
-        const { value: limitRaw, rest: listRest } = extractOption(flagArgs, '--limit');
-        if (listRest.includes('--limit')) {
-          throw new NbError('bad_args', `--limit given more than once for \`nb ${cmd}\` — pass it once`);
-        }
+        const { values: listFlags, rest: listRest } = extractSingleOptions(flagArgs, ['--limit'], cmd);
+        const limitRaw = listFlags['--limit'];
         const listArgs = listRest.concat(operands);
-        let limit = LIST_DEFAULT_LIMIT;
-        let explicitLimitGiven = false;
-        if (limitRaw !== undefined) {
-          // Forgiving like `stats --since`: an unparseable --limit warns on
-          // stderr (stdout/JSON stays clean) and falls back to the default,
-          // rather than rejecting — the least-surprising path.
-          if (/^\d+$/.test(limitRaw.trim())) {
-            limit = Number.parseInt(limitRaw, 10);
-            explicitLimitGiven = true;
-          } else {
-            warnDefaultedFlag(
-              json,
-              `nb ${cmd}: unrecognized --limit '${limitRaw}' (use a non-negative integer); showing ${LIST_DEFAULT_LIMIT}\n`,
-              { command: cmd, flag: '--limit', value: limitRaw, usedDefault: LIST_DEFAULT_LIMIT },
-            );
-          }
-        }
+        // Forgiving like `stats --since`: an unparseable --limit warns on
+        // stderr (stdout/JSON stays clean) and falls back to the default,
+        // rather than rejecting — the least-surprising path.
+        const { value: limit, explicit: explicitLimitGiven } = parseNonNegIntFlag(limitRaw, {
+          json,
+          cmd,
+          flag: '--limit',
+          defaultVal: LIST_DEFAULT_LIMIT,
+          verb: 'showing',
+        });
         const prefix = listArgs[1]; // optional positional name prefix (undefined → all)
         if (json) {
           // Keep healthy `--json` output byte-identical: the additive `skipped`
@@ -1719,23 +1673,6 @@ function remoteNamed(st: ProjectState | null): st is ProjectState {
 /** Record that this project is settled (`.seen-<name>`), for a name from the git remote only. Never throws. */
 function markSeen(projectsDir: string, st: ProjectState | null): void {
   if (remoteNamed(st)) writeSeen(projectsDir, st.name);
-}
-
-/** Pure structural check for `nb brief` args so malformed calls skip `applyLayoutAtStart`. */
-function briefArgsValid(head: string[], operands: string[]): boolean {
-  try {
-    assertKnownFlags('brief', head);
-    let rest = head.filter((a) => a !== '--json');
-    for (const flag of ['--max-chars', '--session', '--hook']) {
-      ({ rest } = extractOption(rest, flag));
-      if (rest.includes(flag)) return false;
-    }
-    if (rest.indexOf('--welcome') !== rest.lastIndexOf('--welcome')) return false;
-    rest = rest.filter((a) => a !== '--welcome');
-    return rest.slice(1).concat(operands)[0] === undefined;
-  } catch {
-    return false;
-  }
 }
 
 /** How long a start-of-session hook waits for the shared notebook's lock before it leaves the folder for the next chat. */

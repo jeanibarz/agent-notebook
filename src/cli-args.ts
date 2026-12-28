@@ -230,11 +230,108 @@ export function parseVoteIdList(selector: string): string[] | null {
  * very end with no following token throws, so a missing value is a loud error
  * rather than a silently dropped reason (DP-5: never silently mislead).
  */
-export function extractOption(args: string[], flag: string): { value?: string; rest: string[] } {
+function extractOption(args: string[], flag: string): { value?: string; rest: string[] } {
   const i = args.indexOf(flag);
   if (i === -1) return { rest: args };
   if (i + 1 >= args.length) throw new NbError('bad_args', `${flag} needs a value`);
   return { value: args[i + 1], rest: args.slice(0, i).concat(args.slice(i + 2)) };
+}
+
+/**
+ * Extract a group of single-use value flags in two phases: remove ALL flags in
+ * `flags` first (in order), and only afterwards reject any flag name that still
+ * remains in `rest`. The two-phase check preserves exit 0 when a later flag's
+ * value happens to equal an earlier flag's name (e.g. `--reason other --note
+ * --reason`), while still rejecting genuine duplicates (`--limit 1 --limit 2`).
+ */
+export function extractSingleOptions<const F extends readonly string[]>(
+  args: string[],
+  flags: F,
+  cmd: string,
+): { values: Record<F[number], string | undefined>; rest: string[] } {
+  let rest = args;
+  const values = {} as Record<F[number], string | undefined>;
+  for (const flag of flags) {
+    const extracted = extractOption(rest, flag);
+    values[flag as F[number]] = extracted.value;
+    rest = extracted.rest;
+  }
+  for (const flag of flags) {
+    if (rest.includes(flag)) {
+      throw new NbError('bad_args', `${flag} given more than once for \`nb ${cmd}\` — pass it once`);
+    }
+  }
+  return { values, rest };
+}
+
+/**
+ * Forgiving parse of a non-negative integer flag (`--limit`, `--max-chars`).
+ * Unrecognized values warn on stderr (prose, plus JSON under `--json`) and fall
+ * back to `defaultVal` with `explicit: false`. `verb` preserves `showing`
+ * (`stale`/`search`/`list`) vs `using` (`brief`); `explicit` lets `list`
+ * suppress its overflow footer only on an explicit valid `--limit`.
+ */
+export function parseNonNegIntFlag(
+  raw: string | undefined,
+  opts: { json: boolean; cmd: string; flag: string; defaultVal: number; verb: 'showing' | 'using' },
+): { value: number; explicit: boolean } {
+  if (raw === undefined) return { value: opts.defaultVal, explicit: false };
+  if (/^\d+$/.test(raw.trim())) {
+    return { value: Number.parseInt(raw, 10), explicit: true };
+  }
+  warnDefaultedFlag(
+    opts.json,
+    `nb ${opts.cmd}: unrecognized ${opts.flag} '${raw}' (use a non-negative integer); ${opts.verb} ${opts.defaultVal}\n`,
+    { command: opts.cmd, flag: opts.flag, value: raw, usedDefault: opts.defaultVal },
+  );
+  return { value: opts.defaultVal, explicit: false };
+}
+
+/**
+ * Pure structural parser for `nb brief` args: validates flags, rejects
+ * duplicate flags and unexpected operands, and throws `NbError('bad_args', ...)`
+ * on failure. Deliberately takes no `json`, emits no warnings, and does not
+ * import `BRIEF_MAX_CHARS_DEFAULT` so `cli-args.ts` stays free of `loop.ts`.
+ */
+export function parseBriefArgs(
+  head: string[],
+  operands: string[],
+): { maxRaw?: string; sessionRaw?: string; hook?: string; welcome: boolean } {
+  assertKnownFlags('brief', head);
+  const stripped = head.filter((a) => a !== '--json');
+  const { values, rest: afterValueFlags } = extractSingleOptions(
+    stripped,
+    ['--max-chars', '--session', '--hook'],
+    'brief',
+  );
+  let rest = afterValueFlags;
+  // `--welcome` (issue #560): the plugin's adapter adds it on a fresh start only; it lets the
+  // set-up note be printed. Without it the output is what it always was.
+  const welcome = rest.includes('--welcome');
+  if (rest.indexOf('--welcome') !== rest.lastIndexOf('--welcome')) {
+    throw new NbError('bad_args', '--welcome given more than once for `nb brief` — pass it once');
+  }
+  rest = rest.filter((a) => a !== '--welcome');
+  const extraOperand = rest.slice(1).concat(operands)[0];
+  if (extraOperand !== undefined) {
+    throw new NbError('bad_args', `unexpected extra argument "${extraOperand}" for \`nb brief\``);
+  }
+  return {
+    maxRaw: values['--max-chars'],
+    sessionRaw: values['--session'],
+    hook: values['--hook'],
+    welcome,
+  };
+}
+
+/** Pure structural check for `nb brief` args so malformed calls skip `applyLayoutAtStart`. */
+export function briefArgsValid(head: string[], operands: string[]): boolean {
+  try {
+    parseBriefArgs(head, operands);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
