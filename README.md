@@ -186,7 +186,15 @@ To set up lessons, ideas or both, follow the [setup guide](examples/SETUP.md). T
 Copy this into Claude Code (or any assistant with a terminal) to have it run and verify the install for you:
 
 ```text
-Install the agent-notebook plugin for Claude Code for me by running: claude plugin install agent-notebook --marketplace https://raw.githubusercontent.com/jeanibarz/agent-notebook/main/.claude-plugin/marketplace.json. Also check node --version: if Node.js is missing or older than 18, tell me in plain words how to install the LTS version from https://nodejs.org and restart Claude Code. Do not edit any settings file yourself; if the install is refused by company policy, point me to docs/enterprise.md in https://github.com/jeanibarz/agent-notebook. When done, tell me to start a new chat and ask "is agent-notebook working?".
+Install the agent-notebook plugin for Claude Code for me by running
+`claude plugin install agent-notebook --marketplace https://raw.githubusercontent.com/jeanibarz/agent-notebook/main/.claude-plugin/marketplace.json`.
+Also check `node --version`: if Node.js is missing or older than 18, tell me in plain
+words how to install the LTS version from https://nodejs.org (then quit Claude Code
+completely — Cmd+Q on a Mac, close every terminal window on Windows — and open it again).
+Do not edit any settings file yourself; if the install is refused by company policy,
+point me to `docs/enterprise.md#claude-code-plugin` in the agent-notebook repository
+(https://github.com/jeanibarz/agent-notebook).
+When it succeeds, tell me to start a new chat and ask "is agent-notebook working?".
 ```
 
 - **What it changes:** nothing you need to edit. Claude Code adds its own entries to `~/.claude/settings.json`.

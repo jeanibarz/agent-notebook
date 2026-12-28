@@ -44,20 +44,25 @@ describe('plugin install docs (#606)', () => {
     expect(section).toMatch(/start a new chat/);
     expect(section).toContain('harness-setup.md#moving-to-the-plugin');
   });
+});
 
-  test('README offers a copy-paste AI install prompt carrying the exact marketplace command (#617)', () => {
+describe('README copy-paste AI install prompt (#617)', () => {
+  test('README offers a copy-paste AI install prompt carrying the exact marketplace command', () => {
     const readme = read('README.md');
-    const section = readme.slice(
-      readme.indexOf('### Claude Code: one command\n'),
-      readme.indexOf('### The `nb` command alone, or another agent'),
-    );
+    const start = readme.indexOf('### Claude Code: one command\n');
+    const end = readme.indexOf('### The `nb` command alone, or another agent');
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const section = readme.slice(start, end);
     const blocks = [...section.matchAll(/^```text\n([\s\S]*?)^```$/gm)].map((m) => m[1]);
     expect(blocks).toHaveLength(1);
     const prompt = blocks[0];
-    expect(prompt).toContain(installCommand(readme));
+    const cmd = installCommand(readme);
+    const escaped = cmd.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    expect(prompt).toMatch(new RegExp(`\`${escaped}\``));
     expect(prompt).toContain('node --version');
-    expect(prompt).toMatch(/Do not edit any settings file yourself/);
-    expect(prompt).toContain('docs/enterprise.md');
+    expect(prompt).toMatch(/\b(?:do not|never)\b[\s\S]{0,30}\bsettings file/i);
+    expect(prompt).toContain('docs/enterprise.md#claude-code-plugin');
     expect(prompt).toContain('"is agent-notebook working?"');
   });
 });
