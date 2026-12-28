@@ -181,6 +181,22 @@ To set up lessons, ideas or both, follow the [setup guide](examples/SETUP.md). T
    You need neither git nor Node.js for this step. It was tested with Claude Code 2.1.332 (check yours with `claude --version`).
 3. Start a new chat, and ask "is agent-notebook working?". If Node.js is missing, the assistant says so in its first reply.
 
+#### Or let your AI assistant install it
+
+Copy this into Claude Code (or any assistant with a terminal) to have it run and verify the install for you:
+
+```text
+Install the agent-notebook plugin for Claude Code for me by running
+`claude plugin install agent-notebook --marketplace https://raw.githubusercontent.com/jeanibarz/agent-notebook/main/.claude-plugin/marketplace.json`.
+Also check `node --version`: if Node.js is missing or older than 18, tell me in plain
+words how to install the LTS version from https://nodejs.org (then quit Claude Code
+completely — Cmd+Q on a Mac, close every terminal window on Windows — and open it again).
+Do not edit any settings file yourself; if the install is refused by company policy,
+point me to `docs/enterprise.md#claude-code-plugin` in the agent-notebook repository
+(https://github.com/jeanibarz/agent-notebook).
+When it succeeds, tell me to start a new chat and ask "is agent-notebook working?".
+```
+
 - **What it changes:** nothing you need to edit. Claude Code adds its own entries to `~/.claude/settings.json`.
 - **Update:** `claude plugin marketplace update agent-notebook`, then `claude plugin update agent-notebook@agent-notebook`. If it says "already at the latest version", wait a few minutes and run both again. Then start a new chat.
 - **Remove:** `claude plugin uninstall agent-notebook@agent-notebook`. Your notes in `~/.agent-notebook` (`%USERPROFILE%\.agent-notebook` on Windows) stay.

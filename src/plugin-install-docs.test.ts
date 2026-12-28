@@ -46,6 +46,27 @@ describe('plugin install docs (#606)', () => {
   });
 });
 
+describe('README copy-paste AI install prompt (#617)', () => {
+  test('README offers a copy-paste AI install prompt carrying the exact marketplace command', () => {
+    const readme = read('README.md');
+    const start = readme.indexOf('### Claude Code: one command\n');
+    const end = readme.indexOf('### The `nb` command alone, or another agent');
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const section = readme.slice(start, end);
+    const blocks = [...section.matchAll(/^```text\n([\s\S]*?)^```$/gm)].map((m) => m[1]);
+    expect(blocks).toHaveLength(1);
+    const prompt = blocks[0];
+    const cmd = installCommand(readme);
+    const escaped = cmd.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    expect(prompt).toMatch(new RegExp(`\`${escaped}\``));
+    expect(prompt).toContain('node --version');
+    expect(prompt).toMatch(/\b(?:do not|never)\b[\s\S]{0,30}\bsettings file/i);
+    expect(prompt).toContain('docs/enterprise.md#claude-code-plugin');
+    expect(prompt).toContain('"is agent-notebook working?"');
+  });
+});
+
 /** The body of the ```sh block that contains `needle`; there must be exactly one. */
 function shBlock(doc: string, needle: string): string {
   const blocks = [...doc.matchAll(/^ *```sh\n([\s\S]*?)^ *```$/gm)].map((m) => m[1]).filter((b) => b.includes(needle));
