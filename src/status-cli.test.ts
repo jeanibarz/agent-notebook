@@ -160,6 +160,11 @@ describe('nb status, the built CLI (FR-STATUS-001..003)', { timeout: 120_000 }, 
       expect(t.out).toContain('\nNames and paths (remove these lines before posting publicly if they are private)\nProject name: acme-app\n');
       expect(t.out).toContain(`Folder asked: ${r}\n`);
       expect(t.out).toContain(`Notebook folder: ${store} (NB_DIR is set`);
+      const programLine = t.out.split('\n').find((l) => l.startsWith('Program: '));
+      expect(programLine).toBeDefined();
+      expect(programLine).toContain(CLI);
+      expect(programLine).not.toContain('cli-inspect.js');
+      expect(programLine).not.toContain('cli-session.js');
       // the facts come before the names group, and no usage row was written
       expect(t.out.indexOf('Version:')).toBeLessThan(t.out.indexOf('Names and paths'));
       expect(existsSync(join(store, '.nb-usage.log'))).toBe(false);

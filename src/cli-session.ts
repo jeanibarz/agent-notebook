@@ -1,19 +1,22 @@
-// Place, layout, and first-start session helpers extracted from `src/cli.ts` (RFC decompose-cli-dispatcher P2).
-// Sits strictly below `src/cli.ts` and has no `cli-args`, `status`, or `usage` imports in P2.
+// Place, layout, first-start, project, enabled, and loop session helpers extracted from `src/cli.ts`
+// (RFC decompose-cli-dispatcher P2–P3). Sits strictly below `src/cli.ts`; exact internal imports:
+// cli-args, enabled, layout, layout-io, loop, notebook, place, place-ops, project, render, usage.
 
 import { lstatSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
-import { resolveEnabled, type EnabledState } from './enabled.js';
+import { extractSingleOptions, parseBriefArgs, parseNonNegIntFlag, type CommandOutcome } from './cli-args.js';
+import { describeSource, resolveEnabled, stateWord, type EnabledState } from './enabled.js';
 import { LAYOUT_VALUES, defaultDone, effectiveLayout, layoutJson, layoutLine, renderDefault, type Layout, type LayoutRead } from './layout.js';
-import { prepareSessionStart, readLayout, seenExists, writeLayout, writeSeen, type SessionStartPlan } from './layout-io.js';
-import { cleanSessionId, placeLine, setupNoteFits, setupNoteText } from './loop.js';
+import { confirmFirstStart, prepareSessionStart, readLayout, seenExists, writeLayout, writeSeen, type SessionStartPlan } from './layout-io.js';
+import { BRIEF_MAX_CHARS_DEFAULT, brief, cleanSessionId, existingAbsoluteDir, placeLine, retro, setupNoteFits, setupNoteText } from './loop.js';
 import { acquireLock, escapeDiskName, NbError, releaseLock, stripControlChars } from './notebook.js';
-import { placeRefusal, projectsDirOf, resolvePlace, scanProjects, type Place } from './place.js';
-import { allShelves, placeOwn, unfinishedMoves, type PlaceMove } from './place-ops.js';
-import { resolveProject, type ProjectState } from './project.js';
+import { isWindowsDeviceName, placeRefusal, projectsDirOf, resolvePlace, scanProjects, type Place } from './place.js';
+import { allShelves, isGitRepo, placeOwn, placeShared, sharedName, unfinishedMoves, type PlaceMove } from './place-ops.js';
+import { describeProject, projectRecordKey, resolveProject, type ProjectState } from './project.js';
 import { plural } from './render.js';
+import type { UsageMeta } from './usage.js';
 
 /**
  * Whether git may be asked about `cwd` (issue #560): a `.git` entry in the folder or a
@@ -37,12 +40,26 @@ export function gitMayExist(cwd: string, env: NodeJS.ProcessEnv): boolean {
   }
 }
 
-export type EnabledResolver = (env: NodeJS.ProcessEnv, cwd: string) => EnabledState;
-export type ProjectResolver = (env: NodeJS.ProcessEnv, cwd: string) => ProjectState;
+type EnabledResolver = (env: NodeJS.ProcessEnv, cwd: string) => EnabledState;
+type ProjectResolver = (env: NodeJS.ProcessEnv, cwd: string) => ProjectState;
 
 export interface HookMemo {
   enabled?: EnabledResolver;
   project?: ProjectResolver;
+}
+
+export interface SessionCall {
+  dir: string;
+  sharedDir: string;
+  place: Place | null;
+  args: string[];
+  flagArgs: string[];
+  operands: string[];
+  head: string[];
+  json: boolean;
+  meta: UsageMeta;
+  memo: HookMemo;
+  getVersion: () => string;
 }
 
 /**
@@ -224,7 +241,7 @@ export async function applyLayoutAtStart(env: NodeJS.ProcessEnv, memo: HookMemo 
  * reads. With one it records the answer in `projects/.layout` and, for `own`, makes the
  * current project's empty folder when nothing of it is in the shared notebook; for
  * `ask` and `shared` it marks the current project settled. It never moves a lesson.
- * Returns the usage-log `outcome` string so this module needs no `usage` import in P2.
+ * Returns the usage-log `outcome` string; `handlePlace` assigns it to `meta.outcome`.
  */
 export async function placeDefault(p: Place, value: string | undefined, extra: string | undefined, json: boolean): Promise<string> {
   if (extra !== undefined) throw new NbError('bad_args', `unexpected extra argument "${extra}" for \`nb place default\``);
@@ -425,4 +442,260 @@ export function renderMove(action: 'own' | 'shared', r: PlaceMove, name: string,
     lines.push(`  This project now uses the shared notebook again.`);
   }
   return lines.join('\n') + '\n';
+}
+
+/**
+ * The project key a `--hook` row records (issue #558): `projectRecordKey` of the
+ * folder asked, from the state the call already resolved when there is one, else
+ * from one fresh `resolveProject`. A removed working directory has no git to ask:
+ * the `NB_PROJECT_SLUG` name when set, else `?`. Never throws.
+ */
+function hookProjectKey(cwd: string | null, known: ProjectState | null, project: ProjectResolver = resolveProject): string {
+  try {
+    if (cwd === null) return process.env.NB_PROJECT_SLUG ? projectRecordKey('.', project(process.env, '.')) : '?';
+    return projectRecordKey(cwd, known ?? project(process.env, cwd));
+  } catch {
+    return '?';
+  }
+}
+
+/** An adapter's hook label, cleaned to `[a-z0-9._-]`, at most 40 characters (`-` when nothing is left). */
+function cleanHookLabel(raw: string): string {
+  const s = raw.toLowerCase().replace(/[^a-z0-9._-]/g, '-').slice(0, 40);
+  return s === '' ? '-' : s;
+}
+
+export function handleEnabled(call: SessionCall): CommandOutcome {
+  const { flagArgs, json } = call;
+  // Per-repository on/off (issue #514): resolve NB_ENABLED, then
+  // `git config nb.enabled` in the working directory, then the default (on).
+  // Read-only and fail-open. The hooks compare stdout to the literal word
+  // `off`, so the plain output is exactly `on` or `off`; `--why` appends the
+  // deciding input on the same line. Exit 0 either way.
+  const st = resolveEnabled();
+  if (json) {
+    process.stdout.write(
+      JSON.stringify({ enabled: st.enabled, state: stateWord(st), source: st.source, value: st.value, origin: st.origin, warning: st.warning }) + '\n',
+    );
+  } else {
+    const why = flagArgs.slice(1).includes('--why');
+    process.stdout.write(why ? `${stateWord(st)} (${describeSource(st)})\n` : `${stateWord(st)}\n`);
+    if (!why && st.warning !== null) process.stderr.write(`nb enabled: warning: ${st.warning}\n`);
+  }
+}
+
+export function handleProject(call: SessionCall): CommandOutcome {
+  const { flagArgs, json } = call;
+  // The project name of this directory (issue #540, FR-PROJECT-001):
+  // NB_PROJECT_SLUG, then the origin remote, then the repository folder.
+  // Read-only; exit 0 in every runtime state. The plain output is the name
+  // alone (an empty line when there is none) so `$(nb project)` works; the
+  // reason is shown by --why and --json, never on stderr.
+  // A removed working directory cannot be asked, but NB_PROJECT_SLUG still wins
+  // (rule 1 runs no git), as it does for `nb retro`.
+  const cwd = currentDir();
+  const st =
+    cwd === null && !process.env.NB_PROJECT_SLUG
+      ? { name: '', source: 'none' as const, reason: 'the working directory no longer exists', oldName: '', bare: false, undetermined: false }
+      : resolveProject(process.env, cwd ?? '.');
+  if (json) {
+    process.stdout.write(JSON.stringify({ name: st.name, source: st.source, reason: st.reason }) + '\n');
+  } else {
+    const why = flagArgs.slice(1).includes('--why');
+    process.stdout.write(why ? `${describeProject(st)}\n` : `${st.name}\n`);
+  }
+}
+
+export async function handlePlace(call: SessionCall): Promise<CommandOutcome> {
+  const { place, args, json, meta } = call;
+  // Where this directory's lessons live (issue #548). `nb place` is read-only and
+  // exits 0 in every runtime state, `unknown` included (FR-PLACE-002); `nb place
+  // own` and `nb place shared` move the project's shelves (FR-PLACE-003). The
+  // usage row goes to the shared notebook unless the place is an existing own folder.
+  const action = args[1];
+  if (action === 'default') {
+    meta.outcome = await placeDefault(place!, args[2], args[3], json);
+    return;
+  }
+  if (action !== undefined && action !== 'own' && action !== 'shared') {
+    throw new NbError('bad_args', `unknown action "${action}" for \`nb place\` (use \`nb place\`, \`nb place own\`, \`nb place shared\` or \`nb place default\`)`);
+  }
+  const extraOperand = args.slice(2)[0];
+  if (extraOperand !== undefined) throw new NbError('bad_args', `unexpected extra argument "${extraOperand}" for \`nb place\``);
+  const p = place!;
+  if (action === undefined) {
+    const layout = layoutOf(p);
+    if (json) process.stdout.write(JSON.stringify(placeJson(p, layout)) + '\n');
+    else process.stdout.write(renderPlace(p, layout));
+    return;
+  }
+  const cwd = currentDir();
+  const st = p.project ?? (cwd === null && !process.env.NB_PROJECT_SLUG ? null : resolveProject(process.env, cwd ?? '.'));
+  const refused = placeRefusal(p, st, action);
+  if (refused !== null) throw new NbError('bad_args', `${refused} Nothing changed.`);
+  if (action === 'own') {
+    // `.seen` is written while the locks are held, before anything moves, so a start that waits for them sees it.
+    const r = await placeOwn(p.shared, p.projectsDir, st!.name, { whenLocked: () => markSeen(p.projectsDir, st) });
+    meta.outcome = r.created ? 'own-created' : 'own';
+    meta.entries = r.moved.slice(0, 20);
+    const unversioned = isGitRepo(p.shared) && !isGitRepo(r.dir);
+    const old = st!.oldName === '' ? [] : allShelves(p.shared).filter((x) => x.endsWith(`@${st!.oldName}`));
+    if (json) {
+      process.stdout.write(JSON.stringify({ kind: 'own', dir: r.dir, created: r.created, moved: r.moved, kept: r.kept, lessons: r.lessons, unversioned }) + '\n');
+    } else {
+      process.stdout.write(renderMove('own', r, st!.name, unversioned, old.length, st!.oldName));
+    }
+  } else if (p.kind !== 'own' && !hasUnfinished(p, st) && !(await ownFolderAppeared(p, st))) {
+    // Nothing to move back: this directory does not use an own notebook.
+    meta.outcome = 'shared';
+    if (json) process.stdout.write(JSON.stringify({ kind: 'shared', dir: p.shared, moved: [], renamed: [], kept: [], lessons: 0, removed: false }) + '\n');
+    else process.stdout.write(`shared: ${stripControlChars(p.shared)}\n  this directory does not use an own notebook (${stripControlChars(p.reason)}); nothing to move.\n`);
+  } else {
+    // In an own notebook, or where an earlier `nb place shared` stopped halfway (its
+    // folder renamed away, so the project already resolves to the shared notebook).
+    const own = p.kind === 'own' ? p.dir! : join(p.projectsDir, st!.name);
+    // What stops the move is decided under both locks, before anything moves
+    // (issue #551), so each refusal below means nothing changed.
+    const r = await placeShared(p.shared, own, st!.name, { whenLocked: () => markSeen(p.projectsDir, st) });
+    const b = r.blocked;
+    if (b !== undefined && b.foreign.length > 0) {
+      throw new NbError(
+        'bad_args',
+        `${own} holds files that are not lessons (${b.foreign.map(escapeDiskName).join(', ')}); move or remove them first. Nothing changed.`,
+      );
+    }
+    if (b !== undefined && b.clashes.length > 0) {
+      throw new NbError(
+        'bad_args',
+        `${[...new Set(b.clashes)].join(', ')} would clash in the shared notebook (a shelf there already has the name, or two shelves of this project would arrive under it: a shelf without @<project> comes back as <x>@<project>); rename one first (\`nb move\` within one notebook). Nothing changed.`,
+      );
+    }
+    if (r.gone === true && r.moved.length === 0 && r.resumed.length === 0 && r.left === undefined) {
+      meta.outcome = 'shared';
+      if (json) process.stdout.write(JSON.stringify({ kind: 'shared', dir: p.shared, moved: [], renamed: [], kept: [], lessons: 0, removed: false }) + '\n');
+      else process.stdout.write(`shared: ${stripControlChars(p.shared)}\n  nothing to move: this project already uses the shared notebook.\n`);
+      return;
+    }
+    // Done when this run's folder is removed, or (the folder already gone) when every
+    // unfinished move it found is finished.
+    const done = r.left === undefined && (r.removed || r.gone === true);
+    meta.outcome = done ? 'shared' : 'shared-partial';
+    meta.entries = r.moved.slice(0, 20);
+    if (json) {
+      process.stdout.write(JSON.stringify({ kind: 'shared', dir: p.shared, moved: r.moved, renamed: r.renamed, kept: r.kept, lessons: r.lessons, removed: done }) + '\n');
+    } else {
+      process.stdout.write(renderMove('shared', r, st!.name, false, 0, ''));
+      for (const x of r.renamed) process.stdout.write(`  renamed ${x.from} to ${x.to}, so it stays this project's\n`);
+      for (const d of r.resumed) process.stdout.write(`  finished a move an earlier \`nb place shared\` left halfway (${escapeDiskName(d)})\n`);
+    }
+    if (!done) {
+      const where = escapeDiskName(r.left ?? own);
+      // A name already taken in the shared notebook needs the user: say how to free it.
+      const taken = r.kept.filter((k) => k.why === 'a shelf of that name is already there').map((k) => sharedName(k.shelf, st!.name));
+      const free = taken.length === 0 ? '' : ` First free ${taken.join(', ')} in the shared notebook: move its lessons to another shelf (\`nb move ${taken[0]} <other shelf> <id>\`, one lesson at a time) or remove the file.`;
+      throw new Error(
+        r.kept.length > 0
+          ? `${r.kept.length} shelf(s) could not be moved (listed above) and stay in ${where}; nothing is lost. Do not delete that folder; run \`nb place shared\` again to finish.${free}`
+          : `${where} could not be removed; nothing is lost. Do not delete that folder; run \`nb place shared\` again to finish.`,
+      );
+    }
+  }
+}
+
+export function handleBrief(call: SessionCall): CommandOutcome {
+  const { dir, sharedDir, place, head, operands, json, meta, memo, getVersion } = call;
+  // What an assistant sees at the start of a session (issue #538,
+  // FR-BRIEF-001..003). Harness-blind; exit 0 in every runtime state.
+  meta.version = getVersion(); // the record that a hook ran (issue #558, FR-HEARTBEAT-001)
+  // Pass `head` (not `--json`-stripped `flagArgs`) so `assertKnownFlags`
+  // inside `parseBriefArgs` sees the same token alignment as `briefArgsValid`
+  // and the pre-switch check (e.g. `--hook --json --max-chars --zz 5`).
+  const { maxRaw, sessionRaw, hook, welcome } = parseBriefArgs(head, operands);
+  const { value: maxChars } = parseNonNegIntFlag(maxRaw, {
+    json,
+    cmd: 'brief',
+    flag: '--max-chars',
+    defaultVal: BRIEF_MAX_CHARS_DEFAULT,
+    verb: 'using',
+  });
+  const plan = startPlan(place!, welcome, sessionRaw, maxChars, memo);
+  const r = brief({
+    dir,
+    cwd: currentDir(),
+    maxChars,
+    nbDir: sharedDir,
+    isDeviceName: isWindowsDeviceName,
+    enabled: memo.enabled,
+    project: memo.project,
+    ...briefPlace(place),
+    ...(plan.group ? { layoutGroup: true } : {}),
+    ...(plan.note !== null ? { note: setupNoteText(plan.note.kind, plan.note.name) } : {}),
+  });
+  if (r.err) process.stderr.write(r.err);
+  meta.outcome = r.outcome;
+  if (sessionRaw !== undefined) meta.session = cleanSessionId(sessionRaw);
+  if (hook !== undefined) {
+    meta.note = cleanHookLabel(hook);
+    meta.project = hookProjectKey(currentDir(), place?.project ?? null, memo.project);
+  }
+  process.stdout.write(json ? JSON.stringify({ outcome: r.outcome, text: r.text }) + '\n' : r.text);
+}
+
+export function handleRetro(call: SessionCall): CommandOutcome {
+  const { sharedDir, place, flagArgs, operands, json, meta, memo, getVersion } = call;
+  // The end-of-task retrospective, once per session (issue #538,
+  // FR-RETRO-001). Harness-blind: the adapter passes the session id, the
+  // directory the assistant last worked in, and its hook label. Exit 0 in
+  // every runtime state; only bad usage (a missing --session) exits 1.
+  meta.version = getVersion(); // the record that a hook ran (issue #558, FR-HEARTBEAT-001)
+  const { values: retroFlags, rest } = extractSingleOptions(flagArgs, ['--session', '--work-dir', '--hook'], 'retro');
+  const sessionRaw = retroFlags['--session'];
+  const workDir = retroFlags['--work-dir'];
+  const hook = retroFlags['--hook'];
+  // No positional operand: anything left besides the command word was
+  // unexpected (a stray word, or an operand after a `--` terminator).
+  const extraOperand = rest.slice(1).concat(operands)[0];
+  if (extraOperand !== undefined) throw new NbError('bad_args', `unexpected extra argument "${extraOperand}" for \`nb retro\``);
+  if (sessionRaw === undefined) throw new NbError('bad_args', 'missing --session <id> (the harness session id; pass --session "" when there is none)');
+  // The marker lives in the shared notebook whatever the place (issue #548), so a
+  // session that changes project, or a project that gets its own notebook, is
+  // asked once, and the copied 0.12 bash Stop hook agrees on where it is.
+  // The first step: a Stop is a real turn, so it confirms the set-up note's claim (issue #560,
+  // FR-SETUP-002), before the sentinel and every "off" return. It prints nothing and never fails.
+  // When it confirms this very chat's claim, the user has not answered the question yet
+  // (it was asked in this chat's first reply): a lesson added now would land in the shared
+  // notebook before a "separate notebook for each project" answer, which could then not
+  // give this project its own. So this one Stop asks nothing, claims no sentinel, and the
+  // end-of-task request comes at the chat's next Stop. A brand-new notebook has nothing to vote on.
+  const confirmed = sessionRaw !== '' && !(process.env.NB_DIR && process.env.NB_DIR.trim() !== '') && confirmFirstStart(projectsDirOf(), cleanSessionId(sessionRaw));
+  const r = confirmed
+    ? { outcome: 'deferred' as const, text: '', session: cleanSessionId(sessionRaw), err: '' }
+    : retro({
+        session: sessionRaw,
+        workDir,
+        dir: sharedDir,
+        cwd: currentDir(),
+        nbDir: sharedDir,
+        isDeviceName: isWindowsDeviceName,
+        enabled: memo.enabled,
+        project: memo.project,
+      });
+  if (r.err) process.stderr.write(r.err);
+  meta.outcome = r.outcome;
+  meta.session = r.session;
+  if (hook !== undefined) {
+    meta.note = cleanHookLabel(hook);
+    // In `--work-dir` when it is a valid absolute folder, else in the working folder.
+    const work = existingAbsoluteDir(workDir);
+    meta.project = work !== null ? hookProjectKey(work, null, memo.project) : hookProjectKey(currentDir(), place?.project ?? null, memo.project);
+  }
+  if (json) {
+    process.stdout.write(JSON.stringify({ outcome: r.outcome, text: r.text, session: r.session }) + '\n');
+  } else if (r.text !== '') {
+    process.stdout.write(r.text + '\n');
+  }
+  // A repeated stop logs no row (FR-USAGE-001's named exception): every
+  // later stop of a session would otherwise add one and shorten the
+  // history `nb stats` reads.
+  if (r.outcome === 'already') return { code: 0, ok: true, skipUsageRow: true };
 }
