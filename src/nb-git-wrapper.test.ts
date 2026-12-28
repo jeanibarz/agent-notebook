@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { MUTATING_COMMANDS, KNOWN_COMMANDS } from './cli.js';
+import { KNOWN_FLAGS } from './cli-args.js';
+import { MUTATING_COMMANDS, KNOWN_COMMANDS } from './commands.js';
 
 // Guards issue #244: nb-git-wrapper.mjs commits a notebook on every *mutating*
 // nb command, but its hard-coded MUTATING set once omitted `move` — a fully
@@ -67,6 +68,14 @@ describe('nb-git-wrapper MUTATING set (issue #244)', () => {
     // behavioral tests below.
     expect(source).toMatch(/const MUTATING = new Set\(\[[^\]]*'move'[^\]]*\]\);/);
     expect(source).toContain('add/vote/merge/rm/split/move/describe');
+  });
+
+  test('REASON_COMMANDS matches KNOWN_FLAGS rows listing --reason', () => {
+    const m = source.match(/const REASON_COMMANDS = new Set\(\[([^\]]+)\]\);/);
+    expect(m).not.toBeNull();
+    const wrapperReason = [...m![1]!.matchAll(/'([^']+)'/g)].map((x) => x[1]).sort();
+    const expected = Object.keys(KNOWN_FLAGS).filter((k) => KNOWN_FLAGS[k].includes('--reason')).sort();
+    expect(wrapperReason).toEqual(expected);
   });
 
   test('`nb move` through the wrapper produces exactly one commit naming the move', () => {

@@ -7,7 +7,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { runNbCli, readBoundedStream, settleCliExit, installPipeGuards, closestCommand, KNOWN_COMMANDS, KNOWN_FLAGS, MUTATING_COMMANDS, scopedHelp } from './cli.js';
+import { runNbCli, readBoundedStream, settleCliExit, installPipeGuards } from './cli.js';
+import { closestCommand, KNOWN_FLAGS } from './cli-args.js';
+import { scopedHelp } from './cli-help.js';
+import { KNOWN_COMMANDS, MUTATING_COMMANDS } from './commands.js';
 import { handlePath } from './cli-query.js';
 import { closestShelf } from './suggest.js';
 import { drainPendingRecovery, entryId, readShelf, usageFile } from './notebook.js';

@@ -81,7 +81,7 @@ import {
   presentFolders,
   type SessionCall,
 } from './cli-session.js';
-import { KNOWN_COMMANDS, MUTATING_COMMANDS } from './commands.js';
+import { KNOWN_COMMANDS } from './commands.js';
 import {
   classifyError,
   maxChars,
@@ -95,9 +95,6 @@ import {
 } from './notebook.js';
 import { resolvePlace, sharedWriteRefusal, type Place } from './place.js';
 import { appendUsage, usageNotice, type AppendResult, type UsageMeta } from './usage.js';
-
-// Temporary re-exports dropped in commit 2 once tests import the owning modules directly.
-export { KNOWN_COMMANDS, MUTATING_COMMANDS, closestCommand, KNOWN_FLAGS, scopedHelp };
 
 // Resolve the shipped package.json relative to this module (not the cwd):
 // `../package.json` is the tarball root both from src/ (tests) and dist/

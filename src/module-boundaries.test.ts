@@ -289,7 +289,7 @@ describe('module boundaries (issue #478)', () => {
     const pure = readFileSync(join(srcDir, 'status.ts'), 'utf-8').replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '');
     expect(/^import\b/m.test(pure)).toBe(false);
     expect(/\bimport\(|\brequire\(|Date\.now|new Date\(\)|process\./.test(pure)).toBe(false);
-    expect(graph.get('status-facts')?.slice().sort()).toEqual(['enabled', 'messages', 'notebook', 'project', 'status', 'usage']);
+    expect(graph.get('status-facts')?.slice().sort()).toEqual(['commands', 'enabled', 'messages', 'notebook', 'project', 'status', 'usage']);
     const facts = readFileSync(join(srcDir, 'status-facts.ts'), 'utf-8').replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '');
     const external = [...facts.matchAll(/^import\b[^;]*?\bfrom '([^']+)'/gm)].map((m) => m[1]).filter((m) => !m!.startsWith('./'));
     expect(new Set(external)).toEqual(new Set(['node:fs', 'node:os', 'node:url']));

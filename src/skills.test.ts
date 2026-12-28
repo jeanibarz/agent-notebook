@@ -3,7 +3,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { KNOWN_COMMANDS } from './cli.js';
+import { KNOWN_COMMANDS } from './commands.js';
 
 // Repo root resolved from this test file (src/skills.test.ts → ..), mirroring the
 // terminology / HELP-drift guards in cli.test.ts. The skills guard reads the
@@ -21,7 +21,7 @@ const SKILLS_DIR = join(REPO_ROOT, '.claude', 'skills');
 //
 // This guard extracts every `nb <token>` reference from each SKILL.md and asserts
 // the token is a real command. The command set is NOT re-listed here: it is
-// imported as `KNOWN_COMMANDS` from cli.ts — the single source the HELP /
+// imported as `KNOWN_COMMANDS` from commands.ts — the single source the HELP /
 // did-you-mean drift guards in cli.test.ts already pin to the dispatch switch
 // (`KNOWN_COMMANDS covers every dispatched command`). So there is no third place
 // to update: renaming a command updates cli.ts, and a now-stale `nb <old>` line
