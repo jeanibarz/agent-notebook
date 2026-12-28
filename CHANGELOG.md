@@ -9,6 +9,10 @@ versions are listed plainly.
 
 ## [Unreleased]
 
+### Added
+
+- **README copy-paste AI install prompt (#617).** Added a short fenced prompt under `### Claude Code: one command` that users can paste into Claude Code (or another assistant with a terminal) to run the marketplace install command, check `node --version`, respect managed/company settings, and prompt for the first-chat check.
+
 ### Fixed
 
 - **Show full `nb vote` usage on missing or invalid direction, and flag shelf-less `nb vote <id> +1|-1` (`src/cli.ts`, #635).** Missing `<+1|-1>` and invalid vote-direction errors now include `usage: nb vote <shelf> <id[,id...]|query> +1|-1`, and 2-argument calls whose first operand is a 6-character hex id and second parses as a delta explicitly note that `<shelf>` must come first (keeping exit code `1` and `errorClass: 'bad_args'`, without scanning shelves).
