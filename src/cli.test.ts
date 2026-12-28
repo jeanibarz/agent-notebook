@@ -4471,9 +4471,9 @@ describe('shelf terminology (role kept as a deprecated alias)', () => {
     expect(readme).not.toContain('<role>.md'); // nor the old storage path
   });
 
-  test('the src sources — cli.ts storage-path line plus every module (comments and strings) — use <shelf>, never <role> (issues #140, #493)', () => {
-    const cliSrc = readFileSync(join(REPO_ROOT, 'src', 'cli.ts'), 'utf8');
-    expect(cliSrc).toContain('notebooks/<shelf>.md'); // the storage-path line
+  test('the src sources — cli-help.ts storage-path line plus every module (comments and strings) — use <shelf>, never <role> (issues #140, #493)', () => {
+    const helpSrc = readFileSync(join(REPO_ROOT, 'src', 'cli-help.ts'), 'utf8');
+    expect(helpSrc).toContain('notebooks/<shelf>.md'); // the storage-path line
     // Issue #493 moved CLI helpers (renderers, the config report, did-you-mean)
     // out of cli.ts, so the <role> ban covers every non-test src module, not
     // just cli.ts: comments and strings in a split-out file are the same surface.
