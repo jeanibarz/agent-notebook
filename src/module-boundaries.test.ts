@@ -139,6 +139,26 @@ describe('module boundaries (issue #478)', () => {
     }
   });
 
+  // Decompose cli.ts (P2): cli-session.ts holds place/layout/first-start helpers
+  // and sits strictly below cli.ts without pulling cli-args, status, or usage.
+  test('cli-session has exact pinned imports and never imports cli or index (RFC decompose-cli-dispatcher P2)', () => {
+    const graph = importGraph();
+    expect(graph.get('cli-session')?.slice().sort()).toEqual([
+      'enabled',
+      'layout',
+      'layout-io',
+      'loop',
+      'notebook',
+      'place',
+      'place-ops',
+      'project',
+      'render',
+    ]);
+    expect(graph.get('cli-session')).not.toContain('cli');
+    expect(graph.get('cli-session')).not.toContain('index');
+    expect(graph.get('cli')).toEqual(expect.arrayContaining(['cli-session']));
+  });
+
   // Issue #538: the agent-facing loop (`nb brief`, `nb retro`) and its text sit below cli.ts.
   // The mechanism never learns about them, and only the CLI reaches them.
   test('the agent-facing loop modules sit below cli.ts and the mechanism never imports them (issue #538)', () => {
@@ -148,7 +168,7 @@ describe('module boundaries (issue #478)', () => {
     expect(graph.get('cli')).toEqual(expect.arrayContaining(['loop']));
     expect(graph.get('notebook')).toEqual([]);
     for (const [mod, deps] of graph) {
-      if (mod !== 'cli') expect(deps, `${mod}.ts imports loop`).not.toContain('loop');
+      if (mod !== 'cli' && mod !== 'cli-session') expect(deps, `${mod}.ts imports loop`).not.toContain('loop');
       if (mod !== 'loop') expect(deps, `${mod}.ts imports agent-text`).not.toContain('agent-text');
     }
   });
@@ -174,7 +194,7 @@ describe('module boundaries (issue #478)', () => {
     expect(graph.get('cli')).toEqual(expect.arrayContaining(['place-ops']));
     expect(graph.get('cli')).toEqual(expect.arrayContaining(['place']));
     for (const [mod, deps] of graph) {
-      if (mod !== 'cli') expect(deps, `${mod}.ts imports place`).not.toContain('place');
+      if (mod !== 'cli' && mod !== 'cli-session') expect(deps, `${mod}.ts imports place`).not.toContain('place');
     }
   });
 
@@ -239,8 +259,8 @@ describe('module boundaries (issue #478)', () => {
     expect(graph.get('place-ops')).toEqual(['notebook']);
     expect(graph.get('project')).toEqual(['git']);
     for (const [mod, deps] of graph) {
-      if (mod !== 'cli' && mod !== 'layout-io') expect(deps, `${mod}.ts imports layout`).not.toContain('layout');
-      if (mod !== 'cli') expect(deps, `${mod}.ts imports layout-io`).not.toContain('layout-io');
+      if (mod !== 'cli' && mod !== 'cli-session' && mod !== 'layout-io') expect(deps, `${mod}.ts imports layout`).not.toContain('layout');
+      if (mod !== 'cli' && mod !== 'cli-session') expect(deps, `${mod}.ts imports layout-io`).not.toContain('layout-io');
     }
   });
 
