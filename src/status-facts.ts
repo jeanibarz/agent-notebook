@@ -19,6 +19,7 @@
 import { accessSync, closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { KNOWN_COMMANDS } from './commands.js';
 import { resolveEnabled, type EnabledState } from './enabled.js';
 import { INSIDE_NOTEBOOKS_WHY, listMessages, NOT_UTF8_WHY, readMessages, type MessageFile, type MessageKind, type MessageListing } from './messages.js';
 import { escapeDiskName, usageFile } from './notebook.js';
@@ -31,13 +32,6 @@ export const STATUS_LOG_MAX_BYTES = 8 * 1024 * 1024;
 
 /** `CHANGELOG.md` is read only when it is a regular file smaller than this. */
 export const CHANGELOG_MAX_BYTES = 1024 * 1024;
-
-/** The commands a usage row may name (a copy of the CLI's list; a test pins the two together). */
-export const ROW_COMMANDS: readonly string[] = [
-  'show', 'stale', 'add', 'vote', 'merge', 'split', 'rm', 'move', 'describe',
-  'search', 'stats', 'doctor', 'path', 'config', 'enabled', 'project', 'place', 'brief', 'retro', 'status', 'completion', 'list', 'ls', 'shelves', 'roles',
-  'help', 'version',
-];
 
 /** What the CLI has already resolved for the call. */
 export interface FactsInput {
@@ -182,7 +176,7 @@ export function validateRow(u: UsageRow): Item | null {
   if (!ISO_RE.test(u.ts)) return null;
   const atMs = Date.parse(u.ts);
   if (!Number.isFinite(atMs)) return null;
-  if (!ROW_COMMANDS.includes(u.command)) return null;
+  if (!(KNOWN_COMMANDS as readonly string[]).includes(u.command)) return null;
   const list = OUTCOMES[u.command];
   const outcomeOk = list !== undefined ? list.includes(u.outcome) || (!u.ok && u.outcome === '') : u.outcome === '' || OTHER_OUTCOME_RE.test(u.outcome);
   if (!outcomeOk) return null;

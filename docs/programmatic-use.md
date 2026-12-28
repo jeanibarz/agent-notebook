@@ -129,4 +129,4 @@ const hits: SearchResult = search(dir, 'lint');
 console.log(hits.total);
 ```
 
-The CLI is a thin wrapper over this library — `src/notebook.ts` is the whole mechanism, with zero runtime dependencies. The self-monitoring layer lives beside it: `src/usage.ts` writes the usage log (one row per `nb` CLI call; library calls are not logged; a row can hold search query text and the `NB_SESSION` value) and `src/stats.ts` reads it back for `nb stats`. A review of what the package records should read all three files.
+The CLI is a thin dispatcher (`src/cli.ts`, delegating to `src/commands.ts`, `src/cli-args.ts`, `src/cli-help.ts`, `src/cli-entries.ts`, `src/cli-query.ts`, `src/cli-session.ts` and `src/cli-inspect.ts`) over this library — `src/notebook.ts` is the whole mechanism, with zero runtime dependencies. The self-monitoring layer lives beside it: `src/usage.ts` writes the usage log (one row per `nb` CLI call; library calls are not logged; a row can hold search query text and the `NB_SESSION` value) and `src/stats.ts` reads it back for `nb stats`. A review of what the package records should read all three files.

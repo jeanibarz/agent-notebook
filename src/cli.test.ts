@@ -7,7 +7,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { runNbCli, readBoundedStream, settleCliExit, installPipeGuards, closestCommand, KNOWN_COMMANDS, KNOWN_FLAGS, MUTATING_COMMANDS, scopedHelp } from './cli.js';
+import { runNbCli, readBoundedStream, settleCliExit, installPipeGuards } from './cli.js';
+import { closestCommand, KNOWN_FLAGS } from './cli-args.js';
+import { scopedHelp } from './cli-help.js';
+import { KNOWN_COMMANDS, MUTATING_COMMANDS } from './commands.js';
+import { handlePath } from './cli-query.js';
 import { closestShelf } from './suggest.js';
 import { drainPendingRecovery, entryId, readShelf, usageFile } from './notebook.js';
 import { parseUsage } from './usage.js';
@@ -6152,5 +6156,133 @@ describe('cli-args helper parity and edge cases (RFC decompose-cli-dispatcher P1
     expect(invalid.code).toBe(0);
     expect(invalid.err).toContain("unrecognized --limit 'abc' (use a non-negative integer); showing 50");
     expect(invalid.out).toContain('# 2 more notebooks not shown');
+  });
+});
+
+describe('dispatcher split usage-log, version, and command parity (RFC decompose-cli-dispatcher P3)', () => {
+  test('stats --exit-code and doctor --exit-code exit 3 with ok=true in the usage log', async () => {
+    // Seed a high-error-rate anomaly on `add` so `stats --exit-code` exits 3.
+    const ts = new Date().toISOString();
+    const rows = Array.from({ length: 6 }, () => `${ts}\ts\tadd\terr\t1ms\t\t\t\t\t\t\t\tbad_args\t\t\t0\t\t\n`).join('');
+    writeFileSync(join(dir, '.nb-usage.log'), rows);
+    const s = await run(['stats', '--exit-code']);
+    expect(s.code).toBe(3);
+    const sRow = parseUsage(dir).at(-1)!;
+    expect(sRow.command).toBe('stats');
+    expect(sRow.ok).toBe(true);
+    expect(sRow.role).toBe('-');
+
+    // Seed a bad shelf filename so `doctor --exit-code` exits 3.
+    writeFileSync(join(dir, 'BAD NAME.md'), '- [+1] bad file name\n');
+    const d = await run(['doctor', '--exit-code']);
+    expect(d.code).toBe(3);
+    const dRow = parseUsage(dir).at(-1)!;
+    expect(dRow.command).toBe('doctor');
+    expect(dRow.ok).toBe(true);
+    expect(dRow.role).toBe('-');
+  });
+
+  test('status writes no usage row even when it throws on extra args', async () => {
+    const r = await run(['status', 'extra']);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain('unexpected extra argument "extra" for `nb status`');
+    expect(existsSync(usageFile(dir))).toBe(false);
+  });
+
+  test('add --json too-long and vote batch 0-landed log ok=false with exact metadata', async () => {
+    const longLesson = 'x'.repeat(250);
+    const a = await run(['add', 'notes', longLesson, '--json']);
+    expect(a.code).toBe(1);
+    expect(JSON.parse(a.out)).toMatchObject({ added: false, reason: 'too-long' });
+    const aRow = parseUsage(dir).at(-1)!;
+    expect(aRow.ok).toBe(false);
+    expect(aRow.role).toBe('notes');
+    expect(aRow.errorClass).toBe('too_long');
+
+    expect((await run(['add', 'notes', 'real lesson for vote batch'])).code).toBe(0);
+    const v = await run(['vote', 'notes', 'aaaaaa,bbbbbb', '+1']);
+    expect(v.code).toBe(1);
+    const vRow = parseUsage(dir).at(-1)!;
+    expect(vRow.ok).toBe(false);
+    expect(vRow.role).toBe('notes');
+    expect(vRow.errorClass).toBe('no_match');
+    expect(vRow.outcome).toBe('');
+    expect(vRow.entries).toEqual([]);
+  });
+
+  test('path invalid shelf calls setShelf before throwing (usage log sanitizes unsafe names to - per #375), while missing <shelf> leaves shelf as -', async () => {
+    const seen: string[] = [];
+    expect(() =>
+      handlePath({
+        cmd: 'path',
+        dir,
+        args: ['path', '../escape'],
+        flagArgs: ['path', '../escape'],
+        operands: [],
+        json: false,
+        meta: {},
+        setShelf: (s) => seen.push(s),
+      }),
+    ).toThrow();
+    expect(seen).toEqual(['../escape']);
+
+    const p = await run(['path', '../escape']);
+    expect(p.code).toBe(1);
+    const pRow = parseUsage(dir).at(-1)!;
+    expect(pRow.ok).toBe(false);
+    expect(pRow.errorClass).toBe('bad_args');
+    expect(pRow.role).toBe('-');
+
+    for (const cmd of ['show', 'stale', 'add', 'vote', 'merge', 'split', 'rm', 'move', 'describe'] as const) {
+      const m = await run([cmd]);
+      expect(m.code, cmd).toBe(1);
+      const mRow = parseUsage(dir).at(-1)!;
+      expect(mRow.command, cmd).toBe(cmd);
+      expect(mRow.ok, cmd).toBe(false);
+      expect(mRow.role, cmd).toBe('-');
+    }
+  });
+
+  test('failing nb brief and nb retro still record meta.version', async () => {
+    const b = await run(['brief', '--max-chars']);
+    expect(b.code).toBe(1);
+    const bRow = parseUsage(dir).at(-1)!;
+    expect(bRow.command).toBe('brief');
+    expect(bRow.ok).toBe(false);
+    expect(bRow.version).toBe(PKG_VERSION);
+
+    const r = await run(['retro']);
+    expect(r.code).toBe(1);
+    const rRow = parseUsage(dir).at(-1)!;
+    expect(rRow.command).toBe('retro');
+    expect(rRow.ok).toBe(false);
+    expect(rRow.version).toBe(PKG_VERSION);
+  });
+
+  test('nb ls --limit abc preserves alias command name in stderr and JSON warning', async () => {
+    const r = await run(['ls', '--limit', 'abc', '--json']);
+    expect(r.code).toBe(0);
+    const errLines = r.err.trimEnd().split('\n');
+    expect(errLines[0]).toBe("nb ls: unrecognized --limit 'abc' (use a non-negative integer); showing 50");
+    expect(JSON.parse(errLines[1]!)).toEqual({
+      warning: {
+        class: 'defaulted_flag',
+        command: 'ls',
+        flag: '--limit',
+        value: 'abc',
+        usedDefault: 50,
+      },
+    });
+  });
+
+  test('nb stats -- <shelf> resolves post--- shelf positional', async () => {
+    expect((await run(['add', 'target-shelf', 'lesson one'])).code).toBe(0);
+    const s = await run(['stats', '--', 'target-shelf']);
+    expect(s.code).toBe(0);
+    const sRow = parseUsage(dir).at(-1)!;
+    expect(sRow.command).toBe('stats');
+    expect(sRow.ok).toBe(true);
+    expect(sRow.role).toBe('target-shelf');
+    expect(s.out).toContain('target-shelf');
   });
 });

@@ -1,7 +1,7 @@
 import { describe, test, expect } from 'vitest';
 import { ageWords, decideStatus, renderStatus, statusJson, NAMES_HEADING, type StatusFacts, type StatusRow } from './status.js';
-import { gatherFacts, releaseDateIn, ROW_COMMANDS, shown, tildify, validateRow, type FactsInput } from './status-facts.js';
-import { KNOWN_COMMANDS } from './cli.js';
+import { gatherFacts, releaseDateIn, shown, tildify, validateRow, type FactsInput } from './status-facts.js';
+import { KNOWN_COMMANDS } from './commands.js';
 import { usageTooLargeBytes, type UsageRow } from './usage.js';
 
 // Issue #558, FR-STATUS-001..003: the verdicts and their fixed sentences (pure), the read-time validation
@@ -590,8 +590,19 @@ describe('a row is validated again at read time, and a forged one is dropped who
     expect(validateRow(usageRow({ session: 'ab\u2028cdefgh' }))?.row?.session).toMatch(/^[0-9A-Za-z._?-]{8}$/);
   });
 
-  test('ROW_COMMANDS is the CLI command list', () => {
-    expect([...ROW_COMMANDS].sort()).toEqual([...KNOWN_COMMANDS].sort());
+  test('validateRow accepts every command in KNOWN_COMMANDS', () => {
+    const outcomes: Record<string, string> = { brief: 'index', retro: 'nudge', add: 'accepted' };
+    for (const command of KNOWN_COMMANDS) {
+      const isHook = command === 'brief' || command === 'retro';
+      const row = usageRow({
+        command,
+        outcome: outcomes[command] ?? '',
+        note: isHook ? 'tool-a.start' : '',
+        version: isHook ? '0.13.0' : '',
+        project: isHook ? KEY : '',
+      });
+      expect(validateRow(row), command).not.toBeNull();
+    }
   });
 });
 
