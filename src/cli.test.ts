@@ -6045,6 +6045,14 @@ describe('cli-args helper parity and edge cases (RFC decompose-cli-dispatcher P1
     expect(retro.code).toBe(0);
   });
 
+  test('brief parses head (not --json-stripped flagArgs) so --hook --json --max-chars --zz 5 stays exit 0', async () => {
+    const r = await run(['brief', '--hook', '--json', '--max-chars', '--zz', '5']);
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.out)).toMatchObject({ outcome: expect.any(String), text: expect.any(String) });
+    expect(r.err).toContain("nb brief: unrecognized --max-chars '--zz' (use a non-negative integer); using 9000");
+    expect(r.err).toContain('"class":"defaulted_flag"');
+  });
+
   test('brief applies layout default when a later flag value equals an earlier flag name', () => {
     const tmp = mkdtempSync(join(tmpdir(), 'nb-p1-brief-layout-'));
     try {

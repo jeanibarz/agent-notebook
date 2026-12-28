@@ -131,9 +131,6 @@ import {
   warnDefaultedFlag,
 } from './cli-args.js';
 import { HELP, scopedHelp, completionScript } from './cli-help.js';
-
-// Temporary P1–P2 re-exports (dropped in P3 once tests import the owning modules directly).
-export { KNOWN_COMMANDS, MUTATING_COMMANDS, closestCommand, KNOWN_FLAGS, scopedHelp };
 import { decideStatus, renderStatus, statusJson, type StatusLayout } from './status.js';
 import { gatherFacts } from './status-facts.js';
 import {
@@ -146,6 +143,9 @@ import {
   renderSkipped,
   renderStats,
 } from './render.js';
+
+// Temporary P1–P2 re-exports (dropped in P3 once tests import the owning modules directly).
+export { KNOWN_COMMANDS, MUTATING_COMMANDS, closestCommand, KNOWN_FLAGS, scopedHelp };
 
 /**
  * What a text `nb list` prints in place of the index when `nb enabled` says off
@@ -1249,7 +1249,10 @@ export async function runNbCli(
         // What an assistant sees at the start of a session (issue #538,
         // FR-BRIEF-001..003). Harness-blind; exit 0 in every runtime state.
         meta.version = pkgVersion(); // the record that a hook ran (issue #558, FR-HEARTBEAT-001)
-        const { maxRaw, sessionRaw, hook, welcome } = parseBriefArgs(flagArgs, operands);
+        // Pass `head` (not `--json`-stripped `flagArgs`) so `assertKnownFlags`
+        // inside `parseBriefArgs` sees the same token alignment as `briefArgsValid`
+        // and the pre-switch check (e.g. `--hook --json --max-chars --zz 5`).
+        const { maxRaw, sessionRaw, hook, welcome } = parseBriefArgs(head, operands);
         const { value: maxChars } = parseNonNegIntFlag(maxRaw, {
           json,
           cmd: 'brief',
