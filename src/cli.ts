@@ -416,11 +416,19 @@ function pkgVersion(): string {
   }
 }
 
-function parseDelta(arg: string): number {
+const VOTE_USAGE = 'usage: nb vote <shelf> <id[,id...]|query> +1|-1';
+
+function tryParseDelta(arg: string): number | null {
   const t = arg.trim();
   if (t === '+1' || t === '1' || t === '++') return 1;
   if (t === '-1' || t === '--') return -1;
-  throw new NbError('bad_args', 'vote direction must be +1 or -1');
+  return null;
+}
+
+function parseDelta(arg: string): number {
+  const delta = tryParseDelta(arg);
+  if (delta !== null) return delta;
+  throw new NbError('bad_args', `vote direction must be +1 or -1 — ${VOTE_USAGE}`);
 }
 
 /**
@@ -1215,7 +1223,16 @@ export async function runNbCli(
       case 'vote': {
         shelf = need(args[1], 'shelf');
         const selector = need(args[2], 'id|query');
-        const delta = parseDelta(need(args[3], '+1|-1'));
+        const rawDelta = args[3];
+        if (rawDelta == null || rawDelta === '') {
+          // Catch the common shelf-less invocation (`nb vote <id> +1`) without
+          // guessing a shelf across notebooks: point callers at the full usage.
+          const hint = args.length === 3 && /^[0-9a-f]{6}$/i.test(shelf) && tryParseDelta(selector) !== null
+            ? ` ("${shelf}" looks like an entry id; <shelf> must come first)`
+            : '';
+          throw new NbError('bad_args', `missing <+1|-1> argument${hint} — ${VOTE_USAGE}`);
+        }
+        const delta = parseDelta(rawDelta);
         requireExistingShelf(dir, shelf);
         // Batch form: a comma-separated list of ≥2 BARE HEX ids votes them all
         // with one delta, one lock, one write — the end-of-session retro

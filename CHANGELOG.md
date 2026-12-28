@@ -11,6 +11,7 @@ versions are listed plainly.
 
 ### Fixed
 
+- **Show full `nb vote` usage on missing or invalid direction, and flag shelf-less `nb vote <id> +1|-1` (`src/cli.ts`, #635).** Missing `<+1|-1>` and invalid vote-direction errors now include `usage: nb vote <shelf> <id[,id...]|query> +1|-1`, and 2-argument calls whose first operand is a 6-character hex id and second parses as a delta explicitly note that `<shelf>` must come first (keeping exit code `1` and `errorClass: 'bad_args'`, without scanning shelves).
 - **`.nb.json` is now read bounded and non-blocking (64 KiB cap, regular files only), and skipped by `enabled`, `project` and `completion`.** A symlink, FIFO, device or oversized `.nb.json` warns once on stderr and is ignored instead of hanging or leaking file contents, matching the usage log's safety rules; directories still warn with `EISDIR`.
 - **`nb status` now reports `broken_log` instead of `not_seen` when the notebooks folder is unwritable and `.nb-usage.log` does not exist yet.**
 - **`nb brief` validates its flags and operands before applying `.layout = own`**, so malformed invocations (`--bogus`, duplicate flags, extra operands) exit 1 without creating a project folder or `.seen-*` marker.
