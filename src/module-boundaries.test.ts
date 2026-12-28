@@ -123,6 +123,22 @@ describe('module boundaries (issue #478)', () => {
     }
   });
 
+  // Decompose cli.ts (P1): commands.ts is a pure zero-import leaf; cli-args.ts
+  // and cli-help.ts sit strictly below cli.ts and never import cli or index.
+  test('commands, cli-args, and cli-help have exact pinned imports and commands is pure (RFC decompose-cli-dispatcher P1)', () => {
+    const graph = importGraph();
+    expect(graph.get('commands')).toEqual([]);
+    const pure = readFileSync(join(srcDir, 'commands.ts'), 'utf-8').replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '');
+    expect(/^import\b/m.test(pure)).toBe(false);
+    expect(/\bimport\(|\brequire\(|Date\.now|new Date\(|process\./.test(pure)).toBe(false);
+    expect(graph.get('cli-args')?.slice().sort()).toEqual(['commands', 'notebook', 'suggest']);
+    expect(graph.get('cli-help')?.slice().sort()).toEqual(['cli-args', 'commands', 'notebook']);
+    for (const mod of ['commands', 'cli-args', 'cli-help']) {
+      expect(graph.get(mod), `${mod}.ts imports cli`).not.toContain('cli');
+      expect(graph.get(mod), `${mod}.ts imports index`).not.toContain('index');
+    }
+  });
+
   // Issue #538: the agent-facing loop (`nb brief`, `nb retro`) and its text sit below cli.ts.
   // The mechanism never learns about them, and only the CLI reaches them.
   test('the agent-facing loop modules sit below cli.ts and the mechanism never imports them (issue #538)', () => {

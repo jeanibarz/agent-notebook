@@ -4471,9 +4471,9 @@ describe('shelf terminology (role kept as a deprecated alias)', () => {
     expect(readme).not.toContain('<role>.md'); // nor the old storage path
   });
 
-  test('the src sources — cli.ts storage-path line plus every module (comments and strings) — use <shelf>, never <role> (issues #140, #493)', () => {
-    const cliSrc = readFileSync(join(REPO_ROOT, 'src', 'cli.ts'), 'utf8');
-    expect(cliSrc).toContain('notebooks/<shelf>.md'); // the storage-path line
+  test('the src sources — cli-help.ts storage-path line plus every module (comments and strings) — use <shelf>, never <role> (issues #140, #493)', () => {
+    const helpSrc = readFileSync(join(REPO_ROOT, 'src', 'cli-help.ts'), 'utf8');
+    expect(helpSrc).toContain('notebooks/<shelf>.md'); // the storage-path line
     // Issue #493 moved CLI helpers (renderers, the config report, did-you-mean)
     // out of cli.ts, so the <role> ban covers every non-test src module, not
     // just cli.ts: comments and strings in a split-out file are the same surface.
@@ -6030,5 +6030,127 @@ describe('merge, split, move and the stats inventory pluralise "line" (issue #46
     // A literal `--limit` after `--` stays a positional prefix, never a duplicate flag.
     const lit = await run(['list', '--limit', '10', '--', '--limit']);
     expect(lit.code).toBe(0);
+  });
+});
+
+describe('cli-args helper parity and edge cases (RFC decompose-cli-dispatcher P1)', () => {
+  test('multi-flag groups accept a later flag value equal to an earlier flag name', async () => {
+    const add = await run(['add', 's', 'x', '--reason', 'other', '--note', '--reason']);
+    expect(add.code).toBe(0);
+
+    const brief = await run(['brief', '--max-chars', '100', '--session', '--max-chars']);
+    expect(brief.code).toBe(0);
+
+    const retro = await run(['retro', '--session', 's1', '--work-dir', '--session']);
+    expect(retro.code).toBe(0);
+  });
+
+  test('brief parses head (not --json-stripped flagArgs) so --hook --json --max-chars --zz 5 stays exit 0', async () => {
+    const r = await run(['brief', '--hook', '--json', '--max-chars', '--zz', '5']);
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.out)).toMatchObject({ outcome: expect.any(String), text: expect.any(String) });
+    expect(r.err).toContain("nb brief: unrecognized --max-chars '--zz' (use a non-negative integer); using 9000");
+    expect(r.err).toContain('"class":"defaulted_flag"');
+  });
+
+  test('brief applies layout default when a later flag value equals an earlier flag name', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'nb-p1-brief-layout-'));
+    try {
+      const home = join(tmp, 'home');
+      const projects = join(home, '.agent-notebook', 'projects');
+      const repo = join(tmp, 'repo');
+      const cfg = join(tmp, 'global.gitconfig');
+      mkdirSync(projects, { recursive: true });
+      mkdirSync(repo, { recursive: true });
+      writeFileSync(cfg, '');
+      writeFileSync(join(projects, '.layout'), 'own\n');
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      for (const k of Object.keys(env)) if (k.startsWith('NB_') || k.startsWith('GIT_')) delete env[k];
+      Object.assign(env, { HOME: home, USERPROFILE: home, GIT_CONFIG_GLOBAL: cfg, GIT_CONFIG_NOSYSTEM: '1', GIT_CEILING_DIRECTORIES: tmp, NB_ASCII: '0' });
+      execFileSync('git', ['init', '-q'], { cwd: repo, env });
+      execFileSync('git', ['config', 'remote.origin.url', 'git@github.com:acme/crossval.git'], { cwd: repo, env });
+      const res = spawnSync(
+        process.execPath,
+        [join(REPO_ROOT, 'dist', 'cli.js'), 'brief', '--max-chars', '100', '--session', '--max-chars'],
+        { cwd: repo, env, encoding: 'utf-8', timeout: 30_000 },
+      );
+      expect(res.status).toBe(0);
+      expect(existsSync(join(projects, 'acme-crossval'))).toBe(true);
+      expect(existsSync(join(projects, '.seen-acme-crossval'))).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('duplicate flags are rejected with exit 1, including --welcome (1 ok, 2 fail)', async () => {
+    const oneWelcome = await run(['brief', '--welcome']);
+    expect(oneWelcome.code).toBe(0);
+
+    for (const [argv, flag] of [
+      [['add', 's', 'x', '--reason', 'a', '--reason', 'b'], '--reason'],
+      [['add', 's', 'x', '--note', 'a', '--note', 'b'], '--note'],
+      [['list', '--limit', '1', '--limit', '2'], '--limit'],
+      [['brief', '--max-chars', '10', '--max-chars', '20'], '--max-chars'],
+      [['brief', '--session', 's1', '--session', 's2'], '--session'],
+      [['brief', '--hook', 'a', '--hook', 'b'], '--hook'],
+      [['brief', '--welcome', '--welcome'], '--welcome'],
+      [['retro', '--session', 's1', '--session', 's2'], '--session'],
+      [['retro', '--session', 's1', '--work-dir', '/a', '--work-dir', '/b'], '--work-dir'],
+      [['retro', '--session', 's1', '--hook', 'a', '--hook', 'b'], '--hook'],
+    ] as const) {
+      const r = await run([...argv]);
+      expect(r.code, argv.join(' ')).toBe(1);
+      expect(r.err, argv.join(' ')).toContain(`${flag} given more than once`);
+    }
+  });
+
+  test('brief --max-chars abc --json emits prose and JSON warning on stderr after .nb.json warning', async () => {
+    writeFileSync(join(dir, '.nb.json'), '{ not json');
+    const r = await run(['brief', '--max-chars', 'abc', '--json']);
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.out)).toMatchObject({ outcome: expect.any(String), text: expect.any(String) });
+    const errLines = r.err.trimEnd().split('\n');
+    expect(errLines).toHaveLength(3);
+    expect(errLines[0]).toMatch(/^warning: .*\.nb\.json: invalid JSON .*; ignored$/);
+    expect(errLines[1]).toBe("nb brief: unrecognized --max-chars 'abc' (use a non-negative integer); using 9000");
+    expect(JSON.parse(errLines[2]!)).toEqual({
+      warning: {
+        class: 'defaulted_flag',
+        command: 'brief',
+        flag: '--max-chars',
+        value: 'abc',
+        usedDefault: 9000,
+      },
+    });
+  });
+
+  test('stats --since keeps bare trailing default (exit 0 + warning) and rejects duplicate --since (exit 1)', async () => {
+    const bare = await run(['stats', '--since']);
+    expect(bare.code).toBe(0);
+    expect(bare.err).toContain("unrecognized --since ''");
+
+    const dup = await run(['stats', '--since', '--since']);
+    expect(dup.code).toBe(1);
+    expect(dup.err).toContain('--since given more than once');
+  });
+
+  test('list overflow footer appears for default and invalid --limit, and is suppressed for explicit valid --limit', async () => {
+    for (let i = 1; i <= 52; i++) {
+      const name = `shelf-${String(i).padStart(2, '0')}`;
+      writeFileSync(join(dir, `${name}.md`), '- [+1] lesson\n');
+    }
+
+    const dflt = await run(['list']);
+    expect(dflt.code).toBe(0);
+    expect(dflt.out).toContain('# 2 more notebooks not shown');
+
+    const explicit = await run(['list', '--limit', '50']);
+    expect(explicit.code).toBe(0);
+    expect(explicit.out).not.toContain('more notebooks not shown');
+
+    const invalid = await run(['list', '--limit', 'abc']);
+    expect(invalid.code).toBe(0);
+    expect(invalid.err).toContain("unrecognized --limit 'abc' (use a non-negative integer); showing 50");
+    expect(invalid.out).toContain('# 2 more notebooks not shown');
   });
 });

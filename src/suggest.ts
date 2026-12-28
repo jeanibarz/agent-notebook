@@ -5,8 +5,8 @@
  * Purely advisory: nothing here auto-corrects an input.
  *
  * It imports nothing from `src/`, so the command, shelf and config-report paths
- * can all share it without an import cycle. `closestCommand` stays in `cli.ts`
- * because its default candidate list is the CLI's own `KNOWN_COMMANDS`.
+ * can all share it without an import cycle. `closestCommand` lives in `cli-args.ts`
+ * because its default candidate list is `KNOWN_COMMANDS` from `commands.ts`.
  */
 
 /** Levenshtein edit distance between two strings (zero-dependency, O(a·b)). */
