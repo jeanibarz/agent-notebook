@@ -102,6 +102,7 @@ flowchart TD
     cli --> cmds
     entries --> args
     query --> args
+    inspect --> sf
     session --> args
     help --> args
     help --> cmds
@@ -111,7 +112,7 @@ flowchart TD
 
 Exact `importGraph()` pins (including `import type`):
 
-- `commands`: `[]` *(plus pure-module regex check forbidding `^import\b`, `\bimport\(`, `\brequire\(`, `Date\.now`, `new Date\(`, `process\.`)*
+- `commands`: `[]` *(plus pure-module regex check forbidding `^import\b`, `\bimport\(`, `\brequire\(`, `Date\.now`, `new Date\(`, `process\.` — strictly stronger on `new Date\(` than `status.ts`/`layout.ts`'s `new Date\(\)`)*
 - `cli-args`: `['commands', 'notebook', 'suggest']` *(3)*
 - `cli-help`: `['cli-args', 'commands', 'notebook']` *(3)*
 - `cli-entries` (P3): `['cli-args', 'notebook', 'render', 'suggest', 'usage']` *(5)*
@@ -125,7 +126,7 @@ Exact `importGraph()` pins (including `import type`):
 ### Key design decisions
 
 1. **Zero-import `src/commands.ts` introduced in P1, wired into `status-facts.ts` in P3.**
-   - Holds only `KNOWN_COMMANDS` and `MUTATING_COMMANDS` (no `node:*`, no globals — enforced by pure-module regex assertions in `module-boundaries.test.ts`, matching `status.ts` and `layout.ts`).
+   - Holds only `KNOWN_COMMANDS` and `MUTATING_COMMANDS` (no `node:*`, no globals — enforced by pure-module regex assertions in `module-boundaries.test.ts`, matching `status.ts`/`layout.ts` and slightly stricter on `new Date\(`).
    - `SHELF_FIRST_COMMANDS` and `COMPLETION_LIST_LIMIT` stay private in `src/cli-help.ts`.
    - `src/status-facts.ts` stays untouched until P3. In P3, `status-facts.ts` deletes `ROW_COMMANDS`, imports `KNOWN_COMMANDS` from `./commands.js`, and uses `(KNOWN_COMMANDS as readonly string[]).includes(u.command)` at `:185` (preserving `as const` typing). `src/status.test.ts:3,593-594` is updated to drop the `ROW_COMMANDS` import and assert `validateRow` accepts every command in `KNOWN_COMMANDS`.
    - Update the stale comment on `MUTATING_COMMANDS` (`src/cli.ts:450`, which falsely claims `examples/nb-git-wrapper.mjs` cannot import from the package; `:625` dynamically imports `dist/cli.js`).
@@ -145,7 +146,7 @@ Exact `importGraph()` pins (including `import type`):
      export type CommandOutcome = { code: number; ok: boolean; skipUsageRow?: boolean } | void;
      ```
      (Zero new files, zero new `importGraph()` edges — every handler module that returns `CommandOutcome` already imports `cli-args`; `cli-inspect.ts` does NOT import `cli-args`, so `handleConfig` returns `Promise<void>` and `handleStatus` returns `Promise<{ code: number; ok: boolean }>` — plain structural types compatible with `CommandOutcome`, zero extra edge on `cli-inspect.ts`).
-   - **`helpRequest`** lives in `src/cli-args.ts`. **`VOTE_USAGE`** is exported from `src/cli-args.ts` (used by `parseDelta` and `handleVote`). **`currentDir()`** moves into `src/cli-session.ts` in P2 (10 calls in `cli-session`, 2 in `cli-inspect`, 1 in `cli.ts`, 0 in `cli-query`). **`LIST_OFF_LINE`** moves into `src/cli-query.ts` in P3.
+   - **`helpRequest`** lives in `src/cli-args.ts`. **`VOTE_USAGE`** is exported from `src/cli-args.ts` (used by `parseDelta` and `handleVote`). **`currentDir()`** moves into `src/cli-session.ts` in P2 (10 calls in `cli-session`, 3 in `cli.ts` — preamble + `config` + `status` — 0 in `cli-inspect`, 0 in `cli-query`; v4 passes `cwd` into `InspectCall` from `src/cli.ts`). **`LIST_OFF_LINE`** moves into `src/cli-query.ts` in P3.
    - Stdin helpers (`readOneLine` at `:2760`, `readStdinDefault`, `stdinByteBudget`, `readBoundedStream`) stay together in `src/cli.ts`, matching `NFR-MAINT-001`.
 
 3. **Keep `src/render.ts` untouched; consolidate cap side-effects next to its 4 callers.**
@@ -154,7 +155,7 @@ Exact `importGraph()` pins (including `import type`):
 4. **Balanced `cli-session.ts` (11 imports) + `cli-inspect.ts` (9 imports).**
    - P2 creates `src/cli-session.ts` (9 imports) with `gitMayExist`, `HookMemo`, `memoizeByEnvAndCwd`, **new** `createHookMemo(): Required<HookMemo>` (returns fresh per-invocation `WeakMap`-backed `{ enabled, project }`, preserving issue #628 — never module-global!), `currentDir`, `briefPlace`, `projectForLayout`, `layoutOf`, `startPlan`, `ownFolderAppeared`, `remoteNamed`, `markSeen`, `START_LOCK_WAIT_MS`, `applyLayoutAtStart`, `placeDefault` (keeps direct `process.stdout.write` and returns `Promise<string>` — the `outcome` string — so `cli-session.ts` needs NO `usage` import and NO temporary stdout buffer in P2; caller sets `meta.outcome = await placeDefault(...)`), `presentFolders`, `strandedShelves`, `readableByOthers`, `placeJson`, `renderPlace`, `unfinishedOf`, `hasUnfinished`, `shelfCount`, `renderMove`.
    - P3 adds `handleEnabled`, `handleProject`, `handlePlace`, `handleBrief`, `handleRetro`, `cleanHookLabel`, `hookProjectKey` to `src/cli-session.ts` (11 imports, ~660 LOC).
-   - P3 creates `src/cli-inspect.ts` (9 imports, ~135 LOC) with `handleConfig`, `handleStatus`, and `statusLayout`. Passing `cwd: string | null` and `layout: LayoutRead` from `src/cli.ts` eliminates any `cli-inspect -> cli-session` edge, so `cli-inspect.ts` never pulls `place-ops`, `layout-io`, `render`, or `usage` even transitively. Isolating read-only diagnostics from stateful session/place orchestration gives **both** modules ≥ 4 imports of headroom below FP006 >15 and keeps every file concise.
+   - P3 creates `src/cli-inspect.ts` (9 imports, ~135 LOC) with `handleConfig`, `handleStatus`, and `statusLayout`. Passing `cwd: string | null` and `layout: LayoutRead` from `src/cli.ts` eliminates any `cli-inspect -> cli-session` edge, so `cli-inspect.ts` never pulls `place-ops`, `layout-io`, `render`, or `usage` even transitively (for `config`, `cwd` is evaluated eagerly in `src/cli.ts` rather than lazily inside `messagesReport`'s `project` thunk; behavior is identical). Isolating read-only diagnostics from stateful session/place orchestration gives **both** modules ≥ 4 imports of headroom below FP006 >15 and keeps every file concise.
    - `PLACE_FREE_COMMANDS` and `PLACE_REPORTING_COMMANDS` stay in `src/cli.ts` (their sole reader).
 
 5. **Explicit, narrow per-group handler interfaces & three-channel reporting rules (P3).**
@@ -226,7 +227,7 @@ Strictly sequential: each phase after P1 depends only on its adjacent predecesso
 - **Edit:**
   - `src/cli.ts` — import from `./commands.js`, `./cli-args.js`, `./cli-help.js`; replace the 3 multi-flag groups + 3 single-flag sites with `extractSingleOptions` (keeping `stats --since` and `brief --welcome` inline), the 4 integer-limit parses with `parseNonNegIntFlag` (`showing`/`using` + `explicit`), and `briefArgsValid` + `case 'brief'` parsing with `parseBriefArgs`; temporarily re-export `KNOWN_COMMANDS`, `MUTATING_COMMANDS`, `closestCommand`, `KNOWN_FLAGS`, `scopedHelp`; fix stale comments at `:450` (moved to `commands.ts`) and `:860-862`.
   - `src/cli.test.ts` — update `:4474-4476` to check `src/cli-help.ts` for `notebooks/<shelf>.md`; add tests for:
-    - multi-flag cross-value acceptance: `nb add s x --reason other --note --reason`, `nb brief --max-chars 100 --session --max-chars`, `nb retro --session s1 --work-dir --session` (all exit `0`)
+    - multi-flag cross-value acceptance: `nb add s x --reason other --note --reason`, `nb brief --max-chars 100 --session --max-chars` (also pinning that `applyLayoutAtStart` now matches `case 'brief'`), `nb retro --session s1 --work-dir --session` (all exit `0`)
     - duplicate flag rejection (exit `1`) for `--reason`, `--note`, `--limit`, `--max-chars`, `--session`, `--work-dir`, `--hook`, and `--welcome` (1 ok, 2 fail)
     - `nb brief --max-chars abc --json` (single prose + JSON warning on stderr, after `.nb.json` warning)
     - `nb stats --since` (exit `0` + warning) vs `nb stats --since --since` (exit `1`)
@@ -353,7 +354,7 @@ Invocation log:
 All three critics reported convergence with no substantive architectural, security, or simplification flaws remaining (`boundary-critic`: **Strong**; `failure-mode-analyst`: **Low**; `design-minimalist`: **simple enough to proceed**). Applied the four surgical doc/test-spec corrections caught in Round 3:
 - Fixed P3 `place-ops` negative guard allowed list from `['cli-session']` to `['cli-session', 'layout-io']` (`src/layout-io.ts:24`), and enumerated all P3 exact allowed-importer sets (`loop`, `place`, `status`, `status-facts`, `layout`, `layout-io`, `place-ops`).
 - Aligned `handleBrief` wording to `parseBriefArgs(call.flagArgs, call.operands)` matching `SessionCall`.
-- Added `.sort()` on both sides of the P3 `REASON_COMMANDS` parity assertion, typed `createHookMemo(): Required<HookMemo>`, noted `VOTE_USAGE` is exported from `src/cli-args.ts`, and corrected `currentDir()` counts (`10` in `cli-session`, `2` in `cli-inspect`, `1` in `cli.ts`, `0` in `cli-query`) plus `src/cli.ts:882` and `:1662-1664`.
+- Added `.sort()` on both sides of the P3 `REASON_COMMANDS` parity assertion, typed `createHookMemo(): Required<HookMemo>`, noted `VOTE_USAGE` is exported from `src/cli-args.ts`, and corrected `currentDir()` counts (v3 had `10` in `cli-session`, `2` in `cli-inspect`, `1` in `cli.ts`, `0` in `cli-query`; superseded in v4 below to `10`/`0`/`3`/`0` after `cwd` moved to `cli.ts`) plus `src/cli.ts:882` and `:1662-1664`.
 
 **Intent preservation check:** All three ordered phases (`P1 → P2 → P3`), all five duplication consolidations, and `src/cli.ts` decomposition targets are preserved in full. No slice was cut or gated on measurement; `REASON_COMMANDS` parity test was promoted into P3.
 
