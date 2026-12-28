@@ -298,13 +298,19 @@ describe('two locks in a fixed order: the shared notebook first, then the projec
     setLockTestHook((point, dir) => {
       if (point !== 'spin' || dir !== own) return;
       spins++;
-      // A live holder: its lock stays fresh, so a slow runner cannot turn the wait into a steal.
-      const now = new Date();
-      utimesSync(lockOf(own), now, now);
     });
-    await expect(placeShared(shared, own, 'acme-app')).rejects.toThrow(
-      /another assistant session \(or nb command\) is using this project's notebook .*nothing changed\. Run `nb place shared` again in about 1 seconds\./,
-    );
+    // Start at the real lock's mtime. Advance the wait deadline and the lock's
+    // age together so a scheduling pause cannot turn a fresh lock into a stale one.
+    vi.useFakeTimers({ now: statSync(lockOf(own)).mtimeMs, toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] });
+    try {
+      const refused = expect(placeShared(shared, own, 'acme-app')).rejects.toThrow(
+        /another assistant session \(or nb command\) is using this project's notebook .*nothing changed\. Run `nb place shared` again in about 1 seconds\./,
+      );
+      await vi.runAllTimersAsync();
+      await refused;
+    } finally {
+      vi.useRealTimers();
+    }
     expect(spins).toBeGreaterThan(0);
     expect(ownerOf(own)).toBe('1.fake');
     expect(existsSync(lockOf(shared))).toBe(false);
