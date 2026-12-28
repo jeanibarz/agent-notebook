@@ -1805,6 +1805,22 @@ describe('runNbCli', () => {
       expect(parseUsage(dir).at(-1)!.errorClass).toBe('bad_args');
     }
 
+    // Upper-case hex ids still get the shelf-less hint (case-insensitive match).
+    const upper = id.toUpperCase();
+    const ru = await run(['vote', upper, '+1']);
+    expect(ru.code).toBe(1);
+    expect(ru.err).toBe(
+      `nb vote: missing <+1|-1> argument ("${upper}" looks like an entry id; <shelf> must come first) — usage: nb vote <shelf> <id[,id...]|query> +1|-1\n`,
+    );
+    expect(parseUsage(dir).at(-1)!.errorClass).toBe('bad_args');
+
+    // A hex-looking first arg with a non-delta second arg must not trigger the hint.
+    const nonDelta = await run(['vote', id, 'foo']);
+    expect(nonDelta.code).toBe(1);
+    expect(nonDelta.err).toBe('nb vote: missing <+1|-1> argument — usage: nb vote <shelf> <id[,id...]|query> +1|-1\n');
+    expect(nonDelta.err).not.toContain('looks like an entry id');
+    expect(parseUsage(dir).at(-1)!.errorClass).toBe('bad_args');
+
     const j = await run(['vote', id, '+1', '--json']);
     expect(j.code).toBe(1);
     expect(JSON.parse(j.out)).toMatchObject({
