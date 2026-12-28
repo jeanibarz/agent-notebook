@@ -1770,11 +1770,72 @@ describe('runNbCli', () => {
     expect(r.err).toContain('missing <shelf>');
   });
 
-  test('a bad vote direction exits 1', async () => {
+  test('a bad vote direction exits 1 and prints full usage', async () => {
     await run(['add', 'patcher', 'x']);
     const r = await run(['vote', 'patcher', 'x', '2']);
     expect(r.code).toBe(1);
     expect(r.err).toContain('+1 or -1');
+    expect(r.err).toContain('usage: nb vote <shelf> <id[,id...]|query> +1|-1');
+    expect(parseUsage(dir).at(-1)!.errorClass).toBe('bad_args');
+  });
+
+  test('a missing vote direction prints full usage and keeps bad_args (#635)', async () => {
+    const r = await run(['vote', 'patcher', '834a9d']);
+    expect(r.code).toBe(1);
+    expect(r.err).toBe('nb vote: missing <+1|-1> argument — usage: nb vote <shelf> <id[,id...]|query> +1|-1\n');
+    expect(r.err).not.toContain('looks like an entry id');
+    expect(parseUsage(dir).at(-1)!.errorClass).toBe('bad_args');
+
+    // Explicit empty 4th arg (args.length === 4) must not trigger the shelf-less hint.
+    const empty = await run(['vote', '834a9d', '+1', '']);
+    expect(empty.code).toBe(1);
+    expect(empty.err).toBe('nb vote: missing <+1|-1> argument — usage: nb vote <shelf> <id[,id...]|query> +1|-1\n');
+  });
+
+  test('shelf-less nb vote <id> <delta> notes <shelf> must come first without guessing (#635)', async () => {
+    await run(['add', 'patcher', 'lesson to leave untouched']);
+    const id = entryId('lesson to leave untouched');
+
+    for (const delta of ['+1', '-1', '--']) {
+      const r = await run(['vote', id, delta]);
+      expect(r.code).toBe(1);
+      expect(r.err).toBe(
+        `nb vote: missing <+1|-1> argument ("${id}" looks like an entry id; <shelf> must come first) — usage: nb vote <shelf> <id[,id...]|query> +1|-1\n`,
+      );
+      expect(parseUsage(dir).at(-1)!.errorClass).toBe('bad_args');
+    }
+
+    // Upper-case hex ids still get the shelf-less hint (case-insensitive match).
+    const upper = id.toUpperCase();
+    const ru = await run(['vote', upper, '+1']);
+    expect(ru.code).toBe(1);
+    expect(ru.err).toBe(
+      `nb vote: missing <+1|-1> argument ("${upper}" looks like an entry id; <shelf> must come first) — usage: nb vote <shelf> <id[,id...]|query> +1|-1\n`,
+    );
+    expect(parseUsage(dir).at(-1)!.errorClass).toBe('bad_args');
+
+    // A hex-looking first arg with a non-delta second arg must not trigger the hint.
+    const nonDelta = await run(['vote', id, 'foo']);
+    expect(nonDelta.code).toBe(1);
+    expect(nonDelta.err).toBe('nb vote: missing <+1|-1> argument — usage: nb vote <shelf> <id[,id...]|query> +1|-1\n');
+    expect(nonDelta.err).not.toContain('looks like an entry id');
+    expect(parseUsage(dir).at(-1)!.errorClass).toBe('bad_args');
+
+    const j = await run(['vote', id, '+1', '--json']);
+    expect(j.code).toBe(1);
+    expect(JSON.parse(j.out)).toMatchObject({
+      ok: false,
+      command: 'vote',
+      error: {
+        class: 'bad_args',
+        message: expect.stringContaining('usage: nb vote <shelf> <id[,id...]|query> +1|-1'),
+      },
+    });
+    expect(JSON.parse(j.out).error.message).toContain(`"${id}" looks like an entry id; <shelf> must come first`);
+
+    // Must not scan shelves or mutate the entry's score.
+    const show = await run(['show', 'patcher', '--json']);
+    expect(JSON.parse(show.out).entries[0].score).toBe(1);
   });
 
   test('--version (and -v / version) print the real package version', async () => {
