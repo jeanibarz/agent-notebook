@@ -17,7 +17,7 @@ const CLI = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 // throws. Everything delegates to the real fs; when `events` is null and
 // `failDirFsync` is false (the default, reset in afterEach) behavior is identical
 // to the unwrapped module, so every other test is unaffected.
-const fsHook = vi.hoisted(() => ({ events: null as string[] | null, renames: null as string[] | null, reads: null as string[] | null, readBytes: null as { path: string; n: number }[] | null, failDirFsync: false, failBodyFsync: false, failCloseSync: false, failRenameTo: null as string | null, failLockMkdirCode: null as string | null, failReapMkdirCode: null as string | null, failReadOnceCode: null as string | null, failCodelessRead: false, failReaddirCode: null as string | null, beforeTempOpen: null as ((path: string) => void) | null, afterLockMkdir: null as ((path: string) => void) | null, lockProbe: null as { op: 'rename' | 'unlink'; path: string; locked: boolean }[] | null }));
+const fsHook = vi.hoisted(() => ({ events: null as string[] | null, renames: null as string[] | null, reads: null as string[] | null, readBytes: null as { path: string; n: number }[] | null, failDirFsync: false, failBodyFsync: false, failCloseSync: false, failRenameTo: null as string | null, failLockMkdirCode: null as string | null, failReapMkdirCode: null as string | null, failReadOnceCode: null as string | null, failCodelessRead: false, failReaddirCode: null as string | null, beforeTempOpen: null as ((path: string) => void) | null, beforeOwnerOpen: null as ((path: string) => void) | null, afterLockMkdir: null as ((path: string) => void) | null, lockProbe: null as { op: 'rename' | 'unlink'; path: string; locked: boolean }[] | null }));
 const fdPaths = vi.hoisted(() => new Map<number, string>());
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
@@ -59,6 +59,11 @@ vi.mock('node:fs', async (importOriginal) => {
       if (fsHook.beforeTempOpen !== null && p.endsWith(`.${process.pid}.tmp`)) {
         const fn = fsHook.beforeTempOpen;
         fsHook.beforeTempOpen = null;
+        fn(p);
+      }
+      if (fsHook.beforeOwnerOpen !== null && (p.endsWith('.nb.lock/owner') || p.endsWith('.nb.lock\\owner'))) {
+        const fn = fsHook.beforeOwnerOpen;
+        fsHook.beforeOwnerOpen = null;
         fn(p);
       }
       const fd = actual.openSync(path, flags as never, mode as never);
@@ -174,6 +179,7 @@ import {
   noteRecovery,
   drainPendingRecovery,
   acquireLock,
+  tryAcquireLock,
   releaseLock,
   stealStale,
   preserveMode,
@@ -288,6 +294,7 @@ afterEach(() => {
   fsHook.afterLockMkdir = null;
   fsHook.failCloseSync = false;
   fsHook.beforeTempOpen = null;
+  fsHook.beforeOwnerOpen = null;
   fsHook.failReadOnceCode = null; // clear one-shot read fault injection (issue #300)
   fsHook.failCodelessRead = false; // clear codeless-throw fault injection (issue #332)
   fsHook.failReaddirCode = null; // clear readdir fault injection (issue #383)
@@ -2401,13 +2408,58 @@ describe('lock ownership (issue #331)', () => {
     fsHook.afterLockMkdir = (lockPath) => {
       symlinkSync(outside, join(lockPath, 'owner'));
     };
-    const h = await acquireLock(dir);
-    try {
-      expect(readFileSync(outside, 'utf-8')).toBe('original');
-      expect(lstatSync(join(lock(), 'owner')).isSymbolicLink()).toBe(true);
-    } finally {
-      releaseLock(h);
-    }
+    await expect(acquireLock(dir)).rejects.toMatchObject({ code: 'ELOOP' });
+    expect(readFileSync(outside, 'utf-8')).toBe('original');
+    expect(lstatSync(join(lock(), 'owner')).isSymbolicLink()).toBe(true);
+    // Cleanup so afterEach can remove dir cleanly.
+    rmSync(lock(), { recursive: true, force: true });
+  });
+
+  test('ownLock returns null on EEXIST from a competing owner file instead of stealing the lock (issue #674)', async () => {
+    process.env.NB_STALE_LOCK_MS = '300';
+    process.env.NB_LOCK_GRACE_MS = '50';
+    const otherToken = '99999.deadbeefdeadbeef';
+    // tryAcquireLock: competing owner appears before O_CREAT|O_EXCL -> returns null, lock untouched.
+    fsHook.beforeOwnerOpen = (ownerPath) => {
+      writeFileSync(ownerPath, otherToken, 'utf-8');
+    };
+    expect(tryAcquireLock(dir)).toBeNull();
+    expect(existsSync(lock())).toBe(true);
+    expect(readFileSync(join(lock(), 'owner'), 'utf-8')).toBe(otherToken);
+    // Clean up and verify acquireLock retries (times out while the competing lock stays fresh).
+    rmSync(lock(), { recursive: true, force: true });
+
+    fsHook.beforeOwnerOpen = (ownerPath) => {
+      writeFileSync(ownerPath, otherToken, 'utf-8');
+    };
+    const deadline = performance.now() + 80;
+    await expect(acquireLock(dir, { deadline })).rejects.toThrow(/notebook is locked/);
+    expect(existsSync(lock())).toBe(true);
+    expect(readFileSync(join(lock(), 'owner'), 'utf-8')).toBe(otherToken);
+    rmSync(lock(), { recursive: true, force: true });
+  });
+
+  test('ownLock fails fast on EISDIR and direct ELOOP without returning a token=null handle (issue #674)', async () => {
+    // Planted directory at owner -> EISDIR (via EEXIST + lstatSync).
+    fsHook.afterLockMkdir = (lockPath) => {
+      mkdirSync(join(lockPath, 'owner'));
+    };
+    await expect(acquireLock(dir)).rejects.toMatchObject({ code: 'EISDIR' });
+    expect(existsSync(lock())).toBe(true);
+    rmSync(lock(), { recursive: true, force: true });
+
+    // Direct ELOOP from openSync (e.g. platforms returning ELOOP for O_CREAT|O_EXCL|O_NOFOLLOW).
+    fsHook.beforeOwnerOpen = () => {
+      throw Object.assign(new Error('ELOOP: injected'), { code: 'ELOOP' });
+    };
+    expect(tryAcquireLock(dir)).toBeNull();
+    rmSync(lock(), { recursive: true, force: true });
+
+    fsHook.beforeOwnerOpen = () => {
+      throw Object.assign(new Error('ELOOP: injected'), { code: 'ELOOP' });
+    };
+    await expect(acquireLock(dir)).rejects.toMatchObject({ code: 'ELOOP' });
+    rmSync(lock(), { recursive: true, force: true });
   });
 
   test('releaseLock yields without removing lock when reap stays EEXIST across all retries (issue #653)', async () => {

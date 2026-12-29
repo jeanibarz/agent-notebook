@@ -1030,12 +1030,6 @@ export async function acquireLock(
   for (;;) {
     try {
       mkdirSync(lock); // atomic: succeeds only if it did not exist
-      const owned = ownLock(dir, lock, token);
-      // The lock dir was removed under us (a racing stealer): we do NOT hold
-      // the lock. Do not run fn or release anything — re-acquire.
-      if (owned === null) continue;
-      h = owned;
-      break;
     } catch (err) {
       // EEXIST is the ONLY code that means "the lock is genuinely held": the
       // `.nb.lock` dir already exists, so another nb process owns it and the
@@ -1066,7 +1060,24 @@ export async function acquireLock(
       }
       lockTestHook?.('spin', dir);
       await sleep(20);
+      continue;
     }
+    const owned = ownLock(dir, lock, token);
+    // The lock dir was removed under us (a racing stealer) or another holder
+    // already wrote `owner` (EEXIST): we do NOT hold the lock. Do not run fn
+    // or release anything — re-acquire, bounded by the same deadline.
+    if (owned === null) {
+      if (opts.deadline !== undefined && performance.now() > opts.deadline) {
+        throw opts.busy?.() ?? new Error(`notebook is locked (another nb process did not release ${lock} in time)`);
+      }
+      if (Date.now() > deadline) {
+        throw new Error(`notebook is locked (another nb process did not release within ${budgetMs}ms)`);
+      }
+      await sleep(20);
+      continue;
+    }
+    h = owned;
+    break;
   }
   try {
     // Reaping a crash-left temp is the second sign a prior nb died mid-write —
@@ -1090,9 +1101,10 @@ export async function acquireLock(
 function ownLock(dir: string, lock: string, token: string): Held | null {
   const entry = { lock, token: token as string | null };
   held.push(entry); // we now own this lock (the signal handler may reap it)
+  const ownerPath = join(lock, OWNER_FILE);
   let fd: number | undefined;
   try {
-    fd = openSync(join(lock, OWNER_FILE), fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW, 0o600);
+    fd = openSync(ownerPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW, 0o600);
     writeFileSync(fd, token, 'utf-8');
     const toClose = fd;
     fd = undefined;
@@ -1101,9 +1113,28 @@ function ownLock(dir: string, lock: string, token: string): Held | null {
     if (fd !== undefined) {
       try { closeSync(fd); } catch { /* do not mask */ }
     }
-    if ((werr as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      held.splice(held.indexOf(entry), 1);
+    const code = (werr as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'EEXIST') {
+      const i = held.indexOf(entry);
+      if (i >= 0) held.splice(i, 1);
+      if (code === 'EEXIST') {
+        // Distinguish a competing regular `owner` file (retry/return null) from a
+        // planted symlink or directory (fail fast instead of spinning to timeout).
+        let ost: ReturnType<typeof lstatSync> | undefined;
+        try { ost = lstatSync(ownerPath); } catch { /* vanished — retry */ }
+        if (ost?.isSymbolicLink()) {
+          throw errnoError('ELOOP', `ELOOP: refusing to follow symlink '${ownerPath}'`);
+        }
+        if (ost?.isDirectory()) {
+          throw errnoError('EISDIR', `EISDIR: illegal operation on a directory, open '${ownerPath}'`);
+        }
+      }
       return null;
+    }
+    if (code === 'ELOOP' || code === 'EISDIR') {
+      const i = held.indexOf(entry);
+      if (i >= 0) held.splice(i, 1);
+      throw werr;
     }
     entry.token = null; // cannot prove ownership; release falls back to unconditional
   }
@@ -1183,7 +1214,13 @@ export function tryAcquireLock(dir: string): LockHandle | null {
       if (attempt === 0 && stealIfStale(lock, staleLockMs())) continue;
       return null;
     }
-    return ownLock(dir, lock, token);
+    try {
+      return ownLock(dir, lock, token);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ELOOP' || code === 'EISDIR') return null;
+      throw err;
+    }
   }
   return null;
 }
