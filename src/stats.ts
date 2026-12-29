@@ -701,7 +701,7 @@ function diagnosticSignals(recent: UsageRow[], existingShelves: ReadonlySet<stri
     const totals = new Map<string, { shown: number; voted: number }>();
     for (const [k, v] of browsed) {
       if (!v.shown) continue;
-      const shelf = k.split('\u0000')[1];
+      const shelf = k.slice(k.lastIndexOf('\u0000') + 1);
       const t = totals.get(shelf) ?? { shown: 0, voted: 0 };
       t.shown++;
       if (v.voted) t.voted++;
@@ -709,7 +709,9 @@ function diagnosticSignals(recent: UsageRow[], existingShelves: ReadonlySet<stri
     }
     for (const [k, v] of browsed) {
       if (!v.shown || v.voted) continue;
-      const [session, shelf] = k.split('\u0000');
+      const sep = k.lastIndexOf('\u0000');
+      const session = k.slice(0, sep);
+      const shelf = k.slice(sep + 1);
       const t = totals.get(shelf)!;
       signals.push({
         kind: 'browse-without-use',
@@ -759,10 +761,11 @@ function diagnosticSignals(recent: UsageRow[], existingShelves: ReadonlySet<stri
       for (const pair of r.evicted.split(',')) {
         if (pair.startsWith('+')) continue; // `+<dropped>` overflow marker — count only, no per-entry score
         const [evictedId, scoreRaw] = pair.split(':');
-        if (!evictedId) continue;
+        if (!evictedId || !scoreRaw || scoreRaw.trim() === '') continue;
+        const score = Number(scoreRaw);
+        if (!Number.isFinite(score)) continue;
         const k = `${r.role}\u0000${evictedId}`;
         const ups = upvotes.get(k) ?? 0;
-        const score = Number(scoreRaw);
         if (!(score > 1) && !(ups > 0 && score >= 0)) continue;
         if (seen.has(k)) continue;
         seen.add(k);
@@ -878,7 +881,9 @@ function diagnosticSignals(recent: UsageRow[], existingShelves: ReadonlySet<stri
     }
     for (const [k, n] of perSessionShelf) {
       if (n <= burstN) continue;
-      const [session, shelf] = k.split('\u0000');
+      const sep = k.lastIndexOf('\u0000');
+      const session = k.slice(0, sep);
+      const shelf = k.slice(sep + 1);
       signals.push({
         kind: 'add-burst',
         role: shelf,
@@ -1077,7 +1082,7 @@ export function stats(
     if (r.errorClass === 'unknown_subcommand') continue;
     const t = rowTs(r);
     if (!Number.isFinite(t)) continue;
-    lastSeen.set(r.command, Math.max(lastSeen.get(r.command) ?? 0, t));
+    lastSeen.set(r.command, Math.max(lastSeen.get(r.command) ?? -Infinity, t));
   }
   // A hook that moved from `nb enabled` + `nb list` to `nb brief` / `nb retro`
   // (issue #538) stops logging the old commands: while either new command runs in
@@ -1318,8 +1323,10 @@ export function stats(
   for (const r of recentAll) {
     if (!r.recovered) continue;
     const [s, t] = r.recovered.split(':');
-    crashLockSteals += Number.parseInt(s ?? '', 10) || 0;
-    crashTempReaps += Number.parseInt(t ?? '', 10) || 0;
+    const steals = Number.parseInt(s ?? '', 10);
+    const reaps = Number.parseInt(t ?? '', 10);
+    crashLockSteals += steals > 0 ? steals : 0;
+    crashTempReaps += reaps > 0 ? reaps : 0;
   }
 
   // Window-coverage note (issue #406), from the scan done before the inventory.

@@ -800,7 +800,8 @@ export function appendUsage(
         trusted = false; // the sidecar described the old file
         retryAt = 0;
       } else {
-        retryAt = size + usageRingSlack() * rowBytes;
+        // Cap the per-row backoff step so one large multibyte row cannot stall rotation.
+        retryAt = size + usageRingSlack() * Math.min(rowBytes, RETRY_ROW_BYTES_CAP);
       }
     }
     if (size >= tooLarge) {
@@ -879,16 +880,19 @@ export interface ParseUsageOptions {
   maxBytes?: number;
 }
 
+/** Max per-row bytes counted toward rotation retry backoff (real rows average ~110 bytes). */
+const RETRY_ROW_BYTES_CAP = 256;
+
 /** The text of the last `maxBytes` of `fd`, dropping a first partial line when the read is cut. */
-function tailText(fd: number, maxBytes: number): string {
+function tailText(fd: number, maxBytes: number): { text: string; truncated: boolean } {
   const size = fstatSync(fd).size;
   const len = Math.min(size, Math.max(0, Math.floor(maxBytes)));
-  if (len === 0) return '';
+  if (len === 0) return { text: '', truncated: size > 0 };
   const start = size - len;
   const text = readRange(fd, start, len).toString('utf-8');
-  if (start === 0) return text;
+  if (start === 0) return { text, truncated: false };
   const nl = text.indexOf('\n');
-  return nl === -1 ? '' : text.slice(nl + 1);
+  return { text: nl === -1 ? '' : text.slice(nl + 1), truncated: true };
 }
 
 function openForRead(path: string): number | undefined {
@@ -914,22 +918,26 @@ export function parseUsage(dir: string, opts: ParseUsageOptions = {}): UsageRow[
   const prev = openForRead(usagePrevFile(dir));
   try {
     let liveText = '';
+    let liveTruncated = false;
     let prevText = '';
     let used = 0;
     if (live !== undefined) {
       try {
-        liveText = tailText(live, budget);
+        const tail = tailText(live, budget);
+        liveText = tail.text;
+        liveTruncated = tail.truncated;
         used = Buffer.byteLength(liveText);
       } catch {
         liveText = '';
+        liveTruncated = true;
       }
     }
     const liveRows = parseRows(liveText);
-    if (prev !== undefined && liveRows.length < ring && used < budget) {
+    if (prev !== undefined && !liveTruncated && liveRows.length < ring && used < budget) {
       try {
         const a = live === undefined ? null : fstatSync(live, { bigint: true });
         const b = fstatSync(prev, { bigint: true });
-        if (a === null || a.ino !== b.ino || a.dev !== b.dev) prevText = tailText(prev, budget - used);
+        if (a === null || a.ino !== b.ino || a.dev !== b.dev) prevText = tailText(prev, budget - used).text;
       } catch {
         prevText = '';
       }

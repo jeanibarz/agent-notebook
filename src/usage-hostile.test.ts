@@ -786,4 +786,48 @@ describe('the one-line notice (issue #576)', () => {
       else process.env.NB_MAX_CHARS = prevMax;
     }
   });
+
+  test('parseUsage does not splice .nb-usage.log.1 rows before a truncated live tail (issue #684)', () => {
+    const d = join(tmp, 'gap-splice');
+    mkdirSync(d);
+    const ts = new Date().toISOString();
+    writeFileSync(
+      `${LOG(d)}.1`,
+      `${ts}\tp\tadd\tok\t1ms\ts1\te1\taccepted\n${ts}\tp\tadd\tok\t1ms\ts1\te2\taccepted\n`,
+      'utf-8',
+    );
+    writeFileSync(
+      LOG(d),
+      `${ts}\tp\tadd\tok\t1ms\ts1\tdropped\taccepted\t\t\t\t${'x'.repeat(200)}\n${ts}\tp\tadd\tok\t1ms\ts1\tnew\taccepted\n`,
+      'utf-8',
+    );
+    const rows = parseUsage(d, { maxBytes: 300 });
+    expect(rows.flatMap((r) => r.entries)).toEqual(['new']);
+  });
+
+  test('one large multibyte row hitting a busy lock does not stall rotation via retryAt inflation (issue #684)', () => {
+    const prevRing = process.env.NB_USAGE_RING;
+    const prevMax = process.env.NB_MAX_CHARS;
+    process.env.NB_USAGE_RING = '100';
+    process.env.NB_MAX_CHARS = '2000';
+    try {
+      const d = join(tmp, 'retry-inflate');
+      mkdirSync(d);
+      for (let i = 0; i < 99; i++) {
+        expect(appendUsage(d, 'p', 'show', true, 1)).toBe('written');
+      }
+      mkdirSync(join(d, '.nb.lock'));
+      expect(appendUsage(d, 'p', 'add', true, 1, { note: '中'.repeat(2000) })).toBe('written');
+      rmSync(join(d, '.nb.lock'), { recursive: true, force: true });
+      for (let i = 0; i < 200; i++) {
+        expect(appendUsage(d, 'p', 'show', true, 1)).toBe('written');
+      }
+      expect(existsSync(`${LOG(d)}.1`)).toBe(true);
+    } finally {
+      if (prevRing === undefined) delete process.env.NB_USAGE_RING;
+      else process.env.NB_USAGE_RING = prevRing;
+      if (prevMax === undefined) delete process.env.NB_MAX_CHARS;
+      else process.env.NB_MAX_CHARS = prevMax;
+    }
+  });
 });

@@ -20,7 +20,7 @@
  * This module asks `git` through `enabled.ts` (the switch) and `project.ts` (the
  * project name, issue #540), never directly. It never writes stdout: `cli.ts` does.
  */
-import { mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import {
@@ -210,7 +210,7 @@ export function retro(opts: RetroOptions): RetroResult {
       if (!name.startsWith('.retro-') || name === ownName) continue;
       const p = join(opts.dir, name);
       try {
-        if (statSync(p).mtimeMs < cutoff) unlinkSync(p);
+        if (lstatSync(p).mtimeMs < cutoff) unlinkSync(p);
       } catch {
         // gone already, or not ours to remove
       }
