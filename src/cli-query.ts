@@ -59,14 +59,30 @@ export function handleSearch(call: QueryCall): CommandOutcome {
   // optional positional name prefix at args[2]. Parse flags from `flagArgs`
   // (the pre-`--` region) and re-append `operands`, so a query/prefix that is
   // literally `--any`/`--limit` after `--` stays a positional (issue #277).
-  const any = flagArgs.includes('--any');
-  const withoutAny = any ? flagArgs.filter((a) => a !== '--any') : flagArgs;
-  // Pull out `--limit N` BEFORE reading positionals, so its value token is
-  // never mistaken for the name prefix. Forgiving parse, identical to
-  // `list`: an unparseable value warns on stderr (stdout/JSON stays clean)
-  // and falls back to the default rather than rejecting.
-  const { values: searchFlags, rest } = extractSingleOptions(withoutAny, ['--limit'], cmd);
-  const limitRaw = searchFlags['--limit'];
+  // Parse `--any` and `--limit N` in a single left-to-right pass so a
+  // flag-shaped `--limit` value (e.g. `--limit --any`) is consumed as the
+  // value instead of stripped first as a boolean flag (issue #655).
+  let any = false;
+  let limitRaw: string | undefined;
+  let sawLimit = false;
+  const rest: string[] = [flagArgs[0]!];
+  for (let i = 1; i < flagArgs.length; i++) {
+    const tok = flagArgs[i]!;
+    if (tok === '--any') {
+      any = true;
+      continue;
+    }
+    if (tok === '--limit') {
+      if (sawLimit) {
+        throw new NbError('bad_args', `--limit given more than once for \`nb ${cmd}\` — pass it once`);
+      }
+      if (i + 1 >= flagArgs.length) throw new NbError('bad_args', '--limit needs a value');
+      sawLimit = true;
+      limitRaw = flagArgs[++i];
+      continue;
+    }
+    rest.push(tok);
+  }
   const searchArgs = rest.concat(operands);
   const { value: limit } = parseNonNegIntFlag(limitRaw, {
     json,
@@ -143,36 +159,43 @@ export function handleStats(call: QueryCall): CommandOutcome {
   const { dir, flagArgs, operands, json, setShelf } = call;
   // Flags come from the `--`-aware `flagArgs` (global `--json` already
   // stripped), so tokens after the terminator are never read as flags
-  // (issue #302). Post-`--` operands stay eligible as the shelf positional.
-  const rest = flagArgs.slice(1);
-  // Opt-in health gate (#129): with --exit-code, a window holding >=1
-  // anomaly exits non-zero (3 — distinct from 1=handled error /
-  // 2=unknown command) so `nb stats --exit-code >/dev/null || alert` is a
-  // drop-in cron/CI check. Without the flag the command always exits 0,
-  // exactly as before (no breaking change). `--exit-code` starts with
-  // `--`, so it is never mistaken for the shelf positional below, and it
-  // takes no value, so it never shifts the `--since` value index.
-  const wantExitCode = rest.includes('--exit-code');
-  const sinceIdx = rest.indexOf('--since');
-  if (sinceIdx >= 0 && rest.indexOf('--since', sinceIdx + 1) >= 0) {
-    throw new NbError('bad_args', '--since given more than once for `nb stats` — pass it once');
+  // (issue #302). Parse `--since` and `--exit-code` in one left-to-right pass
+  // so `--since --exit-code` and `--since --since` consume the following token
+  // as `--since`'s value (issue #655) while preserving bare trailing `--since`.
+  const preTerm = flagArgs.slice(1);
+  let wantExitCode = false;
+  let sawSince = false;
+  let sinceVal: string | undefined;
+  const positional: string[] = [];
+  for (let i = 0; i < preTerm.length; i++) {
+    const tok = preTerm[i]!;
+    if (tok === '--exit-code') {
+      wantExitCode = true;
+      continue;
+    }
+    if (tok === '--since') {
+      if (sawSince) {
+        throw new NbError('bad_args', '--since given more than once for `nb stats` — pass it once');
+      }
+      sawSince = true;
+      sinceVal = i + 1 < preTerm.length ? preTerm[++i] : undefined;
+      continue;
+    }
+    if (!tok.startsWith('--')) positional.push(tok);
   }
-  const sinceVal = sinceIdx >= 0 ? rest[sinceIdx + 1] : undefined;
   // Share `nb add`'s refusal to silently mislead: a mistyped --since
   // otherwise falls back to 7d while the user believes they filtered.
   // Warn (naming the accepted format and window used), then proceed with
   // the default rather than reject — the least-surprising, forgiving path.
-  if (sinceIdx >= 0 && !isValidWindow(sinceVal)) {
+  if (sawSince && !isValidWindow(sinceVal)) {
     warnDefaultedFlag(
       json,
       `nb stats: unrecognized --since '${sinceVal ?? ''}' (use Nd/Nh/Nm); showing 7d\n`,
       { command: 'stats', flag: '--since', value: sinceVal ?? '', usedDefault: '7d' },
     );
   }
-  const windowMs = sinceIdx >= 0 ? parseWindowMs(sinceVal) : undefined;
-  const maybeShelf =
-    rest.find((a, i) => !a.startsWith('--') && (sinceIdx < 0 || i !== sinceIdx + 1)) ??
-    operands.find((a) => !a.startsWith('--'));
+  const windowMs = sawSince ? parseWindowMs(sinceVal) : undefined;
+  const maybeShelf = positional[0] ?? operands.find((a) => !a.startsWith('--'));
   setShelf(maybeShelf ?? '-');
   // Compute the report once: both the --json dump and the human render
   // consume it, and the --exit-code gate reads its anomaly count.
@@ -237,28 +260,31 @@ export function handleDoctor(call: QueryCall): CommandOutcome {
 }
 
 export function handlePath(call: QueryCall): CommandOutcome {
-  const { dir, args, json, setShelf } = call;
+  const { dir, flagArgs, operands, json, setShelf } = call;
   // Read-only on notebook state (like `show`/`stats`, it still appends one
   // usage row via the shared `finally`): expose the file layout the
   // plain-text promise relies on, so nobody has to hard-code
   // `$NB_DIR | ~/.agent-notebook/notebooks/<shelf>.md`. Output is a BARE path
   // (no decoration) so it pipes into `cat`/`$(...)`.
   //
-  // Read from `args` (the `--json` flag already stripped upstream), NOT the
-  // raw `argv` — otherwise `nb path --json` is silently taken as a shelf
-  // *named* `--json` and prints `<dir>/--json.md` (issue #185).
-  const maybeShelf = args[1];
+  // Check `--usage` only in `flagArgs` (pre-`--`), never in post-`--`
+  // operands, so `nb path -- --usage` is validated as a shelf name and
+  // combining `--usage` with a shelf operand is rejected (issue #655).
+  const preTerm = flagArgs.slice(1);
+  const wantUsage = preTerm.includes('--usage');
+  const maybeShelf = preTerm.filter((a) => a !== '--usage').concat(operands)[0];
+  if (wantUsage && maybeShelf !== undefined) {
+    throw new NbError('bad_args', `unexpected argument "${maybeShelf}" with \`nb path --usage\``);
+  }
   // The resolved FILE this invocation points at, or null when it resolves to
   // the notebooks dir itself (the no-shelf case). `dir` is always the
   // notebooks dir; `shelfName` is the shelf, or null when none.
   let file: string | null = null;
   let shelfName: string | null = null;
-  if (maybeShelf === '--usage') {
+  if (wantUsage) {
     // `--usage` resolves the internal usage-log path (issue #169) so a
     // supervisor can tail/rotate/back-up it without hard-coding
-    // `.nb-usage.log`. A `--`-prefixed flag can never be a shelf name
-    // (assertSafeShelf rejects it), so it can't collide with the branch
-    // below. Still a bare path (no decoration), so it pipes into tail/$(...).
+    // `.nb-usage.log`. Still a bare path (no decoration), so it pipes into tail/$(...).
     file = usageFile(dir);
   } else if (maybeShelf == null || maybeShelf === '') {
     // No shelf — resolves to the notebooks dir itself (file stays null).

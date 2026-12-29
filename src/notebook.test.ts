@@ -17,7 +17,7 @@ const CLI = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 // throws. Everything delegates to the real fs; when `events` is null and
 // `failDirFsync` is false (the default, reset in afterEach) behavior is identical
 // to the unwrapped module, so every other test is unaffected.
-const fsHook = vi.hoisted(() => ({ events: null as string[] | null, renames: null as string[] | null, reads: null as string[] | null, readBytes: null as { path: string; n: number }[] | null, failDirFsync: false, failBodyFsync: false, failCloseSync: false, failRenameTo: null as string | null, failLockMkdirCode: null as string | null, failReapMkdirCode: null as string | null, failReadOnceCode: null as string | null, failCodelessRead: false, failReaddirCode: null as string | null, beforeTempOpen: null as ((path: string) => void) | null, lockProbe: null as { op: 'rename' | 'unlink'; path: string; locked: boolean }[] | null }));
+const fsHook = vi.hoisted(() => ({ events: null as string[] | null, renames: null as string[] | null, reads: null as string[] | null, readBytes: null as { path: string; n: number }[] | null, failDirFsync: false, failBodyFsync: false, failCloseSync: false, failRenameTo: null as string | null, failLockMkdirCode: null as string | null, failReapMkdirCode: null as string | null, failReadOnceCode: null as string | null, failCodelessRead: false, failReaddirCode: null as string | null, beforeTempOpen: null as ((path: string) => void) | null, afterLockMkdir: null as ((path: string) => void) | null, lockProbe: null as { op: 'rename' | 'unlink'; path: string; locked: boolean }[] | null }));
 const fdPaths = vi.hoisted(() => new Map<number, string>());
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
@@ -136,7 +136,13 @@ vi.mock('node:fs', async (importOriginal) => {
         err.code = fsHook.failReapMkdirCode;
         throw err;
       }
-      return actual.mkdirSync(path, opts as never);
+      const res = actual.mkdirSync(path, opts as never);
+      if (fsHook.afterLockMkdir !== null && String(path).endsWith('.nb.lock')) {
+        const fn = fsHook.afterLockMkdir;
+        fsHook.afterLockMkdir = null;
+        fn(String(path));
+      }
+      return res;
     }) as typeof actual.mkdirSync,
   };
 });
@@ -157,6 +163,7 @@ import {
   listRoles,
   listShelves,
   maxChars,
+  MAX_CHARS,
   maxLines,
   merge,
   move,
@@ -166,6 +173,8 @@ import {
   notebookExists,
   noteRecovery,
   drainPendingRecovery,
+  acquireLock,
+  releaseLock,
   stealStale,
   preserveMode,
   readShelfFile,
@@ -180,7 +189,9 @@ import {
   stripControlChars,
   search,
   setDescription,
+  setCallMaxChars,
   setMetaValue,
+  resolveIntTunableStatus,
   showJson,
   showJsonMany,
   staleCandidates,
@@ -274,6 +285,7 @@ afterEach(() => {
   fsHook.reads = null; // leave the shared read hook off for tests that don't opt in
   fsHook.failLockMkdirCode = null; // clear lock-mkdir fault injection (issue #263) so it can never leak into another test
   fsHook.failReapMkdirCode = null;
+  fsHook.afterLockMkdir = null;
   fsHook.failCloseSync = false;
   fsHook.beforeTempOpen = null;
   fsHook.failReadOnceCode = null; // clear one-shot read fault injection (issue #300)
@@ -2335,6 +2347,91 @@ describe('lock ownership (issue #331)', () => {
     expect(stealStale(lock(), null, 10_000)).toBe(false);
     expect(lstatSync(lock()).isSymbolicLink()).toBe(true);
     expect(existsSync(target)).toBe(true);
+  });
+
+  test('owner symlink, oversized owner, and FIFO owner are refused without following or blocking (issue #653)', (ctx) => {
+    if (process.platform === 'win32') ctx.skip();
+    const aged = Date.now() / 1000 - 20;
+    const outside = join(dir, 'outside-secret');
+    writeFileSync(outside, 'fake-owner-secret', 'utf-8');
+    utimesSync(outside, aged, aged);
+
+    mkdirSync(lock());
+    symlinkSync(outside, join(lock(), 'owner'));
+    utimesSync(lock(), aged, aged);
+    expect(stealStale(lock(), 'fake-owner-secret', 1000)).toBe(false);
+    expect(existsSync(lock())).toBe(true);
+    expect(readFileSync(outside, 'utf-8')).toBe('fake-owner-secret');
+
+    // Oversized owner (>128 bytes) is ignored rather than read in full.
+    rmSync(join(lock(), 'owner'));
+    const longToken = 'a'.repeat(129);
+    writeFileSync(join(lock(), 'owner'), longToken, 'utf-8');
+    utimesSync(join(lock(), 'owner'), aged, aged);
+    expect(stealStale(lock(), longToken, 1000)).toBe(false);
+    expect(existsSync(lock())).toBe(true);
+
+    // FIFO owner does not block readOwner.
+    rmSync(join(lock(), 'owner'));
+    if (spawnSync('mkfifo', [join(lock(), 'owner')]).status === 0) {
+      expect(stealStale(lock(), 'anything', 1000)).toBe(false);
+      expect(existsSync(lock())).toBe(true);
+    }
+  });
+
+  test('symlinked reap dir is never removed or followed by stealStale (issue #653)', (ctx) => {
+    if (process.platform === 'win32') ctx.skip();
+    const aged = Date.now() / 1000 - 20;
+    const outsideDir = join(dir, 'outside-dir');
+    mkdirSync(outsideDir);
+    utimesSync(outsideDir, aged, aged);
+    mkdirSync(lock());
+    writeFileSync(join(lock(), 'owner'), 'dead.token', 'utf-8');
+    utimesSync(join(lock(), 'owner'), aged, aged);
+    symlinkSync(outsideDir, join(lock(), 'reap'), 'dir');
+    expect(stealStale(lock(), 'dead.token', 1000)).toBe(false);
+    expect(existsSync(outsideDir)).toBe(true);
+    expect(lstatSync(join(lock(), 'reap')).isSymbolicLink()).toBe(true);
+  });
+
+  test('ownLock uses O_CREAT|O_EXCL|O_NOFOLLOW so a planted owner symlink is never overwritten (issue #653)', async (ctx) => {
+    if (process.platform === 'win32') ctx.skip();
+    const outside = join(dir, 'victim-file');
+    writeFileSync(outside, 'original', 'utf-8');
+    fsHook.afterLockMkdir = (lockPath) => {
+      symlinkSync(outside, join(lockPath, 'owner'));
+    };
+    const h = await acquireLock(dir);
+    try {
+      expect(readFileSync(outside, 'utf-8')).toBe('original');
+      expect(lstatSync(join(lock(), 'owner')).isSymbolicLink()).toBe(true);
+    } finally {
+      releaseLock(h);
+    }
+  });
+
+  test('releaseLock yields without removing lock when reap stays EEXIST across all retries (issue #653)', async () => {
+    const h = await acquireLock(dir);
+    mkdirSync(join(lock(), 'reap'));
+    releaseLock(h);
+    expect(existsSync(lock())).toBe(true);
+    expect(existsSync(join(lock(), 'reap'))).toBe(true);
+    expect(existsSync(join(lock(), 'owner'))).toBe(true);
+    // Cleanup so afterEach can remove dir cleanly.
+    rmSync(lock(), { recursive: true, force: true });
+  });
+
+  test('removeLockDir preserves owner when an unexpected entry sits in .nb.lock (issue #653)', () => {
+    const aged = Date.now() / 1000 - 20;
+    mkdirSync(lock());
+    writeFileSync(join(lock(), 'owner'), 'dead.token', 'utf-8');
+    writeFileSync(join(lock(), 'stray'), 'keep me', 'utf-8');
+    utimesSync(join(lock(), 'owner'), aged, aged);
+    utimesSync(lock(), aged, aged);
+    expect(stealStale(lock(), 'dead.token', 1000)).toBe(false);
+    expect(existsSync(join(lock(), 'owner'))).toBe(true);
+    expect(existsSync(join(lock(), 'stray'))).toBe(true);
+    expect(existsSync(join(lock(), 'reap'))).toBe(false);
   });
 });
 
@@ -7091,5 +7188,65 @@ describe('rewrites preserve the file mode (issue #459)', () => {
     for (let i = 0; i < 400; i++) logUsage(dir, 'p', 'show', true, 1);
     expect(parseUsage(dir).length).toBeLessThanOrEqual(120); // it did compact
     expect(modeOf('.nb-usage.log')).toBe(0o600);
+  });
+});
+
+describe('empty or whitespace-only selector rejected (issue #646)', () => {
+  test.each(['', '   ', '\t'])('selectIndex refuses %j across vote, voteMany, remove, split, merge, and move', async (sel) => {
+    await addEntry(dir, 's', 'critical production secret rule');
+    await expect(vote(dir, 's', sel, 1)).rejects.toMatchObject({ errorClass: 'bad_args' });
+    await expect(remove(dir, 's', sel)).rejects.toMatchObject({ errorClass: 'bad_args' });
+    await expect(split(dir, 's', sel, 'part a', 'part b')).rejects.toMatchObject({ errorClass: 'bad_args' });
+    await expect(move(dir, 's', 'other', sel)).rejects.toMatchObject({ errorClass: 'bad_args' });
+    await expect(merge(dir, 's', sel, 'critical', 'merged')).rejects.toMatchObject({ errorClass: 'bad_args' });
+    const many = await voteMany(dir, 's', [sel], 1);
+    expect(many).toHaveLength(1);
+    expect(many[0].error).toMatch(/empty selector/);
+    expect(readEntries(dir, 's')).toEqual([{ score: 1, text: 'critical production secret rule' }]);
+    expect(existsSync(join(dir, 's.md'))).toBe(true);
+    expect(existsSync(join(dir, 'other.md'))).toBe(false);
+  });
+});
+
+describe('search dedup, META_RE line separators, duplicate metadata collapse, and setCallMaxChars clamping (issue #654)', () => {
+  test('search deduplicates repeated query terms preserving order so --any ranks by distinct matches', async () => {
+    await addEntry(dir, 's-alpha', 'alpha only lesson');
+    await addEntry(dir, 's-beta', 'beta gamma lesson');
+    const r = search(dir, 'alpha alpha beta gamma', { any: true });
+    expect(r.terms).toEqual(['alpha', 'beta', 'gamma']);
+    expect(r.groups.map((g) => g.shelf)).toEqual(['s-beta', 's-alpha']);
+    expect(r.groups[0].hits[0].matched).toBe(2);
+    expect(r.groups[1].hits[0].matched).toBe(1);
+  });
+
+  test.each(['\u2028', '\u2029', '\r'])('readShelf keeps # desc: containing %j in metaLines', (sep) => {
+    writeFileSync(join(dir, 'u.md'), `# desc: open when${sep}testing\n+1\treal lesson\n`, 'utf-8');
+    const shelf = readShelf(dir, 'u');
+    expect(shelf.metaLines).toEqual([`# desc: open when${sep}testing`]);
+    expect(shelf.entries).toEqual([{ score: 1, text: 'real lesson' }]);
+  });
+
+  test('setMetaValue and setDescription collapse duplicate leading # desc: lines to one', async () => {
+    expect(setMetaValue(['# desc: first', '# owner: jean', '# desc: second'], 'desc', 'updated')).toEqual([
+      '# desc: updated',
+      '# owner: jean',
+    ]);
+    expect(setMetaValue(['# desc: first', '# desc: second'], 'desc', '')).toEqual([]);
+    writeFileSync(join(dir, 'dupdesc.md'), '# desc: first\n# desc: second\n+1\thello\n', 'utf-8');
+    await setDescription(dir, 'dupdesc', 'updated');
+    expect(readFileSync(join(dir, 'dupdesc.md'), 'utf-8')).toBe('# desc: updated\n+1\thello\n');
+  });
+
+  test('setCallMaxChars clamps large finite integers to MAX_SAFE_INTEGER instead of ignoring them', () => {
+    try {
+      setCallMaxChars(1e25);
+      expect(resolveIntTunableStatus(MAX_CHARS)).toMatchObject({ value: MAX_CHARS.hi, status: 'clamped', fromFile: true });
+      setCallMaxChars(-1e25);
+      expect(resolveIntTunableStatus(MAX_CHARS)).toMatchObject({ value: MAX_CHARS.lo, status: 'clamped', fromFile: true });
+      setCallMaxChars(12.5);
+      expect(resolveIntTunableStatus(MAX_CHARS)).toMatchObject({ value: MAX_CHARS.dflt, status: 'ignored', fromFile: true });
+    } finally {
+      setCallMaxChars(undefined);
+    }
   });
 });

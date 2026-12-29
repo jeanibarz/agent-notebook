@@ -19,7 +19,8 @@
 // Everything here is plain fs over one small file under a mkdir spinlock, so
 // a call is a millisecond and offline.
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, readSync, writeFileSync, renameSync, rmdirSync, unlinkSync, statSync, lstatSync, openSync, fstatSync, fsyncSync, closeSync, fchmodSync, chmodSync, constants as fsConstants } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readSync, writeFileSync, renameSync, rmdirSync, unlinkSync, lstatSync, openSync, fstatSync, fsyncSync, closeSync, fchmodSync, chmodSync, constants as fsConstants } from 'node:fs';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -75,9 +76,50 @@ export function resolveIntTunable(t: IntTunable): number {
  * child processes or into a later in-process call. Internal: not exported from
  * `index.ts`; library callers keep using `NB_MAX_CHARS`.
  */
+interface CallContext {
+  maxChars: number | undefined;
+  noCreateDir: string | undefined;
+  lockCheck: ((dir: string) => void) | undefined;
+}
+
+const callStore = new AsyncLocalStorage<CallContext>();
+
+/**
+ * Run a CLI invocation with isolated call-scoped overrides (`maxChars`,
+ * `noCreateDir`, `lockCheck`) so concurrent in-process `runNbCli` calls never
+ * clobber each other across awaits (issue #655). Internal: not on the root.
+ */
+export function withCallContext<T>(fn: () => T): T {
+  return callStore.run({ maxChars: undefined, noCreateDir: undefined, lockCheck: undefined }, fn);
+}
+
+function activeCallMaxChars(): number | undefined {
+  const ctx = callStore.getStore();
+  return ctx !== undefined ? ctx.maxChars : callMaxChars;
+}
+function activeCallNoCreateDir(): string | undefined {
+  const ctx = callStore.getStore();
+  return ctx !== undefined ? ctx.noCreateDir : callNoCreateDir;
+}
+function activeCallLockCheck(): ((dir: string) => void) | undefined {
+  const ctx = callStore.getStore();
+  return ctx !== undefined ? ctx.lockCheck : callLockCheck;
+}
+
+function normalizeCallMaxChars(n: number | undefined): number | undefined {
+  if (n === undefined) return undefined;
+  if (Number.isFinite(n) && Number.isInteger(n)) {
+    return Math.min(Number.MAX_SAFE_INTEGER, Math.max(-Number.MAX_SAFE_INTEGER, n));
+  }
+  return n;
+}
+
 let callMaxChars: number | undefined;
 export function setCallMaxChars(n: number | undefined): void {
-  callMaxChars = n;
+  const norm = normalizeCallMaxChars(n);
+  const ctx = callStore.getStore();
+  if (ctx !== undefined) ctx.maxChars = norm;
+  else callMaxChars = norm;
 }
 
 /**
@@ -99,10 +141,14 @@ let callNoCreateDir: string | undefined;
  */
 let callLockCheck: ((dir: string) => void) | undefined;
 export function setCallLockCheck(fn: ((dir: string) => void) | undefined): void {
-  callLockCheck = fn;
+  const ctx = callStore.getStore();
+  if (ctx !== undefined) ctx.lockCheck = fn;
+  else callLockCheck = fn;
 }
 export function setCallNoCreateDir(dir: string | undefined): void {
-  callNoCreateDir = dir;
+  const ctx = callStore.getStore();
+  if (ctx !== undefined) ctx.noCreateDir = dir;
+  else callNoCreateDir = dir;
 }
 
 /**
@@ -132,8 +178,9 @@ function movedBack(dir: string): NbError {
 
 /** `resolveIntTunable` plus how the value was resolved; `fromFile` marks the `.nb.json` override (which wins over the environment). */
 export function resolveIntTunableStatus(t: IntTunable): ResolvedInt & { fromFile: boolean; fileRaw?: string } {
-  if (t === MAX_CHARS && callMaxChars !== undefined) {
-    return { ...resolveIntEnv(String(callMaxChars), t.dflt, t.lo, t.hi), fromFile: true, fileRaw: String(callMaxChars) };
+  const override = activeCallMaxChars();
+  if (t === MAX_CHARS && override !== undefined) {
+    return { ...resolveIntEnv(String(override), t.dflt, t.lo, t.hi), fromFile: true, fileRaw: String(override) };
   }
   return { ...resolveIntEnv(process.env[t.env], t.dflt, t.lo, t.hi), fromFile: false };
 }
@@ -682,7 +729,7 @@ function trigrams(s: string): Set<string> {
  * is a bare score-0 lesson with no `#`), so a `#`-leading `key:` line is
  * unambiguous and backward-compatible — existing notebooks have no `#` lines.
  */
-const META_RE = /^#\s*([a-z][a-z0-9_-]*):\s?(.*)$/;
+const META_RE = /^#\s*([a-z][a-z0-9_-]*):\s?([^\n]*)$/;
 
 /** True when `line` is a notebook metadata line (`# key: value`). */
 export function isMetaLine(line: string): boolean {
@@ -725,8 +772,11 @@ export function setMetaValue(lines: string[], key: string, value: string): strin
   for (const line of lines) {
     const m = META_RE.exec(line);
     if (m && m[1] === key) {
-      seen = true;
-      if (value !== '') out.push(`# ${key}: ${value}`); // empty value → drop (clear)
+      if (!seen) {
+        seen = true;
+        if (value !== '') out.push(`# ${key}: ${value}`); // empty value → drop (clear)
+      }
+      // Subsequent duplicate lines for the same key are dropped.
     } else {
       out.push(line);
     }
@@ -759,18 +809,45 @@ const held: { lock: string; token: string | null }[] = [];
 
 const OWNER_FILE = 'owner';
 const REAP_DIR = 'reap';
+const OWNER_MAX_BYTES = 128;
 
-/** The owner token recorded in a lock dir, or null if none (legacy/crash-before-write/vanished). */
+/**
+ * The owner token recorded in a lock dir, or null if none (legacy/crash-before-write/vanished).
+ * Never follows symlinks, never blocks on a FIFO, and bounds reads to OWNER_MAX_BYTES.
+ */
 function readOwner(lock: string): string | null {
+  const file = join(lock, OWNER_FILE);
+  let fd: number | undefined;
   try {
-    return readFileSync(join(lock, OWNER_FILE), 'utf-8').trim() || null;
+    const st = lstatSync(file);
+    if (!st.isFile() || st.size > OWNER_MAX_BYTES) return null;
+    fd = openSync(file, fsConstants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    const fst = fstatSync(fd);
+    if (!fst.isFile() || fst.size > OWNER_MAX_BYTES) return null;
+    if (O_NOFOLLOW === 0) {
+      const again = lstatSync(file);
+      if (again.isSymbolicLink() || !again.isFile()) return null;
+    }
+    const buf = Buffer.alloc(OWNER_MAX_BYTES + 1);
+    const n = readSync(fd, buf, 0, buf.length, 0);
+    if (n > OWNER_MAX_BYTES) return null;
+    return buf.toString('utf8', 0, n).trim() || null;
   } catch {
     return null;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* best-effort close on read-only fd */ }
+    }
   }
 }
 
-/** Empty and remove a lock dir. Throws if the dir is already gone. */
+/** Empty and remove a lock dir. Throws if already gone or if unexpected entries exist (before unlinking owner). */
 function removeLockDir(lock: string): void {
+  for (const name of readdirSync(lock)) {
+    if (name !== OWNER_FILE && name !== REAP_DIR) {
+      throw errnoError('ENOTEMPTY', `ENOTEMPTY: unexpected entry '${name}' in lock directory '${lock}'`);
+    }
+  }
   try { unlinkSync(join(lock, OWNER_FILE)); } catch { /* legacy lock has none */ }
   try { rmdirSync(join(lock, REAP_DIR)); } catch { /* no stealer mid-flight */ }
   rmdirSync(lock);
@@ -792,22 +869,31 @@ function releaseOwned(lock: string, token: string | null): void {
   }
   const reap = join(lock, REAP_DIR);
   let haveMutex = false;
+  let reapBusy = false;
   // A stealer holds `reap` only for microseconds, so retry briefly rather than
   // leak a live lock when it backs off (it leaves the lock for us to release).
   for (let i = 0; i < 20 && !haveMutex; i++) {
     try {
       mkdirSync(reap);
       haveMutex = true;
+      reapBusy = false;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       // ENOENT: lock already gone. Anything but EEXIST (ENOSPC/EDQUOT/EACCES…)
       // means `reap` cannot be created at all: release without the mutex rather
       // than strand the lock (as the pre-#331 unconditional rmdir would not).
       if (code === 'ENOENT') return;
-      if (code !== 'EEXIST') break;
+      if (code !== 'EEXIST') {
+        reapBusy = false;
+        break;
+      }
+      reapBusy = true;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
     }
   }
+  // If `reap` stayed EEXIST across every retry, a stealer is still active: do not
+  // delete `reap` or `lock` out from under it (stale `reap` recovery handles crashes).
+  if (!haveMutex && reapBusy) return;
   try {
     if (readOwner(lock) !== token) {
       if (haveMutex) { try { rmdirSync(reap); } catch { /* gone */ } }
@@ -928,7 +1014,8 @@ export async function acquireLock(
   // #548, #551): only `nb place own` may. There is no `existsSync` first: the
   // `mkdir` of the lock below is the existence check, and its ENOENT is the
   // refusal, so no check-then-create window is left. Library callers keep `mkdir -p`.
-  const noCreate = opts.noCreate === true || (callNoCreateDir !== undefined && dir === callNoCreateDir);
+  const noCreateDir = activeCallNoCreateDir();
+  const noCreate = opts.noCreate === true || (noCreateDir !== undefined && dir === noCreateDir);
   if (!noCreate) mkdirSync(dir, { recursive: true });
   const lock = join(dir, '.nb.lock');
   const staleMs = staleLockMs();
@@ -986,7 +1073,7 @@ export async function acquireLock(
     // tally the count so recovery is observable (issue #309). reapLeftoverTemps
     // reports how many it removed; noteRecovery ignores a zero.
     noteRecovery('temp-reap', reapLeftoverTemps(dir));
-    callLockCheck?.(dir);
+    activeCallLockCheck()?.(dir);
   } catch (e) {
     releaseLock(h);
     throw e;
@@ -1003,9 +1090,17 @@ export async function acquireLock(
 function ownLock(dir: string, lock: string, token: string): Held | null {
   const entry = { lock, token: token as string | null };
   held.push(entry); // we now own this lock (the signal handler may reap it)
+  let fd: number | undefined;
   try {
-    writeFileSync(join(lock, OWNER_FILE), token, 'utf-8');
+    fd = openSync(join(lock, OWNER_FILE), fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW, 0o600);
+    writeFileSync(fd, token, 'utf-8');
+    const toClose = fd;
+    fd = undefined;
+    closeSync(toClose);
   } catch (werr) {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* do not mask */ }
+    }
     if ((werr as NodeJS.ErrnoException)?.code === 'ENOENT') {
       held.splice(held.indexOf(entry), 1);
       return null;
@@ -1148,7 +1243,8 @@ export function stealStale(
     // Another stealer/releaser is mid-flight — unless it died holding `reap`,
     // which would wedge the lock forever. An aged `reap` is crash debris: clear it.
     try {
-      if (Date.now() - statSync(reap).mtimeMs > staleMs) rmdirSync(reap);
+      const rst = lstatSync(reap);
+      if (rst.isDirectory() && Date.now() - rst.mtimeMs > staleMs) rmdirSync(reap);
     } catch { /* gone or raced — retry */ }
     return false;
   }
@@ -1172,7 +1268,8 @@ export function stealStale(
     let stale: boolean;
     if (observed !== null) {
       try {
-        stale = Date.now() - statSync(join(lock, OWNER_FILE)).mtimeMs > staleMs;
+        const ost = lstatSync(join(lock, OWNER_FILE));
+        stale = ost.isFile() && Date.now() - ost.mtimeMs > staleMs;
       } catch {
         stale = false;
       }
@@ -1852,6 +1949,9 @@ function listHint(items: Entry[], cap = 10): string {
  */
 function selectIndex(entries: Entry[], selector: string, ids?: readonly string[]): number {
   const sel = selector.trim();
+  if (sel === '') {
+    throw new NbError('bad_args', `empty selector — pick an entry by its id:\n${listHint(entries)}`);
+  }
   // 1) stable id — use only when it UNIQUELY identifies one entry.
   if (/^[0-9a-f]+$/i.test(sel)) {
     const low = sel.toLowerCase();
@@ -2782,7 +2882,7 @@ export interface SearchResult {
  * by shelf name — all deterministic.
  */
 export function search(dir: string, query: string, opts: SearchOptions = {}): SearchResult {
-  const terms = query.toLowerCase().split(/\s+/).filter((t) => t !== '');
+  const terms = [...new Set(query.toLowerCase().split(/\s+/).filter((t) => t !== ''))];
   if (terms.length === 0) return { terms: [], groups: [], total: 0, surfacedIds: [], skipped: [], conflicts: [] };
   const prefix = opts.prefix ?? '';
   const needAll = !opts.any;

@@ -47,7 +47,7 @@ export const layoutPath = (projectsDir: string): string => join(projectsDir, '.l
  * in it is read, and no output of nb changes.
  */
 export function readLayout(projectsDir: string, uid: number | null = typeof process.getuid === 'function' ? process.getuid() : null): LayoutRead {
-  if (!isOwnRealDir(projectsDir)) return { state: 'none' };
+  if (!isOwnRealDir(dirname(projectsDir)) || !isOwnRealDir(projectsDir)) return { state: 'none' };
   const file = layoutPath(projectsDir);
   let st;
   try {
@@ -83,16 +83,20 @@ export function readLayout(projectsDir: string, uid: number | null = typeof proc
   }
 }
 
-/** Make `projects/` (mode 0700) and check it is a real folder of this user. Throws one plain sentence. */
+const notOwnDir = (p: string): Error =>
+  new Error(`${p} is not a plain folder of yours (a link, a file, or another user's folder), so nb does not write in it.`);
+
+/** Make `projects/` (mode 0700) and check it and its parent are real folders of this user. Throws one plain sentence. */
 export function ensureProjectsDir(projectsDir: string): void {
+  const parent = dirname(projectsDir);
+  if (exists(parent) && !isOwnRealDir(parent)) throw notOwnDir(parent);
   try {
     mkdirSync(projectsDir, { recursive: true, mode: 0o700 });
   } catch (e) {
     throw new Error(`could not make the folder ${projectsDir} (${(e as NodeJS.ErrnoException).code ?? 'error'}).`);
   }
-  if (!isOwnRealDir(projectsDir)) {
-    throw new Error(`${projectsDir} is not a plain folder of yours (a link, a file, or another user's folder), so nb does not write in it.`);
-  }
+  if (!isOwnRealDir(parent)) throw notOwnDir(parent);
+  if (!isOwnRealDir(projectsDir)) throw notOwnDir(projectsDir);
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
@@ -253,13 +257,15 @@ function readSmall(file: string, max: number): { state: 'none' } | { state: 'bad
  * of the two sentences: `unreadable`. Never throws.
  */
 export function readFirstStart(projectsDir: string): FirstStartRead {
-  try {
-    lstatSync(projectsDir);
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException).code;
-    return code === 'ENOENT' || code === 'ENOTDIR' ? { state: 'none' } : { state: 'unreadable' };
+  for (const dir of [dirname(projectsDir), projectsDir]) {
+    try {
+      lstatSync(dir);
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      return code === 'ENOENT' || code === 'ENOTDIR' ? { state: 'none' } : { state: 'unreadable' };
+    }
+    if (!isOwnRealDir(dir)) return { state: 'unreadable' };
   }
-  if (!isOwnRealDir(projectsDir)) return { state: 'unreadable' };
   const r = readSmall(firstStartPath(projectsDir), FIRST_START_MAX_BYTES);
   if (r.state !== 'ok') return r.state === 'none' ? { state: 'none' } : { state: 'unreadable' };
   return parseFirstStart(r.text) ?? { state: 'unreadable' };

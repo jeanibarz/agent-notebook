@@ -28,7 +28,7 @@
  */
 import { lstatSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { notebooksDir } from './notebook.js';
 import { cleanProjectName, resolveProject, type ProjectState } from './project.js';
 
@@ -97,25 +97,38 @@ function currentUid(): number | null {
   return typeof process.getuid === 'function' ? process.getuid() : null;
 }
 
+function checkOwnRealDir(p: string, uid: number | null): string | null {
+  let st;
+  try {
+    st = lstatSync(p);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : (code ?? 'error');
+  }
+  if (st.isSymbolicLink()) return 'a symbolic link';
+  if (!st.isDirectory()) return 'not a folder';
+  if (uid !== null && st.uid !== uid) return 'owned by another user';
+  return null;
+}
+
 /**
  * The project folders under `projectsDir` (rules 2 and 3), sorted, and the
  * entries that have a project name but fail the check (a symlink, another
  * user's folder), with why. `error` is `'missing'` when there is no such folder,
  * the error code when it cannot be read, `null` otherwise.
  */
-export function scanProjects(projectsDir: string, uid: number | null = currentUid()): { folders: string[]; rejected: Map<string, string>; error: string | null } {
+export function scanProjects(projectsDir: string, uid: number | null = currentUid()): { folders: string[]; rejected: Map<string, string>; error: string | null; errorPath?: string } {
   const folders: string[] = [];
   const rejected = new Map<string, string>();
-  let st;
-  try {
-    st = lstatSync(projectsDir);
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException).code;
-    return { folders, rejected, error: code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : (code ?? 'error') };
+  const parent = dirname(projectsDir);
+  const parentErr = checkOwnRealDir(parent, uid);
+  if (parentErr !== null) {
+    return parentErr === 'missing'
+      ? { folders, rejected, error: 'missing' }
+      : { folders, rejected, error: parentErr, errorPath: parent };
   }
-  if (st.isSymbolicLink()) return { folders, rejected, error: 'a symbolic link' };
-  if (!st.isDirectory()) return { folders, rejected, error: 'not a folder' };
-  if (uid !== null && st.uid !== uid) return { folders, rejected, error: 'owned by another user' };
+  const dirErr = checkOwnRealDir(projectsDir, uid);
+  if (dirErr !== null) return { folders, rejected, error: dirErr };
   let names: string[];
   try {
     names = readdirSync(projectsDir);
@@ -147,7 +160,7 @@ export function resolvePlace(env: NodeJS.ProcessEnv, cwd: string | null, deps: P
   }
   const scan = scanProjects(projectsDir, deps.uid !== undefined ? deps.uid : currentUid());
   if (scan.error === 'missing') return { ...base, kind: 'shared', dir: shared, reason: 'no project folders' };
-  if (scan.error !== null) return { ...base, kind: 'unknown', dir: null, reason: `the folder ${projectsDir} could not be read (${scan.error})` };
+  if (scan.error !== null) return { ...base, kind: 'unknown', dir: null, reason: `the folder ${scan.errorPath ?? projectsDir} could not be read (${scan.error})` };
   const { folders, rejected } = scan;
   // No folder, and no entry that could be one (a project name that is a symlink, a
   // file, another user's folder): shared, and git is never started (AC2).
@@ -245,8 +258,9 @@ export function placeRefusal(place: Place, st: ProjectState | null, action: 'own
   let names: string[] = [];
   try {
     names = readdirSync(place.projectsDir);
-  } catch {
-    // no projects/ yet
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') throw e;
   }
   const twin = names.find((n) => n !== st.name && n.toLowerCase() === st.name);
   if (twin !== undefined) return `${join(place.projectsDir, JSON.stringify(twin).slice(1, -1))} differs from "${st.name}" only in letter case; rename or remove it first.`;

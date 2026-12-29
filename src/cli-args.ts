@@ -104,9 +104,9 @@ export const KNOWN_FLAGS: Record<string, readonly string[]> = {
  * The flags that take a following value token. Listed so `assertKnownFlags`
  * consumes that token and never re-examines it — a value may itself be
  * flag-shaped (e.g. `--note --exitcode`, recording a note that is literally
- * `--exitcode`), and treating it as an option would be a false rejection. (A
- * literal `--json` value is the exception: the global `--json` strip runs first,
- * so passing it as a value needs the `--` terminator instead — issue #277.)
+ * `--exitcode`), and treating it as an option would be a false rejection. A
+ * literal `--json` value in an accepted value-flag slot is likewise kept by
+ * `stripJsonFlag` instead of being stripped as the global flag (issue #655).
  */
 const VALUE_FLAGS = new Set(['--reason', '--note', '--limit', '--since', '--session', '--work-dir', '--hook', '--max-chars']);
 
@@ -180,6 +180,31 @@ export function assertOperandCount(
 }
 
 /**
+ * Remove `--json` flag occurrences from a pre-`--` argv slice (`head`) without
+ * stripping a literal `--json` that sits in an accepted value-taking flag's
+ * value slot (e.g. `--reason --json`, `--session --json`).
+ */
+export function stripJsonFlag(head: string[]): { json: boolean; args: string[] } {
+  const cmd = head[0] ?? '';
+  const known = Object.hasOwn(KNOWN_FLAGS, cmd) ? KNOWN_FLAGS[cmd] : undefined;
+  const accepted = known ? new Set<string>(known) : undefined;
+  let json = false;
+  const args: string[] = [];
+  for (let i = 0; i < head.length; i++) {
+    const tok = head[i]!;
+    if (i > 0 && tok === '--json') {
+      json = true;
+      continue;
+    }
+    args.push(tok);
+    if (i > 0 && accepted?.has(tok) && VALUE_FLAGS.has(tok) && i + 1 < head.length) {
+      args.push(head[++i]!);
+    }
+  }
+  return { json, args };
+}
+
+/**
  * Which command's help a call asks for, or undefined when it is not a help
  * request (issue #370). `nb help <command>` and a `--help`/`-h` token after the
  * command word (before a `--` terminator, and never as a value-flag's value)
@@ -190,9 +215,12 @@ export function helpRequest(argv: string[]): string | null | undefined {
   const known = (KNOWN_COMMANDS as readonly string[]);
   if (cmd === 'help') return known.includes((argv[1] ?? '').trim()) ? argv[1]!.trim() : null;
   if (!known.includes(cmd) || cmd === 'version') return undefined;
-  for (let i = 1; i < argv.length; i++) {
+  // Match `cli.ts`'s `termIdx` rule so `--` inside a value-flag slot does not
+  // let tokens after `--` trigger help.
+  const termIdx = argv.findIndex((a, i) => a === '--' && i < argv.length - 1);
+  const limit = termIdx === -1 ? argv.length : termIdx;
+  for (let i = 1; i < limit; i++) {
     const tok = argv[i]!;
-    if (tok === '--') break;
     if (VALUE_FLAGS.has(tok)) { i++; continue; }
     if (tok === '--help' || tok === '-h') return cmd;
   }
@@ -298,7 +326,7 @@ export function parseBriefArgs(
   operands: string[],
 ): { maxRaw?: string; sessionRaw?: string; hook?: string; welcome: boolean } {
   assertKnownFlags('brief', head);
-  const stripped = head.filter((a) => a !== '--json');
+  const { args: stripped } = stripJsonFlag(head);
   const { values, rest: afterValueFlags } = extractSingleOptions(
     stripped,
     ['--max-chars', '--session', '--hook'],
