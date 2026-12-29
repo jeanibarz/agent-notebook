@@ -215,15 +215,17 @@ const START_OUTCOMES = new Set(['index', 'layered', 'empty', 'off', 'broken']);
 const FUTURE_SLACK_MS = 5 * 60_000;
 
 /**
- * Compare two row positions by timestamp (ties → later file position), falling
- * back to file position whenever either row is dated far in the future (>5 min
- * ahead of `now`) so a forged future row never outranks a later row.
+ * Compare two row positions by timestamp (ties → later file position), demoting
+ * rows dated far in the future (>5 min ahead of `now`) strictly behind non-future
+ * rows so ordering stays transitive and a forged future row never outranks a past row.
  */
 function compareRows(rows: readonly StatusRow[], aIx: number, bIx: number, now: number): number {
   const a = rows[aIx]!;
   const b = rows[bIx]!;
-  const future = a.atMs > now + FUTURE_SLACK_MS || b.atMs > now + FUTURE_SLACK_MS;
-  if (!future && a.atMs !== b.atMs) return a.atMs - b.atMs;
+  const af = a.atMs > now + FUTURE_SLACK_MS ? 0 : 1;
+  const bf = b.atMs > now + FUTURE_SLACK_MS ? 0 : 1;
+  if (af !== bf) return af - bf;
+  if (af === 1 && a.atMs !== b.atMs) return a.atMs - b.atMs;
   return aIx - bIx;
 }
 
@@ -296,17 +298,19 @@ export function decideStatus(f: StatusFacts, now: number): StatusDecision {
   // A place that was `unknown` when a chat started writes an ok row with outcome `broken` and key `?`.
   const lastUnknownBrokenPos = newestOf(f.rows, unknownBrokenIx, now);
   const lastUnknownBroken = lastUnknownBrokenPos < 0 ? null : f.rows[lastUnknownBrokenPos]!;
-  const lastOlder = olderIx.length === 0 ? null : f.rows[olderIx[olderIx.length - 1]!]!;
-  const lastOlderPos = olderIx.length === 0 ? -1 : olderIx[olderIx.length - 1]!;
+  const lastOlderPos = newestOf(f.rows, olderIx, now);
+  const lastOlder = lastOlderPos < 0 ? null : f.rows[lastOlderPos]!;
 
   const lastStart = lastStartRow === null ? null : evidence(lastStartRow, now);
   const lastEnd = lastEndRow === null ? null : evidence(lastEndRow, now);
   const olderProgram =
     lastOlder === null ? null : { count: olderIx.length, at: lastOlder.at, ageSeconds: evidence(lastOlder, now).ageSeconds };
-  const recentIx = [...startIx.slice(-5), ...endIx.slice(-5)].sort((x, y) => x - y).slice(-5);
+  const cmp = (x: number, y: number): number => compareRows(f.rows, x, y, now);
+  const recentIx = [...startIx, ...endIx].sort(cmp).slice(-5);
   const recent = recentIx.map((i) => ({ ...evidence(f.rows[i]!, now), kind: (f.rows[i]!.command === 'brief' ? 'start' : 'end') as 'start' | 'end' }));
-  const versioned = [...startIx, ...endIx].filter((i) => f.rows[i]!.version !== '').sort((x, y) => x - y);
+  const versioned = [...startIx, ...endIx].filter((i) => f.rows[i]!.version !== '').sort(cmp);
   const chatsVersion = versioned.length === 0 ? null : f.rows[versioned[versioned.length - 1]!]!.version;
+  const startNotSuperseded = lastStartPos >= 0 && (lastEndPos < 0 || compareRows(f.rows, lastStartPos, lastEndPos, now) >= 0);
   const age = (r: StatusRow): string => ageWords((now - r.atMs) / 1000);
 
   const base = { lastStart, lastEnd, olderProgram, recent, chatsVersion, problem: null as 'message_ignored' | null };
@@ -330,7 +334,7 @@ export function decideStatus(f: StatusFacts, now: number): StatusDecision {
   if (!f.switch.enabled) {
     return done('off', 'project', 'off_switch', {}, f.switch.source === 'env' ? LINE2.off_env : LINE2.off_git);
   }
-  if (lastStartRow !== null && lastStartRow.outcome === 'off') {
+  if (lastStartRow !== null && lastStartRow.outcome === 'off' && startNotSuperseded) {
     // The terminal's switch is on, so the chats' switch was set where the chats run: the git wording.
     return done('off', 'project', 'off_chats', { age: age(lastStartRow) }, LINE2.off_git);
   }
@@ -342,7 +346,7 @@ export function decideStatus(f: StatusFacts, now: number): StatusDecision {
   if (f.live.log === 'not-file' || f.live.log === 'too-large') {
     return done('broken', 'project', 'broken_log_file', { file: LOG_KIND_WORDS[logWords(f.live)] }, LINE2.ask_details);
   }
-  const ownBroken = lastStartRow !== null && lastStartRow.outcome === 'broken';
+  const ownBroken = lastStartRow !== null && lastStartRow.outcome === 'broken' && startNotSuperseded;
   // A `?` row counts only when it is newer than this project's newest start or end row.
   const noticedBroken =
     lastUnknownBrokenPos >= 0 && (newestProjectPos < 0 || compareRows(f.rows, lastUnknownBrokenPos, newestProjectPos, now) > 0);
@@ -361,12 +365,14 @@ export function decideStatus(f: StatusFacts, now: number): StatusDecision {
       next: `Your own start message (${refused.file}) is not used: ${REFUSAL_WORDS[refused.reason ?? 'other']}. Ask your assistant to show you why.`,
     };
   };
-  if (lastStartRow !== null) return running('running_start', lastStartRow);
+  if (lastStartRow !== null && (startNotSuperseded || (lastStartRow.outcome !== 'off' && lastStartRow.outcome !== 'broken'))) {
+    return running('running_start', lastStartRow);
+  }
   if (lastEndRow !== null) return running('running_end', lastEndRow);
 
   // `not_seen`: nothing above. Part of the notebook may be out of date when an older program
   // answered a start and no later row carries a version.
-  const olderIsStale = lastOlder !== null && !f.rows.slice(lastOlderPos + 1).some((r) => r.version !== '');
+  const olderIsStale = lastOlderPos >= 0 && !f.rows.some((r, i) => r.version !== '' && compareRows(f.rows, i, lastOlderPos, now) > 0);
   const n = windowDays(f, now);
   const lookedAt = n === null || f.rowsRead === 0 ? null : `(it looked at the last ${n === 1 ? 'day' : daysWords(n)}).`;
   const stale = olderIsStale ? OUT_OF_DATE(age(lastOlder!)) : '';

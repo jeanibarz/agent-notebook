@@ -305,16 +305,51 @@ describe('every verdict and every line variant, as text (golden, FR-STATUS-002)'
     expect(decideStatus(withRows(rows), NOW).verdict).toBe('not_seen');
   });
 
-  test('a start dated in the future ages to "just now" and never outranks a later row of the file', () => {
+  test('a start dated in the future ages to "just now" and is demoted behind past rows', () => {
     const future = row(-86400 * 3);
     const d = decideStatus(withRows([future]), NOW);
     expect(d.headline).toContain('just now');
     expect(d.lastStart?.ageSeconds).toBe(0);
+    // Demoted behind any non-future row regardless of file position (issue #683).
     const f = withRows([row(86400 * 2, { outcome: 'off' }), row(-86400, {})]);
-    // the later row in the file is the newest, whatever its date
-    expect(decideStatus(f, NOW).verdict).toBe('running');
+    expect(decideStatus(f, NOW).verdict).toBe('off');
     const g = withRows([row(-86400, { outcome: 'off' }), row(120)]);
     expect(decideStatus(g, NOW).verdict).toBe('running');
+  });
+
+  test('compareRows is transitive with a future row between past rows, and olderIsStale/chatsVersion/recent use timestamp order (issue #683)', () => {
+    const r11 = row(3600, { outcome: 'index', version: '0.13.0' });
+    const r13 = row(-3600, { outcome: 'off', version: '0.99.0' });
+    const r10 = row(7200, { outcome: 'broken', version: '0.12.0' });
+    const d1 = decideStatus(withRows([r11, r13, r10]), NOW);
+    const d2 = decideStatus(withRows([r13, r11, r10]), NOW);
+    expect([d1.verdict, d1.lastStart?.at]).toEqual(['running', r11.at]);
+    expect([d2.verdict, d2.lastStart?.at]).toEqual(['running', r11.at]);
+
+    // newest versioned row earlier in the file wins chatsVersion and recent, and cancels olderIsStale
+    const old = row(7200, { ok: false, label: '', outcome: '', version: '', project: '', errorClass: 'unknown_subcommand' });
+    const newerOther = row(60, { project: 'other-app', version: '0.99.0' });
+    expect(decideStatus(withRows([newerOther, old]), NOW).headline).not.toContain('out of date');
+
+    const newest = row(10, { version: '0.99.0', label: 'newest.start' });
+    const olderBatch = [200, 190, 180, 170, 160].map((s, i) => row(s, { version: '0.17.0', label: `old${i}.start` }));
+    const ordered = decideStatus(withRows([newest, ...olderBatch]), NOW);
+    expect(ordered.chatsVersion).toBe('0.99.0');
+    expect(ordered.recent.map((r) => r.label)).toContain('newest.start');
+  });
+
+  test('a strictly newer retro nudge supersedes older brief off and broken rows (issue #683)', () => {
+    const offStart = row(120, { outcome: 'off', label: 'tool-a.start' });
+    const newerNudge = row(60, { command: 'retro', outcome: 'nudge', label: 'tool-a.stop' });
+    const dOff = decideStatus(withRows([offStart, newerNudge]), NOW);
+    expect(dOff.verdict).toBe('running');
+    expect(dOff.code).toBe('running_end');
+    expect(dOff.lastEnd?.outcome).toBe('nudge');
+
+    const brokenStart = row(120, { outcome: 'broken', label: 'tool-a.start' });
+    const dBroken = decideStatus(withRows([brokenStart, newerNudge]), NOW);
+    expect(dBroken.verdict).toBe('running');
+    expect(dBroken.code).toBe('running_end');
   });
 
   test('out-of-order past rows pick lastStart, lastEnd, and noticedBroken by timestamp (issue #657)', () => {
@@ -914,5 +949,52 @@ describe('the release date comes from the heading of the version in CHANGELOG.md
     expect(releaseDateIn('## [1.0.0] - 2026-02-31\n', '1.0.0')).toBeNull();
     expect(releaseDateIn('## [1.0.0] - 2026-02-29\n', '1.0.0')).toBeNull();
     expect(releaseDateIn('## [1.0.0] - 2024-02-29\n', '1.0.0')).toBe('2024-02-29');
+  });
+});
+
+describe('status-facts regressions (issue #683)', () => {
+  test('dangling symlink NB_DIR reports not-folder/broken instead of missing/not_seen', () => {
+    const base = okDeps({});
+    const enoent = (): never => {
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    };
+    const f = gatherFacts(input(), {
+      ...base,
+      stat: enoent,
+      lstat: () => ({ isFile: () => false, isDirectory: () => false, isSymbolicLink: () => true, size: 0 }),
+    });
+    expect(f.live.folder).toBe('not-folder');
+    expect(f.notebook.shelves).toBeNull();
+    expect(decideStatus(f, NOW).verdict).toBe('broken');
+  });
+
+  test('oversized usage log in an unwritable directory reports too-large', () => {
+    const base = okDeps({});
+    const f = gatherFacts(input(), {
+      ...base,
+      lstat: (p) => {
+        if (p.endsWith('.nb-usage.log.1')) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        return { isFile: () => true, isDirectory: () => false, isSymbolicLink: () => false, size: usageTooLargeBytes() };
+      },
+      writable: (p) => p !== '/nb/shared',
+    });
+    expect(f.live.log).toBe('too-large');
+    expect(decideStatus(f, NOW).verdict).toBe('broken');
+  });
+
+  test('validateRow rejects impossible calendar dates, shown tildifies before truncating, and own lastAddAt ignores shared log', () => {
+    expect(validateRow(usageRow({ ts: '2026-02-31T00:00:00Z' }))).toBeNull();
+    expect(validateRow(usageRow({ ts: '2024-02-29T00:00:00Z' }))).not.toBeNull();
+
+    const longHome = '/home/' + 'a'.repeat(530);
+    expect(shown(`${longHome}/.agent-notebook/notebooks`, [longHome], 'linux').startsWith('~')).toBe(true);
+
+    const sharedAdd = usageRow({ ts: iso(60), command: 'add', outcome: 'accepted', note: '', version: '', project: '' });
+    const ownInput = input({ place: { kind: 'own', dir: '/nb/own', shared: '/nb/shared', reason: 'r' } });
+    const f = gatherFacts(ownInput, okDeps({ '/nb/shared': [sharedAdd], '/nb/own': [] }));
+    expect(f.notebook.lastAddAt).toBeNull();
+    const ownAdd = usageRow({ ts: iso(300), command: 'add', outcome: 'accepted', note: '', version: '', project: '' });
+    const f2 = gatherFacts(ownInput, okDeps({ '/nb/shared': [sharedAdd], '/nb/own': [ownAdd] }));
+    expect(f2.notebook.lastAddAt).toBe(iso(300));
   });
 });

@@ -1058,20 +1058,23 @@ describe('nb config describes the retro files and the extra prompt (FR-CONFIG-00
     );
   });
 
-  test('retro.env: unset, not used with its reason, and in force', () => {
+  test('retro.env: unset, not used with its reason, no project name, and in force', () => {
     put('retro.txt', 'x');
-    const env = (v: string | undefined): string => rows(nb(['config'], { NB_RETRO_EXTRA_PROMPT: v }).out).find((l) => l.startsWith('retro.env='))!;
+    const env = (v: string | undefined, extraEnv: Record<string, string> = {}): string =>
+      rows(nb(['config'], { NB_RETRO_EXTRA_PROMPT: v, ...extraEnv }).out).find((l) => l.startsWith('retro.env='))!;
     expect(env(undefined)).toBe('retro.env=-  (NB_RETRO_EXTRA_PROMPT is not set)');
     expect(env('relative.txt')).toBe('retro.env=relative.txt  (env NB_RETRO_EXTRA_PROMPT, not used: path must be absolute)');
     expect(env(join(tmp, 'missing.txt'))).toBe(`retro.env=${join(tmp, 'missing.txt')}  (env NB_RETRO_EXTRA_PROMPT, not used: ENOENT)`);
     expect(env(tmp)).toBe(`retro.env=${tmp}  (env NB_RETRO_EXTRA_PROMPT, not used: not a regular file)`);
-    expect(env(extraFile('é\n'))).toBe(`retro.env=${join(tmp, 'extra.txt')}  (env NB_RETRO_EXTRA_PROMPT, in force, 1 character; added after the message files)`);
+    expect(env(extraFile('é\n'))).toBe(`retro.env=${join(tmp, 'extra.txt')}  (env NB_RETRO_EXTRA_PROMPT, not added here: no project name found; 1 character)`);
+    expect(env(extraFile('é\n'), { NB_PROJECT_SLUG: 'acme' })).toBe(`retro.env=${join(tmp, 'extra.txt')}  (env NB_RETRO_EXTRA_PROMPT, in force, 1 character; added after the message files)`);
   });
 
   test('the nudge carries it twice: the same trimmed text, or the same file', () => {
     put('retro.txt', 'same words\n');
     const dupe = '; the nudge carries it twice)';
-    const line = (x: string): string => rows(nb(['config'], { NB_RETRO_EXTRA_PROMPT: x }).out).find((l) => l.startsWith('retro.env='))!;
+    const line = (x: string, extraEnv: Record<string, string> = { NB_PROJECT_SLUG: 'acme' }): string =>
+      rows(nb(['config'], { NB_RETRO_EXTRA_PROMPT: x, ...extraEnv }).out).find((l) => l.startsWith('retro.env='))!;
     expect(line(extraFile('\n same words \n'))).toMatch(/added after the message files; the nudge carries it twice\)$/);
     expect(line(extraFile('other words'))).not.toContain(dupe.slice(2, -1));
     if (!isWin) {
@@ -1080,6 +1083,9 @@ describe('nb config describes the retro files and the extra prompt (FR-CONFIG-00
       const link = join(tmp, 'link.txt');
       symlinkSync(join(msgDir, 'retro.txt'), link);
       expect(line(link)).toMatch(/the nudge carries it twice\)$/);
+      // without a project name, neither retro.txt ({project}) nor retro.env is added (#683)
+      expect(line(link, {})).toContain('not added here: no project name found');
+      expect(line(link, {})).not.toContain('twice');
     }
     // not in force: no claim
     expect(rows(nb(['config'], { NB_RETRO_EXTRA_PROMPT: 'relative.txt' }).out).join('\n')).not.toContain('twice');
