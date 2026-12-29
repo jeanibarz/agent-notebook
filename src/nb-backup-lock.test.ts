@@ -1076,6 +1076,42 @@ describe('nb-backup.sh scrubs inherited GIT_* env vars (issue #652)', () => {
       rmSync(base, { recursive: true, force: true });
     }
   });
+
+  test('scrubs inherited GIT_*_PATHSPECS env vars so :(exclude) pathspecs work (issue #679)', () => {
+    const bin = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-pathspec-'));
+    const seenEnv = join(bin, 'env.txt');
+    try {
+      const realGit = execFileSync('bash', ['-c', 'command -v git'], { encoding: 'utf-8' }).trim();
+      writeFileSync(
+        join(bin, 'git'),
+        `#!/bin/sh\nprintf '%s|%s|%s|%s\\n' "\${GIT_LITERAL_PATHSPECS-<unset>}" "\${GIT_NOGLOB_PATHSPECS-<unset>}" "\${GIT_GLOB_PATHSPECS-<unset>}" "\${GIT_ICASE_PATHSPECS-<unset>}" >> "${seenEnv}"\nexec "${realGit}" "$@"\n`,
+        { mode: 0o755 },
+      );
+      writeFileSync(join(dir, 's.md'), '+1\tlesson\n');
+      const staleDir = join(dir, '.nb-git.lock.stale.123.deadbeef');
+      mkdirSync(staleDir);
+      writeFileSync(join(staleDir, 'owner'), '123.deadbeef\n');
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        NB_DIR: dir,
+        PATH: `${bin}:${process.env.PATH ?? ''}`,
+        GIT_LITERAL_PATHSPECS: '1',
+        GIT_NOGLOB_PATHSPECS: '1',
+        GIT_GLOB_PATHSPECS: '1',
+        GIT_ICASE_PATHSPECS: '1',
+      };
+      delete env.XDG_RUNTIME_DIR;
+      const r = spawnSync('bash', [script], { env, encoding: 'utf-8' });
+      expect(r.status).toBe(0);
+      const tracked = execFileSync('git', ['-C', dir, 'ls-files'], { encoding: 'utf-8' }).trim().split('\n').sort();
+      expect(tracked).toEqual(['.gitignore', 's.md']);
+      const envLines = readFileSync(seenEnv, 'utf-8').trim().split('\n');
+      expect(envLines.length).toBeGreaterThan(0);
+      for (const line of envLines) expect(line).toBe('<unset>|<unset>|<unset>|<unset>');
+    } finally {
+      rmSync(bin, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('nb-backup.sh security and portability edge cases (issue #660)', () => {

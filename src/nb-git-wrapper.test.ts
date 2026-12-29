@@ -592,4 +592,43 @@ describe('nb-git-wrapper commit safety guards', () => {
     expect(commitCount(nbDir)).toBe(before + 1);
     expect(lastSubject(nbDir)).toBe('nb add gamma');
   });
+
+  test('scrubs inherited GIT_*_PATHSPECS env vars so :(exclude) pathspecs work (issue #679)', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'nb-git-wrap-pathspec-'));
+    try {
+      const binDir = join(tmp, 'bin');
+      const seenEnv = join(tmp, 'env.txt');
+      mkdirSync(binDir);
+      const realGit = execFileSync('which', ['git'], { encoding: 'utf-8' }).trim();
+      writeFileSync(
+        join(binDir, 'git'),
+        `#!/bin/sh\nprintf '%s|%s|%s|%s\\n' "\${GIT_LITERAL_PATHSPECS-<unset>}" "\${GIT_NOGLOB_PATHSPECS-<unset>}" "\${GIT_GLOB_PATHSPECS-<unset>}" "\${GIT_ICASE_PATHSPECS-<unset>}" >> "${seenEnv}"\nexec "${realGit}" "$@"\n`,
+      );
+      chmodSync(join(binDir, 'git'), 0o755);
+      writeFileSync(join(nbDir, 'other.md'), '+1\tunrelated\n');
+      const staleDir = join(nbDir, '.nb-git.lock.stale.123.deadbeef');
+      mkdirSync(staleDir);
+      writeFileSync(join(staleDir, 'owner'), '123.deadbeef\n');
+      const before = commitCount(nbDir);
+      const r = runWrapper(['add', 'mine', 'my lesson'], {
+        PATH: `${binDir}:${process.env.PATH ?? ''}`,
+        GIT_LITERAL_PATHSPECS: '1',
+        GIT_NOGLOB_PATHSPECS: '1',
+        GIT_GLOB_PATHSPECS: '1',
+        GIT_ICASE_PATHSPECS: '1',
+      });
+      expect(r.status).toBe(0);
+      expect(commitCount(nbDir)).toBe(before + 1);
+      const files = execFileSync('git', ['-C', nbDir, 'show', '--name-only', '--format=', 'HEAD'], { encoding: 'utf-8' })
+        .trim()
+        .split('\n')
+        .sort();
+      expect(files).toEqual(['.gitignore', 'mine.md']);
+      const envLines = readFileSync(seenEnv, 'utf-8').trim().split('\n');
+      expect(envLines.length).toBeGreaterThan(0);
+      for (const line of envLines) expect(line).toBe('<unset>|<unset>|<unset>|<unset>');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
