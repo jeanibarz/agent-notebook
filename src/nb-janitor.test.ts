@@ -1046,3 +1046,82 @@ describe('nb-janitor correctness fixes (issue #661)', () => {
     expect(human).toContain('iso\\u001b]0;ISO\\u0007');
   });
 });
+
+describe('nb-janitor strict args, GIT_* scrubbing, and §§1/3/7 edge fixes (issue #686)', () => {
+  test('gitHistory scrubs inherited GIT_DIR and GIT_WORK_TREE pointing at another repo', () => {
+    const other = mkdtempSync(join(tmpdir(), 'agent-notebook-janitor-other-'));
+    try {
+      const gitEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_SYSTEM: '/dev/null',
+        GIT_AUTHOR_NAME: 't',
+        GIT_AUTHOR_EMAIL: 't@example.com',
+        GIT_COMMITTER_NAME: 't',
+        GIT_COMMITTER_EMAIL: 't@example.com',
+      };
+      execFileSync('git', ['-C', other, 'init', '-q'], { env: gitEnv });
+      writeFileSync(join(other, 'seed.md'), '1\tx\n');
+      execFileSync('git', ['-C', other, 'add', 'seed.md'], { env: gitEnv });
+      execFileSync('git', ['-C', other, '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'nb add other'], { env: gitEnv });
+      // NB_DIR is an empty unborn repo; inherited GIT_DIR must not leak `other`'s commit.
+      execFileSync('git', ['-C', dir, 'init', '-q'], { env: gitEnv });
+      const r = JSON.parse(
+        execFileSync('node', [janitor, '--json'], {
+          env: { ...process.env, NB_DIR: dir, GIT_DIR: join(other, '.git'), GIT_WORK_TREE: other },
+          encoding: 'utf-8',
+        }),
+      );
+      expect(r.volume).toBeNull();
+    } finally {
+      rmSync(other, { recursive: true, force: true });
+    }
+  });
+
+  test('CLI flags reject invalid numbers/unknown flags, honor --, apply last-wins, and clamp --days', () => {
+    const gitEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_SYSTEM: '/dev/null',
+      GIT_AUTHOR_NAME: 't',
+      GIT_AUTHOR_EMAIL: 't@example.com',
+      GIT_COMMITTER_NAME: 't',
+      GIT_COMMITTER_EMAIL: 't@example.com',
+    };
+    execFileSync('git', ['-C', dir, 'init', '-q'], { env: gitEnv });
+    writeFileSync(join(dir, 'seed.md'), '1\tx\n');
+    execFileSync('git', ['-C', dir, 'add', 'seed.md'], { env: gitEnv });
+    execFileSync('git', ['-C', dir, '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'nb add seed'], { env: gitEnv });
+
+    for (const bad of [['--days', '1e3'], ['--days', '10abc'], ['--sim', '0.5abc'], ['--sim', '1e-1'], ['--bogus'], ['--days'], ['--sim'], ['--days', '--json']]) {
+      const r = spawnSync('node', [janitor, '--json', ...bad], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8' });
+      expect(r.status, `expected non-zero for ${bad.join(' ')}`).toBe(1);
+    }
+
+    const huge = JSON.parse(execFileSync('node', [janitor, '--json', '--days=999999999999'], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8' }));
+    expect(huge.volume.windowDays).toBe(10000);
+    expect(huge.volume.commits).toBe(1);
+
+    const lastWins = JSON.parse(execFileSync('node', [janitor, '--json', '--days', '10', '--days', '20'], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8' }));
+    expect(lastWins.volume.windowDays).toBe(20);
+
+    const afterDash = JSON.parse(execFileSync('node', [janitor, '--json', '--', '--days', '5'], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8' }));
+    expect(afterDash.volume.windowDays).toBe(30);
+  });
+
+  test('§1 filters failed, placeholder, and invalid shelf rows; §3 skips conflicted shelves; §7 respects window and filters', () => {
+    writeFileSync(join(dir, 'alpha.md'), '1\tone lesson\n', 'utf-8');
+    writeFileSync(join(dir, 'conflicted.md'), '<<<<<<< HEAD\n1\tdup token alpha\n=======\n1\tdup token alpha\n>>>>>>> branch\n<<<<<<< HEAD\n', 'utf-8');
+    const oldTs = new Date(Date.now() - 90 * 86_400_000).toISOString();
+    seed([
+      `${TS}\t-\tadd\tok\t1ms\ts1\te1\taccepted\t\te2:3,e3:4`,
+      `${TS}\tbad;touch /tmp/pwn\tadd\tok\t1ms\ts1\te1\taccepted\t\te2:3,e3:4`,
+      `${TS}\talpha\tadd\terror\t1ms\ts1\te1\taccepted\t\te2:3,e3:4`,
+      `${oldTs}\talpha\thelp\tok\t1ms\ts1\t\t`,
+    ]);
+    const r = JSON.parse(execFileSync('node', [janitor, '--json', '--days', '30'], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8' }));
+    expect(r.lostLessons).toEqual([]);
+    expect(r.lessonDups).toEqual([]);
+    expect(r.undescribed.computed).toBe(false);
+  });
+});
