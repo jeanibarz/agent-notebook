@@ -1092,6 +1092,8 @@ describe('nb-backup.sh security and portability edge cases (issue #660)', () => 
     // Shim stat so both Linux and macOS (APFS utimes back-dates st_birthtime) deterministically
     // exercise fresh birthtime (now) and zero/unsupported birthtime (0).
     const bin = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-stat-'));
+    const gnuFMarker = join(bin, 'gnu-f-called');
+    const birthCalls = join(bin, 'birth-calls');
     try {
       const realStat = execFileSync('bash', ['-c', 'command -v stat'], { encoding: 'utf-8' }).trim();
       const isGnuStat = spawnSync(realStat, ['--version'], { stdio: 'ignore' }).status === 0;
@@ -1100,24 +1102,30 @@ describe('nb-backup.sh security and portability edge cases (issue #660)', () => 
         join(bin, 'stat'),
         `#!/bin/sh
 if [ "$1" = "--version" ]; then exec "${realStat}" "$@"; fi
-if [ "$1" = "-c" ] && [ "$2" = "%W" ]; then echo "$FAKE_BIRTH"; exit 0; fi
-if [ "$1" = "-f" ] && [ "$2" = "%B" ]; then echo "$FAKE_BIRTH"; exit 0; fi
-if [ "${isGnuStat ? '1' : '0'}" = "1" ] && [ "$1" = "-f" ]; then echo "ERROR: GNU stat -f called" >&2; exit 1; fi
+if [ "${isGnuStat ? '1' : '0'}" = "1" ] && [ "$1" = "-f" ]; then : > "${gnuFMarker}"; exit 1; fi
+if [ "$1" = "-c" ] && [ "$2" = "%W" ]; then echo "$FAKE_BIRTH" >> "${birthCalls}"; echo "$FAKE_BIRTH"; exit 0; fi
+if [ "$1" = "-f" ] && [ "$2" = "%B" ]; then echo "$FAKE_BIRTH" >> "${birthCalls}"; echo "$FAKE_BIRTH"; exit 0; fi
 exec "${realStat}" "$@"
 `,
         { mode: 0o755 },
       );
 
       for (const fakeBirth of [String(nowSec), '0']) {
+        // Re-age lock mtime before each run because the prior mkdir/rmdir of `reap` bumped it to now.
+        utimesSync(lock, old, old);
         const r = spawnSync('bash', [script], {
           env: { ...process.env, NB_DIR: dir, NB_BACKUP_GIT_LOCK_WAIT: '0', FAKE_BIRTH: fakeBirth, PATH: `${bin}:${process.env.PATH ?? ''}` },
           encoding: 'utf-8',
         });
         expect(r.status).toBe(0);
-        expect(r.stderr).not.toContain('GNU stat -f called');
+        expect(existsSync(gnuFMarker)).toBe(false);
         expect(existsSync(lock)).toBe(true);
         expect(existsSync(join(lock, 'reap'))).toBe(false);
       }
+      // Prove both iterations (fresh nowSec and 0) genuinely reached lock_birthtime inside `reap` (pre-check + inside reap = >= 2 each).
+      const seen = readFileSync(birthCalls, 'utf-8').trim().split('\n');
+      expect(seen.filter((x) => x === String(nowSec)).length).toBeGreaterThanOrEqual(2);
+      expect(seen.filter((x) => x === '0').length).toBeGreaterThanOrEqual(2);
     } finally {
       rmSync(bin, { recursive: true, force: true });
     }

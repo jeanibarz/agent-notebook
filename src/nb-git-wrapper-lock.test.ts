@@ -462,20 +462,28 @@ return { OWNER_FILE, REAP_DIR, GIT_LOCK_STALE_MS, readLockOwner, tryStealStaleGi
     expect(existsSync(lock)).toBe(true);
     expect(existsSync(join(lock, 'reap'))).toBe(false);
 
-    // Unsupported birthtime (0) fails safe (does not steal).
+    // Unsupported birthtime (0) fails safe (does not steal). Re-age mtime because
+    // the prior mkdir/rmdir of `reap` bumped lock mtime to now.
+    utimesSync(lock, past, past);
+    let noBirthLockStats = 0;
     const noBirth = loadLockHelpers({
       lstatSync: ((p: Parameters<typeof lstatSync>[0]) => {
         const st = lstatSync(p);
-        if (String(p) === lock) return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { birthtimeMs: 0 });
+        if (String(p) === lock) {
+          noBirthLockStats++;
+          return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { birthtimeMs: 0 });
+        }
         return st;
       }) as typeof lstatSync,
     });
     expect(noBirth.tryStealStaleGitLock(lock, noBirth.GIT_LOCK_STALE_MS)).toBe(false);
+    expect(noBirthLockStats).toBeGreaterThanOrEqual(2); // reached re-check inside `reap`
     expect(existsSync(lock)).toBe(true);
 
     // Also confirm the unmocked path refuses to steal when the OS kept birthtime fresh.
     const realBirth = lstatSync(lock).birthtimeMs;
     if (realBirth > 0 && Date.now() - realBirth < 10_000) {
+      utimesSync(lock, past, past);
       expect(real.tryStealStaleGitLock(lock, real.GIT_LOCK_STALE_MS)).toBe(false);
       expect(existsSync(lock)).toBe(true);
       expect(existsSync(join(lock, 'reap'))).toBe(false);
