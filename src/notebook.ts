@@ -1852,6 +1852,9 @@ function listHint(items: Entry[], cap = 10): string {
  */
 function selectIndex(entries: Entry[], selector: string, ids?: readonly string[]): number {
   const sel = selector.trim();
+  if (sel === '') {
+    throw new NbError('bad_args', `empty selector — pick an entry by its id:\n${listHint(entries)}`);
+  }
   // 1) stable id — use only when it UNIQUELY identifies one entry.
   if (/^[0-9a-f]+$/i.test(sel)) {
     const low = sel.toLowerCase();

@@ -7093,3 +7093,20 @@ describe('rewrites preserve the file mode (issue #459)', () => {
     expect(modeOf('.nb-usage.log')).toBe(0o600);
   });
 });
+
+describe('empty or whitespace-only selector rejected (issue #646)', () => {
+  test.each(['', '   ', '\t'])('selectIndex refuses %j across vote, voteMany, remove, split, merge, and move', async (sel) => {
+    await addEntry(dir, 's', 'critical production secret rule');
+    await expect(vote(dir, 's', sel, 1)).rejects.toMatchObject({ errorClass: 'bad_args' });
+    await expect(remove(dir, 's', sel)).rejects.toMatchObject({ errorClass: 'bad_args' });
+    await expect(split(dir, 's', sel, 'part a', 'part b')).rejects.toMatchObject({ errorClass: 'bad_args' });
+    await expect(move(dir, 's', 'other', sel)).rejects.toMatchObject({ errorClass: 'bad_args' });
+    await expect(merge(dir, 's', sel, 'critical', 'merged')).rejects.toMatchObject({ errorClass: 'bad_args' });
+    const many = await voteMany(dir, 's', [sel], 1);
+    expect(many).toHaveLength(1);
+    expect(many[0].error).toMatch(/empty selector/);
+    expect(readEntries(dir, 's')).toEqual([{ score: 1, text: 'critical production secret rule' }]);
+    expect(existsSync(join(dir, 's.md'))).toBe(true);
+    expect(existsSync(join(dir, 'other.md'))).toBe(false);
+  });
+});
