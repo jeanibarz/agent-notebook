@@ -190,4 +190,21 @@ describe('nb-backup.sh refuses to conclude a conflicted merge/rebase (issue #399
     expect(log).not.toContain('invalid refspec');
     expect(git(r2, 'show', `${branch}:a.md`).stdout).toBe('+1\thello\n');
   });
+
+  test.each(['CHERRY_PICK_HEAD', 'REVERT_HEAD'])('%s in progress: exits non-zero, preserves marker, does not commit or push (issue #660)', (marker) => {
+    writeFileSync(join(a, 'review.md'), '+1\tbase\n');
+    git(a, 'add', '-A');
+    git(a, 'commit', '-qm', 'init');
+    git(a, 'push', '-q', 'origin', 'main');
+    const before = remoteReview();
+    writeFileSync(join(a, '.git', marker), '0'.repeat(40) + '\n');
+    writeFileSync(join(a, 'new.md'), '+1\tstraggler\n');
+    const { status, log } = run();
+    expect(status).not.toBe(0);
+    expect(log).toContain(`MERGE IN PROGRESS (${marker} present)`);
+    expect(log).not.toContain('committed straggler');
+    expect(log).not.toContain('pushed');
+    expect(existsSync(join(a, '.git', marker))).toBe(true);
+    expect(remoteReview()).toBe(before);
+  });
 });

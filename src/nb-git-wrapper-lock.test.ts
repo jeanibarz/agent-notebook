@@ -188,9 +188,11 @@ describe('nb-git-wrapper git-section lock (issue #271)', () => {
 
   test("a crashed wrapper's stale lock is reclaimed, so one dead process cannot wedge commits", () => {
     const lock = join(nbDir, '.nb-git.lock');
-    mkdirSync(lock); // an abandoned, empty lock dir
-    // Age it past the stale threshold (30s) so it reads as a crashed holder's.
+    mkdirSync(lock); // an abandoned, stale lock dir from a crashed holder
+    writeFileSync(join(lock, 'owner'), '99999.0000000000000000');
+    // Age both lock and owner past the stale threshold (30s) so it reads as a crashed holder's.
     const past = new Date(Date.now() - 120_000);
+    utimesSync(join(lock, 'owner'), past, past);
     utimesSync(lock, past, past);
     const before = commitCount(nbDir);
 
@@ -239,6 +241,8 @@ describe('nb-git-wrapper owner-token + reap-mutex protocol (issue #624)', () => 
   function loadLockHelpers(overrides: {
     mkdirSync?: typeof mkdirSync;
     renameSync?: typeof renameSync;
+    writeFileSync?: typeof writeFileSync;
+    lstatSync?: typeof lstatSync;
   } = {}) {
     const start = source.indexOf('const GIT_LOCK_WAIT_MS =');
     const end = source.indexOf('// Mutating commands that accept');
@@ -254,12 +258,12 @@ return { OWNER_FILE, REAP_DIR, GIT_LOCK_STALE_MS, readLockOwner, tryStealStaleGi
     return fn({
       join,
       randomBytes,
-      writeFileSync,
+      writeFileSync: overrides.writeFileSync ?? writeFileSync,
       mkdirSync: overrides.mkdirSync ?? mkdirSync,
       rmdirSync,
       rmSync,
       renameSync: overrides.renameSync ?? renameSync,
-      lstatSync,
+      lstatSync: overrides.lstatSync ?? lstatSync,
       openSync,
       fstatSync,
       readSync,
@@ -435,5 +439,76 @@ return { OWNER_FILE, REAP_DIR, GIT_LOCK_STALE_MS, readLockOwner, tryStealStaleGi
     expect(asides[0]).toMatch(/\.nb-git\.lock\.stale\.\d+\.[0-9a-f]{16}$/);
     expect(asides[1]).toMatch(/\.nb-git\.lock\.stale\.\d+\.[0-9a-f]{16}$/);
     expect(asides[0]).not.toBe(asides[1]);
+  });
+
+  test('ownerless stale-steal checks birthtime inside reap and backs off when fresh or unsupported (issue #660)', async () => {
+    const lock = join(nbDir, '.nb-git.lock');
+    mkdirSync(lock);
+    const past = new Date(Date.now() - 120_000);
+    utimesSync(lock, past, past);
+
+    // Fresh birthtime (utimesSync only back-dated mtime) must NOT be stolen.
+    const real = loadLockHelpers();
+    if (lstatSync(lock).birthtimeMs > 0) {
+      expect(real.tryStealStaleGitLock(lock, real.GIT_LOCK_STALE_MS)).toBe(false);
+      expect(existsSync(lock)).toBe(true);
+      expect(existsSync(join(lock, 'reap'))).toBe(false);
+    }
+
+    // Unsupported birthtime (0) fails safe (does not steal).
+    const noBirth = loadLockHelpers({
+      lstatSync: ((p: Parameters<typeof lstatSync>[0]) => {
+        const st = lstatSync(p);
+        if (String(p) === lock) return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { birthtimeMs: 0 });
+        return st;
+      }) as typeof lstatSync,
+    });
+    expect(noBirth.tryStealStaleGitLock(lock, noBirth.GIT_LOCK_STALE_MS)).toBe(false);
+    expect(existsSync(lock)).toBe(true);
+
+    // Genuinely aged birthtime IS still stolen.
+    await new Promise((r) => setTimeout(r, 80));
+    if (lstatSync(lock).birthtimeMs > 0) {
+      expect(real.tryStealStaleGitLock(lock, 40)).toBe(true);
+      expect(existsSync(lock)).toBe(false);
+    }
+  });
+
+  test('withGitLock only claims ownerless hold on ENOSPC/EDQUOT without owner file (issue #660)', async () => {
+    const lock = join(nbDir, '.nb-git.lock');
+    const mkErr = (code: string) => Object.assign(new Error(code), { code });
+
+    // ENOTDIR / ELOOP must NOT mark held=true or delete the lock dir.
+    for (const code of ['ENOTDIR', 'ELOOP']) {
+      const h = loadLockHelpers({
+        writeFileSync: (() => {
+          throw mkErr(code);
+        }) as typeof writeFileSync,
+      });
+      await h.withGitLock(nbDir, () => 'ok');
+      expect(existsSync(lock)).toBe(true);
+      rmSync(lock, { recursive: true, force: true });
+    }
+
+    // ENOSPC with an owner file present must NOT delete the foreign lock.
+    const hForeign = loadLockHelpers({
+      writeFileSync: (() => {
+        writeFileSync(join(lock, 'owner'), '999.foreign000000000');
+        throw mkErr('ENOSPC');
+      }) as typeof writeFileSync,
+    });
+    await hForeign.withGitLock(nbDir, () => 'ok');
+    expect(existsSync(lock)).toBe(true);
+    expect(readFileSync(join(lock, 'owner'), 'utf-8')).toBe('999.foreign000000000');
+    rmSync(lock, { recursive: true, force: true });
+
+    // ENOSPC on a genuine ownerless dir falls back to unowned hold and releases cleanly.
+    const hSpc = loadLockHelpers({
+      writeFileSync: (() => {
+        throw mkErr('ENOSPC');
+      }) as typeof writeFileSync,
+    });
+    await hSpc.withGitLock(nbDir, () => 'ok');
+    expect(existsSync(lock)).toBe(false);
   });
 });

@@ -77,7 +77,7 @@ case "${NB_DIR:-}" in
 esac
 NB_DIR="${NB_DIR:-${HOME}/.agent-notebook/notebooks}"
 
-if [ ! -d "${NB_DIR}/.git" ]; then
+if [ ! -e "${NB_DIR}/.git" ]; then
     echo "nb-backup: ${NB_DIR} is not a git repo — nothing to back up." >&2
     echo "           Set it up once:  (cd \"${NB_DIR}\" && git init && git remote add origin <url>)" >&2
     exit 0
@@ -124,12 +124,31 @@ GITIGNORE_PATTERNS=('.nb-usage.log*' '.nb.lock' '*.tmp' '.retro-*' '.nb-backup.*
 ensure_gitignore() {
     local gi='.gitignore' pat
     local -a missing=()
+    if [ -L "$gi" ]; then
+        log "skipping .gitignore update: .gitignore is a symlink"
+        return 0
+    fi
+    if [ -e "$gi" ] && [ ! -f "$gi" ]; then
+        log "skipping .gitignore update: .gitignore is not a regular file"
+        return 0
+    fi
     for pat in "${GITIGNORE_PATTERNS[@]}"; do
-        if [ ! -f "$gi" ] || ! grep -qxF -- "$pat" "$gi" 2>/dev/null; then
+        if [ ! -f "$gi" ] || ! tr -d '\r' < "$gi" | grep -qxF -- "$pat" 2>/dev/null; then
             missing+=("$pat")
         fi
     done
     [ "${#missing[@]}" -eq 0 ] && return 0
+    if [ ! -e "$gi" ] && [ ! -L "$gi" ]; then
+        if ( set -C; printf '%s\n' "${missing[@]}" > "$gi" ) 2>>"$LOG_FILE"; then
+            log "seeded .gitignore pattern(s): ${missing[*]}"
+        fi
+        return 0
+    fi
+    # Re-check right before appending so a symlink is never followed.
+    if [ -L "$gi" ] || [ ! -f "$gi" ]; then
+        log "skipping .gitignore update: .gitignore is not a regular file"
+        return 0
+    fi
     # If the file exists and its last line lacks a trailing newline, our first
     # appended pattern would glue onto it — add the separator first.
     if [ -s "$gi" ] && [ -n "$(tail -c1 "$gi" 2>/dev/null)" ]; then
@@ -148,7 +167,11 @@ fi
 # Single-instance lock (non-blocking). `flock` is util-linux-only; where it is
 # absent, run WITHOUT the lock rather than treating a missing command as locked.
 if command -v flock >/dev/null 2>&1; then
-    exec 9>"$LOCK_FILE"
+    if ! exec 9>"$LOCK_FILE"; then
+        log "cannot open lock file ${LOCK_FILE}"
+        echo "nb-backup: cannot open lock file ${LOCK_FILE}" >&2
+        exit 1
+    fi
     if ! flock -n 9; then
         log "another nb-backup run is in progress; skipping"
         exit 0
@@ -199,11 +222,36 @@ rand_hex() {
 is_real_dir() { [ ! -L "$1" ] && [ -d "$1" ]; }
 is_real_file() { [ ! -L "$1" ] && [ -f "$1" ]; }
 
-lock_mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null; }
-lock_id() { stat -c '%d:%i' "$1" 2>/dev/null || stat -f '%d:%i' "$1" 2>/dev/null; }
+if stat --version >/dev/null 2>&1 || stat -c %Y / >/dev/null 2>&1; then
+    STAT_FLAVOR="gnu"
+else
+    STAT_FLAVOR="bsd"
+fi
+lock_mtime() {
+    local v=""
+    if [ "$STAT_FLAVOR" = "gnu" ]; then
+        v="$(stat -c %Y "$1" 2>/dev/null)" || return 1
+    else
+        v="$(stat -f %m "$1" 2>/dev/null)" || return 1
+    fi
+    case "$v" in ''|*[!0-9]*) return 1 ;; *) printf '%s\n' "$v" ;; esac
+}
+lock_id() {
+    local v=""
+    if [ "$STAT_FLAVOR" = "gnu" ]; then
+        v="$(stat -c '%d:%i' "$1" 2>/dev/null)" || return 1
+    else
+        v="$(stat -f '%d:%i' "$1" 2>/dev/null)" || return 1
+    fi
+    case "$v" in ''|*[!0-9:]*) return 1 ;; *:*) printf '%s\n' "$v" ;; *) return 1 ;; esac
+}
 lock_birthtime() {
     local b=""
-    b="$(stat -c %W "$1" 2>/dev/null || stat -f %B "$1" 2>/dev/null)" || true
+    if [ "$STAT_FLAVOR" = "gnu" ]; then
+        b="$(stat -c %W "$1" 2>/dev/null)" || true
+    else
+        b="$(stat -f %B "$1" 2>/dev/null)" || true
+    fi
     case "$b" in ''|0|-*|*[!0-9]*) printf '0\n' ;; *) printf '%s\n' "$b" ;; esac
 }
 
@@ -343,14 +391,19 @@ try_steal_stale_git_lock() {
         fi
     else
         # Ownerless: mkdir(reap) bumped lock mtime, so confirm same dir identity
-        # (dev:ino + birthtime equality) and re-confirm still ownerless above.
-        id2="$(lock_id "$lock")"
+        # (dev:ino + birthtime equality), still ownerless above, and re-prove age
+        # via birthtime (fail safe when birthtime is 0/unsupported; parity with #620, issue #660).
+        id2="$(lock_id "$lock" || true)"
         birth2="$(lock_birthtime "$lock")"
         if [ -z "$pre_id" ] || [ "$id2" != "$pre_id" ]; then
             rmdir "$reap" 2>/dev/null || true
             return 1
         fi
         if [ "$pre_birth" -gt 0 ] && [ "$birth2" -gt 0 ] && [ "$birth2" -ne "$pre_birth" ]; then
+            rmdir "$reap" 2>/dev/null || true
+            return 1
+        fi
+        if [ "$birth2" -le 0 ] || [ $(( $(date +%s) - birth2 )) -le "$GIT_LOCK_STALE_S" ]; then
             rmdir "$reap" 2>/dev/null || true
             return 1
         fi
@@ -427,7 +480,7 @@ in_progress_reason() {
         return 0
     fi
     local gp gpath
-    for gp in MERGE_HEAD rebase-merge rebase-apply; do
+    for gp in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
         gpath="$(git rev-parse --git-path "$gp" 2>/dev/null)" || continue
         if [ -n "$gpath" ] && [ -e "$gpath" ]; then
             printf '%s\n' "$gp present"
@@ -507,7 +560,8 @@ fi
 
 # 2) Push. No --force; a rejected push means someone pushed out of band — log
 #    and bail so a human resolves it, rather than clobbering remote history.
-if [ -z "$(git remote 2>/dev/null)" ]; then
+REMOTES="$(git remote 2>/dev/null)"
+if [ -z "$REMOTES" ]; then
     log "no git remote configured — commits retained locally, nothing pushed"
     exit 0
 fi
@@ -520,6 +574,19 @@ else
 fi
 if [ "$BRANCH" = "HEAD" ]; then
     log "DETACHED HEAD — refusing to push HEAD; check out a branch and rerun"
+    exit 1
+fi
+# Prefer the branch's configured remote, then `origin`, else the sole remote
+# when only one exists; never blindly push `origin` when it doesn't exist (#660).
+CFG_REMOTE="$(git config --get "branch.${BRANCH}.remote" 2>/dev/null || true)"
+if [ -n "$CFG_REMOTE" ] && git remote get-url "$CFG_REMOTE" >/dev/null 2>&1; then
+    REMOTE="$CFG_REMOTE"
+elif git remote get-url origin >/dev/null 2>&1; then
+    REMOTE="origin"
+elif [ "$(printf '%s\n' "$REMOTES" | wc -l | tr -d ' ')" -eq 1 ]; then
+    REMOTE="$REMOTES"
+else
+    log "no origin or tracking remote configured for ${BRANCH} — commits retained locally, nothing pushed"
     exit 1
 fi
 
@@ -568,9 +635,9 @@ if [[ ! "$PUSH_TIMEOUT" =~ $PUSH_TIMEOUT_RE ]]; then
     PUSH_TIMEOUT=300
 fi
 if [ "$PUSH_TIMEOUT" != "0" ] && [ "$HAS_TIMEOUT" -eq 1 ]; then
-    push() { timeout "$PUSH_TIMEOUT" git push --quiet origin "$BRANCH"; }
+    push() { timeout "$PUSH_TIMEOUT" git push --quiet "$REMOTE" "$BRANCH"; }
 else
-    push() { git push --quiet origin "$BRANCH"; }
+    push() { git push --quiet "$REMOTE" "$BRANCH"; }
 fi
 
 if push 2>>"$LOG_FILE"; then

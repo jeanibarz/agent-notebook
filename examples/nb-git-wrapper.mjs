@@ -185,8 +185,13 @@ function resolveNbCliEntry() {
  */
 function ensureGitignore(dir) {
   const path = join(dir, '.gitignore');
-  if (existsSync(path)) return; // respect any existing ignore file — never overwrite
-  writeFileSync(path, DEFAULT_GITIGNORE.join('\n') + '\n');
+  if (lstatOrNull(path) !== null) return; // respect any existing file, symlink (even dangling), or non-regular entry
+  try {
+    writeFileSync(path, DEFAULT_GITIGNORE.join('\n') + '\n', { encoding: 'utf-8', flag: 'wx' });
+  } catch (e) {
+    if (e && (e.code === 'EEXIST' || e.code === 'ELOOP')) return;
+    throw e;
+  }
 }
 
 // How long a waiter spins for the lock before failing open and committing without
@@ -307,6 +312,9 @@ function tryStealStaleGitLock(lock, staleMs) {
     } else {
       if (st2.dev !== preDev || st2.ino !== preIno) return false;
       if (preBirth > 0 && st2.birthtimeMs > 0 && st2.birthtimeMs !== preBirth) return false;
+      // Re-prove age via birthtime inside `reap` (mkdir(reap) bumped mtime);
+      // fail safe (back off) when birthtime is 0/unsupported (parity with #620, issue #660).
+      if (!(st2.birthtimeMs > 0) || Date.now() - st2.birthtimeMs <= staleMs) return false;
     }
     const aside = `${lock}.stale.${process.pid}.${randomBytes(8).toString('hex')}`;
     renameSync(lock, aside);
@@ -334,7 +342,13 @@ function tryStealStaleGitLock(lock, staleMs) {
 async function releaseGitLock(lock, token) {
   if (token === null) {
     const st = lstatOrNull(lock);
-    if (st && st.isDirectory()) {
+    let ownerAbsent = false;
+    try {
+      lstatSync(join(lock, OWNER_FILE));
+    } catch (oerr) {
+      ownerAbsent = Boolean(oerr && oerr.code === 'ENOENT');
+    }
+    if (st && st.isDirectory() && ownerAbsent) {
       try {
         removeLockDir(lock);
       } catch {
@@ -414,12 +428,28 @@ async function withGitLock(dir, fn) {
         writeFileSync(join(lock, OWNER_FILE), token, { encoding: 'utf-8', flag: 'wx' });
         heldToken = token;
       } catch (werr) {
-        if (werr && (werr.code === 'ENOENT' || werr.code === 'EEXIST')) {
+        const code = werr && werr.code;
+        if (code === 'ENOENT' || code === 'EEXIST') {
           // Lock vanished or a foreign owner appeared before our token landed.
           if (Date.now() > deadline) break;
           continue;
         }
-        heldToken = null; // cannot prove ownership (e.g. ENOSPC); best-effort release
+        // Only treat ENOSPC/EDQUOT as an unowned hold after proving `lock` is
+        // still a real directory with no owner file (issue #660); other errors
+        // (ENOTDIR, ELOOP, EACCES, ...) must never let release remove a foreign lock.
+        const st = lstatOrNull(lock);
+        let ownerAbsent = false;
+        try {
+          lstatSync(join(lock, OWNER_FILE));
+        } catch (oerr) {
+          ownerAbsent = Boolean(oerr && oerr.code === 'ENOENT');
+        }
+        if ((code === 'ENOSPC' || code === 'EDQUOT') && st && st.isDirectory() && ownerAbsent) {
+          heldToken = null;
+          held = true;
+          break;
+        }
+        break;
       }
       held = true;
       break;
@@ -493,12 +523,28 @@ function shelfFiles(dir) {
   }
 }
 
-/** True when `dir` holds unmerged index paths or an in-progress merge/rebase (mirrors nb-backup.sh #399). */
+// Flags that take a following value token (mirrors VALUE_FLAGS in src/cli-args.ts).
+const VALUE_FLAGS = new Set(['--reason', '--note', '--limit', '--since', '--session', '--work-dir', '--hook', '--max-chars']);
+
+/** True when argv asks for help (mirrors src/cli-args.ts `helpRequest`, issue #660). */
+function isHelpRequest(argv) {
+  const cmd = (argv[0] ?? '').trim();
+  if (cmd === 'help' || cmd === '--help' || cmd === '-h') return true;
+  for (let i = 1; i < argv.length; i++) {
+    const tok = argv[i];
+    if (tok === '--') break;
+    if (VALUE_FLAGS.has(tok)) { i++; continue; }
+    if (tok === '--help' || tok === '-h') return true;
+  }
+  return false;
+}
+
+/** True when `dir` holds unmerged index paths or an in-progress merge/rebase/cherry-pick/revert (mirrors nb-backup.sh #399, #660). */
 function isGitInProgress(dir, env) {
   const read = (args) =>
     execFileSync('git', ['-C', dir, ...args], { stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000, env, encoding: 'utf-8' }).trim();
   if (read(['ls-files', '-u']) !== '') return true;
-  for (const gp of ['MERGE_HEAD', 'rebase-merge', 'rebase-apply']) {
+  for (const gp of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply']) {
     let gpath = '';
     try {
       gpath = read(['rev-parse', '--git-path', gp]);
@@ -510,9 +556,10 @@ function isGitInProgress(dir, env) {
   return false;
 }
 
-/** Whether this invocation may auto-commit (skips read-only commands, bare `nb describe <shelf>`, and NB_GIT_AUTOCOMMIT=0). */
+/** Whether this invocation may auto-commit (skips read-only commands, help requests, bare `nb describe <shelf>`, and NB_GIT_AUTOCOMMIT=0). */
 function shouldAutoCommit(argv) {
   if (process.env.NB_GIT_AUTOCOMMIT === '0') return false;
+  if (isHelpRequest(argv)) return false;
   const cmd = (argv[0] ?? '').trim();
   if (!MUTATING.has(cmd)) return false;
   if (cmd === 'describe' && cliPositionals(argv).length < 3) return false;
@@ -537,15 +584,21 @@ async function autoCommit(dir, argv, sessionTrailer = '', paths = null) {
     try {
       if (isGitInProgress(dir, env)) return; // never stage/commit a conflicted merge or rebase (issue #399)
       ensureGitignore(dir); // seed the ignore file BEFORE staging so the log is never added
-      // Stage every NON-shelf change (the seeded .gitignore, and whatever a bare
-      // `git add -A` would sweep), excluding the transient lock dir/owner file
-      // and any stale-lock rename-aside debris so they are never committed...
-      run(['add', '-A', '--', '.', ':(exclude)*.md', ':(exclude).nb-git.lock', ':(exclude).nb-git.lock.stale.*']);
-      // ...then add back ONLY the shelves THIS command wrote. A sibling wrapper's
-      // already-written .md is a different path, so it is never bundled into our
-      // commit — one commit per change, with an accurate message.
+      // Stage ONLY the shelves THIS command wrote FIRST, so a failed shelf
+      // `git add` (e.g. shelf matched by .gitignore) cannot leave .gitignore and
+      // stray files staged (issue #660).
       const shelves = paths ?? changedShelfPaths(cmd, args);
       if (shelves.length) run(['add', '-A', '--', ...shelves]);
+      // ...then stage every NON-shelf change (the seeded .gitignore, and whatever
+      // a bare `git add -A` would sweep), excluding the transient lock dir/owner
+      // file and any stale-lock rename-aside debris so they are never committed.
+      // Unstage on failure so a partial add leaves the index clean.
+      try {
+        run(['add', '-A', '--', '.', ':(exclude)*.md', ':(exclude).nb-git.lock', ':(exclude).nb-git.lock.stale.*']);
+      } catch (e) {
+        try { run(['reset', '-q']); } catch { /* fail-open */ }
+        throw e;
+      }
       try {
         run(['diff', '--cached', '--quiet']); // exit 0 → nothing staged → nothing to commit
         return;
@@ -633,7 +686,7 @@ async function main() {
   // mutating command — that git section is where the lock lives (see autoCommit).
   // `nb place own` and `nb place shared` (issue #548) move whole shelf files out of
   // or back into the shared notebook: commit there the shelves that appeared or went.
-  const placeMove = (argv[0] ?? '').trim() === 'place' && ['own', 'shared'].includes(cliPositionals(argv)[1] ?? '');
+  const placeMove = !isHelpRequest(argv) && (argv[0] ?? '').trim() === 'place' && ['own', 'shared'].includes(cliPositionals(argv)[1] ?? '');
   const shared = notebooksDir();
   const before = placeMove ? shelfFiles(shared) : null;
   const code = await mod.runNbCli(argv);

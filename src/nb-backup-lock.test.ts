@@ -515,7 +515,9 @@ exec "${real}" "$@"
   test('a stale lock (crashed holder) is reclaimed so the backup is never wedged', () => {
     writeFileSync(join(dir, 'shelf.md'), 'lesson\n', 'utf-8');
     mkdirSync(gitLock());
+    writeFileSync(join(gitLock(), 'owner'), '99999.0000000000000000');
     const old = new Date(Date.now() - 120_000);
+    utimesSync(join(gitLock(), 'owner'), old, old);
     utimesSync(gitLock(), old, old);
     const r = spawnSync('bash', [script], { env: envWith({ NB_BACKUP_GIT_LOCK_WAIT: '2' }), encoding: 'utf-8' });
     expect(r.status).toBe(0);
@@ -526,7 +528,9 @@ exec "${real}" "$@"
   test.skipIf(process.getuid?.() === 0)('an undeletable stale lock cannot spin the backup forever (bounded by the wait)', () => {
     writeFileSync(join(dir, 'shelf.md'), 'lesson\n', 'utf-8');
     mkdirSync(gitLock());
+    writeFileSync(join(gitLock(), 'owner'), '99999.0000000000000000');
     const old = new Date(Date.now() - 120_000);
+    utimesSync(join(gitLock(), 'owner'), old, old);
     utimesSync(gitLock(), old, old);
     chmodSync(dir, 0o555); // mv/rm of the lock fails
     try {
@@ -1063,6 +1067,110 @@ describe('nb-backup.sh scrubs inherited GIT_* env vars (issue #652)', () => {
       expect(execFileSync('git', ['-C', nb, 'show', '--name-only', '--format=', 'HEAD'], { encoding: 'utf-8' })).toContain('a.md');
       expect(execFileSync('git', ['-C', decoy, 'rev-list', '--count', 'HEAD'], { encoding: 'utf-8' }).trim()).toBe('1');
       expect(execFileSync('git', ['-C', decoy, 'status', '--porcelain'], { encoding: 'utf-8' }).trim()).toBe('?? secret.txt');
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('nb-backup.sh security and portability edge cases (issue #660)', () => {
+  test('ownerless lock with fresh or zero birthtime is NOT stolen', () => {
+    const lock = join(dir, '.nb-git.lock');
+    writeFileSync(join(dir, 'shelf.md'), 'lesson\n', 'utf-8');
+    mkdirSync(lock);
+    const old = new Date(Date.now() - 120_000);
+    utimesSync(lock, old, old);
+
+    // Fresh birthtime (only mtime back-dated) must not be stolen.
+    const r1 = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: dir, NB_BACKUP_GIT_LOCK_WAIT: '0' }, encoding: 'utf-8' });
+    expect(r1.status).toBe(0);
+    expect(existsSync(lock)).toBe(true);
+    expect(existsSync(join(lock, 'reap'))).toBe(false);
+
+    // Zero/unsupported birthtime also backs off (and GNU stat -f is never run when stat -c fails).
+    const bin = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-stat-'));
+    try {
+      const realStat = execFileSync('bash', ['-c', 'command -v stat'], { encoding: 'utf-8' }).trim();
+      writeFileSync(
+        join(bin, 'stat'),
+        `#!/bin/sh
+if [ "$1" = "--version" ]; then exec "${realStat}" "$@"; fi
+if [ "$1" = "-c" ] && [ "$2" = "%W" ]; then echo 0; exit 0; fi
+if [ "$1" = "-f" ]; then echo "ERROR: GNU stat -f called" >&2; exit 1; fi
+exec "${realStat}" "$@"
+`,
+        { mode: 0o755 },
+      );
+      const r2 = spawnSync('bash', [script], {
+        env: { ...process.env, NB_DIR: dir, NB_BACKUP_GIT_LOCK_WAIT: '0', PATH: `${bin}:${process.env.PATH ?? ''}` },
+        encoding: 'utf-8',
+      });
+      expect(r2.status).toBe(0);
+      expect(r2.stderr).not.toContain('GNU stat -f called');
+      expect(existsSync(lock)).toBe(true);
+    } finally {
+      rmSync(bin, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(process.platform === 'win32')('refuses symlinked .gitignore and deduplicates CRLF .gitignore entries', () => {
+    const outside = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-gi-'));
+    try {
+      const victim = join(outside, 'victim.txt');
+      writeFileSync(victim, 'untouched\n');
+      symlinkSync(victim, join(dir, '.gitignore'));
+      writeFileSync(join(dir, 'a.md'), 'lesson\n');
+      const rSym = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8' });
+      expect(rSym.status).toBe(0);
+      expect(readFileSync(victim, 'utf-8')).toBe('untouched\n');
+      expect(readFileSync(join(dir, '.nb-backup.log'), 'utf-8')).toContain('symlink');
+
+      unlinkSync(join(dir, '.gitignore'));
+      const crlf = ['.nb-usage.log*', '.nb.lock', '*.tmp', '.retro-*', '.nb-backup.*'].join('\r\n') + '\r\n';
+      writeFileSync(join(dir, '.gitignore'), crlf);
+      writeFileSync(join(dir, 'b.md'), 'lesson2\n');
+      const rCrlf = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8' });
+      expect(rCrlf.status).toBe(0);
+      const after = readFileSync(join(dir, '.gitignore'), 'utf-8');
+      expect(after).toBe(crlf);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  test('supports linked git worktree (.git file), non-origin sole remote, and fails loudly when lock fd cannot open', () => {
+    const base = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-wt-'));
+    const mainRepo = join(base, 'main');
+    const wt = join(base, 'wt');
+    const rem = join(base, 'backup.git');
+    try {
+      mkdirSync(mainRepo);
+      execFileSync('git', ['init', '-q', '-b', 'main', '--bare', rem]);
+      execFileSync('git', ['init', '-q', '-b', 'main', mainRepo]);
+      execFileSync('git', ['-C', mainRepo, 'config', 'user.email', 't@t']);
+      execFileSync('git', ['-C', mainRepo, 'config', 'user.name', 't']);
+      writeFileSync(join(mainRepo, 'init.md'), 'init\n');
+      execFileSync('git', ['-C', mainRepo, 'add', '.']);
+      execFileSync('git', ['-C', mainRepo, 'commit', '-qm', 'init']);
+      execFileSync('git', ['-C', mainRepo, 'worktree', 'add', '-q', '-b', 'wt', wt]);
+      execFileSync('git', ['-C', wt, 'remote', 'add', 'backup', rem]);
+      writeFileSync(join(wt, 'wt.md'), 'worktree lesson\n');
+
+      const r = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: wt }, encoding: 'utf-8' });
+      expect(r.status).toBe(0);
+      expect(r.stderr).not.toContain('is not a git repo');
+      expect(execFileSync('git', ['-C', rem, 'show', 'wt:wt.md'], { encoding: 'utf-8' })).toBe('worktree lesson\n');
+
+      if (hasFlock) {
+        const lockDir = join(wt, '.nb-backup.lock');
+        mkdirSync(lockDir);
+        const env: NodeJS.ProcessEnv = { ...process.env, NB_DIR: wt };
+        delete env.XDG_RUNTIME_DIR;
+        const rLock = spawnSync('bash', [script], { env, encoding: 'utf-8' });
+        expect(rLock.status).toBe(1);
+        expect(readFileSync(join(wt, '.nb-backup.log'), 'utf-8')).toContain('cannot open lock file');
+        expect(readFileSync(join(wt, '.nb-backup.log'), 'utf-8')).not.toContain('another nb-backup run is in progress');
+      }
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
