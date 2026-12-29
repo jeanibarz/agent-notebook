@@ -6038,6 +6038,44 @@ describe('merge, split, move and the stats inventory pluralise "line" (issue #46
 });
 
 describe('cli-args helper parity and edge cases (RFC decompose-cli-dispatcher P1)', () => {
+  test.each([
+    { argv: ['--note', '--reason'], reason: '' },
+    { argv: ['--note', '--reason', '--reason', 'other'], reason: 'other' },
+  ])('add keeps a flag-shaped note in argument order for $argv', async ({ argv, reason }) => {
+    const r = await run(['add', 's', 'lesson', ...argv, '--json']);
+    expect(r.code).toBe(0);
+    expect(parseUsage(dir).at(-1)).toMatchObject({ reason, note: '--reason' });
+  });
+
+  test('add rejects a duplicate --note even when both values are --reason', async () => {
+    const r = await run(['add', 's', 'lesson', '--note', '--reason', '--note', '--reason', '--json']);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain('--note given more than once');
+    expect(JSON.parse(r.out)).toMatchObject({ ok: false, error: { class: 'bad_args' } });
+    expect(existsSync(join(dir, 's.md'))).toBe(false);
+  });
+
+  test('retro uses the actual session when --work-dir has the value --session', async () => {
+    const r = await run(['retro', '--work-dir', '--session', '--session', 's1', '--json']);
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.out).session).toBe('s1');
+    expect(existsSync(join(dir, '.retro-s1'))).toBe(true);
+  });
+
+  test('brief reads --max-chars after a hook label of --max-chars', async () => {
+    const r = await run(['brief', '--hook', '--max-chars', '--max-chars', '50', '--json']);
+    expect(r.code).toBe(0);
+    expect(r.err).not.toContain('unrecognized --max-chars');
+    expect(parseUsage(dir).at(-1)!.note).toBe('--max-chars');
+  });
+
+  test('brief keeps a literal --json session and a separate global --json (issue #655)', async () => {
+    const r = await run(['brief', '--hook', '--session', '--session', '--json', '--json']);
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.out)).toMatchObject({ outcome: expect.any(String), text: expect.any(String) });
+    expect(parseUsage(dir).at(-1)).toMatchObject({ note: '--session', session: '_-json' });
+  });
+
   test('multi-flag groups accept a later flag value equal to an earlier flag name', async () => {
     const add = await run(['add', 's', 'x', '--reason', 'other', '--note', '--reason']);
     expect(add.code).toBe(0);

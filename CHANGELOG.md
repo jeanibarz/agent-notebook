@@ -15,6 +15,7 @@ versions are listed plainly.
 
 ### Fixed
 
+- **Read single-use value flags in argument order (`src/cli-args.ts`, #645).** `nb add s lesson --note --reason` now records the literal note `--reason`. A value that looks like another option no longer hides a duplicate, changes the session used by `nb retro`, or overrides the character budget for `nb brief`.
 - **Show full `nb vote` usage on missing or invalid direction, and flag shelf-less `nb vote <id> +1|-1` (`src/cli.ts`, #635).** Missing `<+1|-1>` and invalid vote-direction errors now include `usage: nb vote <shelf> <id[,id...]|query> +1|-1`, and 2-argument calls whose first operand is a 6-character hex id and second parses as a delta explicitly note that `<shelf>` must come first (keeping exit code `1` and `errorClass: 'bad_args'`, without scanning shelves).
 - **`.nb.json` is now read bounded and non-blocking (64 KiB cap, regular files only), and skipped by `enabled`, `project` and `completion`.** A symlink, FIFO, device or oversized `.nb.json` warns once on stderr and is ignored instead of hanging or leaking file contents, matching the usage log's safety rules; directories still warn with `EISDIR`.
 - **`nb status` now reports `broken_log` instead of `not_seen` when the notebooks folder is unwritable and `.nb-usage.log` does not exist yet.**

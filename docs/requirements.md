@@ -827,7 +827,11 @@ so `nb stats --exitcode || alert` (the #129 cron health-gate) silently stopped f
 trailing `--` are literal operands, never checked as flags; a value-taking flag's value
 token (`--note --json`) is consumed, never re-examined. An unknown *command* is unaffected —
 it keeps the exit-`2` [FR-CLI-002](#fr-cli-002) path, never downgraded to this exit-`1` one.
-*Proven by:* `cli.test.ts` → `describe('nb unknown-flag rejection (issue #267)')`.
+On mutations, `brief`, `retro`, `list` and `stale`, single-use value flags SHALL be read in
+argument order (issue #645). In `--note --reason --reason other`, only the second
+`--reason` is a flag. A repeated flag or a missing value SHALL fail with `bad_args`.
+*Proven by:* `cli.test.ts` → `describe('nb unknown-flag rejection (issue #267)')` and
+`describe('cli-args helper parity and edge cases (RFC decompose-cli-dispatcher P1)')`.
 
 <a id="fr-cli-010"></a>
 **FR-CLI-010 (Should).** `nb completion <bash|zsh>` SHALL print a static, offline,
