@@ -245,8 +245,9 @@ export function placeRefusal(place: Place, st: ProjectState | null, action: 'own
   let names: string[] = [];
   try {
     names = readdirSync(place.projectsDir);
-  } catch {
-    // no projects/ yet
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') throw e;
   }
   const twin = names.find((n) => n !== st.name && n.toLowerCase() === st.name);
   if (twin !== undefined) return `${join(place.projectsDir, JSON.stringify(twin).slice(1, -1))} differs from "${st.name}" only in letter case; rename or remove it first.`;

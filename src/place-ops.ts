@@ -195,8 +195,12 @@ export function allShelves(dir: string): string[] {
 function lessonsIn(dir: string, shelf: string): number {
   try {
     return readShelf(dir, shelf).entries.length;
-  } catch {
-    return 0;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') return 0;
+    // `readShelf` enforces MAX_SHELF_LEN (128); let longer on-disk filenames reach
+    // `linkAll` so it surfaces the real OS error (e.g. ENAMETOOLONG) instead.
+    if (e instanceof NbError && e.errorClass === 'bad_args') return 0;
+    throw e;
   }
 }
 
@@ -272,8 +276,10 @@ export function unfinishedMoves(projectsDir: string, project: string): Unfinishe
   let names: string[];
   try {
     names = readdirSync(projectsDir);
-  } catch {
-    return [];
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return [];
+    throw e;
   }
   const out: Unfinished[] = [];
   const prefix = `.old-${project}-`;
@@ -294,8 +300,9 @@ function freshLock(dir: string): boolean {
   try {
     const st = lstatSync(join(dir, '.nb.lock'));
     return st.isDirectory() && Date.now() - st.mtimeMs <= staleLockMs();
-  } catch {
-    return false;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') return false;
+    throw e;
   }
 }
 
@@ -379,8 +386,9 @@ export function linkAll(
     let st: BigIntStats;
     try {
       st = lstatSync(src, { bigint: true });
-    } catch {
-      continue; // removed meanwhile: nothing to move
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') continue; // removed meanwhile: nothing to move
+      throw e;
     }
     try {
       linkSync(src, dst);

@@ -296,8 +296,9 @@ export function strandedShelves(p: Place): string[] {
   if (p.kind !== 'own') return [];
   try {
     return allShelves(p.shared).filter((x) => x.toLowerCase().endsWith(`@${p.project!.name}`));
-  } catch {
-    return [];
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') return [];
+    throw e;
   }
 }
 
@@ -385,8 +386,10 @@ export function unfinishedOf(p: Place): ReturnType<typeof unfinishedMoves> {
   let names: string[];
   try {
     names = readdirSync(p.projectsDir);
-  } catch {
-    return [];
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return [];
+    throw e;
   }
   if (!names.some((n) => n.startsWith('.old-'))) return [];
   let st: ProjectState | null = p.project;
@@ -398,8 +401,10 @@ export function unfinishedOf(p: Place): ReturnType<typeof unfinishedMoves> {
   if (st === null || st.name === '' || (st.source !== 'env' && st.source !== 'remote')) return [];
   try {
     return unfinishedMoves(p.projectsDir, st.name).filter((u) => u.inProgress || u.shelves.length > 0);
-  } catch {
-    return [];
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return [];
+    throw e;
   }
 }
 

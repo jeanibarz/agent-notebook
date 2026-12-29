@@ -2,6 +2,7 @@ import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest';
 import { chmodSync, existsSync, unlinkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 
 const overrideUid = vi.hoisted(() => new Map<string, number>());
+const overrideReaddir = vi.hoisted(() => new Map<string, () => string[]>());
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
@@ -11,16 +12,22 @@ vi.mock('node:fs', async (importOriginal) => {
       const fake = overrideUid.get(String(args[0]));
       return fake === undefined ? st : Object.assign(Object.create(Object.getPrototypeOf(st)), st, { uid: fake });
     }) as typeof actual.lstatSync,
+    readdirSync: ((...args: Parameters<typeof actual.readdirSync>) => {
+      const hook = overrideReaddir.get(String(args[0]));
+      if (hook) return hook();
+      return actual.readdirSync(...args);
+    }) as typeof actual.readdirSync,
   };
 });
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { isWindowsDeviceName, resolvePlace, sharedWriteRefusal, type Place } from './place.js';
+import { isWindowsDeviceName, placeRefusal, resolvePlace, sharedWriteRefusal, type Place } from './place.js';
 import { setCallNoCreateDir, setLockTestHook, withLock } from './notebook.js';
 import { appendUsage } from './usage.js';
 import { runNbCli } from './cli.js';
+import { strandedShelves, unfinishedOf } from './cli-session.js';
 import type { ProjectState } from './project.js';
 
 // Issue #548 (FR-PLACE-001, -002, -004): a project has its own notebook when
@@ -44,6 +51,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   overrideUid.clear();
+  overrideReaddir.clear();
   try {
     chmodSync(projects, 0o755);
   } catch {
@@ -641,5 +649,53 @@ describe('nb with project folders, through the built CLI (FR-PLACE-001, -002, -0
     const text = readFileSync(join(projects, 'acme-app', 'x@acme-app.md'), 'utf-8');
     for (let i = 0; i < 20; i++) expect(text).toContain(`parallel lesson ${i}\n`);
     expect(shelves(shared)).toEqual([]);
+  });
+});
+
+describe('non-ENOENT readdirSync errors propagate in placeRefusal, strandedShelves, and unfinishedOf (issue #638)', () => {
+  const mkErr = (code: string): NodeJS.ErrnoException => Object.assign(new Error(`${code}: injected`), { code });
+
+  test('placeRefusal tolerates ENOENT/ENOTDIR and rethrows EACCES', () => {
+    const p: Place = { kind: 'shared', dir: shared, shared, projectsDir: projects, project: st(), reason: 'test', folders: [] };
+    overrideReaddir.set(projects, () => { throw mkErr('ENOENT'); });
+    expect(placeRefusal(p, st(), 'own')).toBeNull();
+    overrideReaddir.set(projects, () => { throw mkErr('ENOTDIR'); });
+    expect(placeRefusal(p, st(), 'own')).toBeNull();
+    overrideReaddir.set(projects, () => { throw mkErr('EACCES'); });
+    expect(() => placeRefusal(p, st(), 'own')).toThrow(expect.objectContaining({ code: 'EACCES' }));
+  });
+
+  test('strandedShelves tolerates ENOENT and rethrows EACCES', () => {
+    const p: Place = { kind: 'own', dir: join(projects, 'acme-app'), shared, projectsDir: projects, project: st(), reason: 'test', folders: ['acme-app'] };
+    overrideReaddir.set(shared, () => { throw mkErr('ENOENT'); });
+    expect(strandedShelves(p)).toEqual([]);
+    overrideReaddir.set(shared, () => { throw mkErr('EACCES'); });
+    expect(() => strandedShelves(p)).toThrow(expect.objectContaining({ code: 'EACCES' }));
+  });
+
+  test('unfinishedOf tolerates ENOENT/ENOTDIR and rethrows EACCES on initial and nested scans', () => {
+    const p: Place = { kind: 'shared', dir: shared, shared, projectsDir: projects, project: st(), reason: 'test', folders: [] };
+    overrideReaddir.set(projects, () => { throw mkErr('ENOENT'); });
+    expect(unfinishedOf(p)).toEqual([]);
+    overrideReaddir.set(projects, () => { throw mkErr('ENOTDIR'); });
+    expect(unfinishedOf(p)).toEqual([]);
+    overrideReaddir.set(projects, () => { throw mkErr('EACCES'); });
+    expect(() => unfinishedOf(p)).toThrow(expect.objectContaining({ code: 'EACCES' }));
+
+    let calls = 0;
+    overrideReaddir.set(projects, () => {
+      calls++;
+      if (calls === 1) return ['.old-acme-app-999999999-0123456789abcdef'];
+      throw mkErr('EACCES');
+    });
+    expect(() => unfinishedOf(p)).toThrow(expect.objectContaining({ code: 'EACCES' }));
+
+    calls = 0;
+    overrideReaddir.set(projects, () => {
+      calls++;
+      if (calls === 1) return ['.old-acme-app-999999999-0123456789abcdef'];
+      throw mkErr('ENOENT');
+    });
+    expect(unfinishedOf(p)).toEqual([]);
   });
 });

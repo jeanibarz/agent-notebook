@@ -1,5 +1,40 @@
 import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest';
 import { chmodSync, existsSync, linkSync, mkdirSync, renameSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+
+const fsErrs = vi.hoisted(() => ({
+  lstat: new Map<string, NodeJS.ErrnoException | ((path: string) => NodeJS.ErrnoException | undefined)>(),
+  readdir: new Map<string, NodeJS.ErrnoException | ((path: string) => NodeJS.ErrnoException | undefined)>(),
+  open: new Map<string, NodeJS.ErrnoException>(),
+}));
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  const maybeThrow = (
+    map: Map<string, NodeJS.ErrnoException | ((path: string) => NodeJS.ErrnoException | undefined)>,
+    p: unknown,
+  ): void => {
+    const key = String(p);
+    const entry = map.get(key);
+    if (!entry) return;
+    const err = typeof entry === 'function' ? entry(key) : entry;
+    if (err) throw err;
+  };
+  return {
+    ...actual,
+    lstatSync: ((...args: Parameters<typeof actual.lstatSync>) => {
+      maybeThrow(fsErrs.lstat, args[0]);
+      return actual.lstatSync(...args);
+    }) as typeof actual.lstatSync,
+    readdirSync: ((...args: Parameters<typeof actual.readdirSync>) => {
+      maybeThrow(fsErrs.readdir, args[0]);
+      return actual.readdirSync(...args);
+    }) as typeof actual.readdirSync,
+    openSync: ((...args: Parameters<typeof actual.openSync>) => {
+      const err = fsErrs.open.get(String(args[0]));
+      if (err) throw err;
+      return actual.openSync(...args);
+    }) as typeof actual.openSync,
+  };
+});
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,7 +64,12 @@ beforeEach(() => {
   own = join(projects, 'acme-app');
   mkdirSync(shared, { recursive: true });
 });
-afterEach(() => rmSync(tmp, { recursive: true, force: true }));
+afterEach(() => {
+  fsErrs.lstat.clear();
+  fsErrs.readdir.clear();
+  fsErrs.open.clear();
+  rmSync(tmp, { recursive: true, force: true });
+});
 
 const shelves = (dir: string): string[] => (existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith('.md')).sort() : []);
 const SHELF = '# desc: open when building\n+3 build with npm run build\n+1 run one test file at a time\n';
@@ -869,5 +909,55 @@ describe('unreadable folders abort instead of looking empty (#623)', () => {
     expect(existsSync(oldDir)).toBe(true);
     expect(shelves(oldDir)).toEqual(['build.md']);
     expect(shelves(shared)).toEqual([]);
+  });
+});
+
+describe('non-ENOENT FS errors propagate in place-ops catch blocks (issue #638)', () => {
+  const mkErr = (code: string): NodeJS.ErrnoException => Object.assign(new Error(`${code}: injected`), { code });
+
+  test('lessonsIn propagates EACCES/EFBIG from readShelf during placeOwn', async () => {
+    const file = join(shared, 'build@acme-app.md');
+    writeFileSync(file, SHELF);
+    fsErrs.open.set(file, mkErr('EACCES'));
+    await expect(placeOwn(shared, projects, 'acme-app')).rejects.toMatchObject({ code: 'EACCES' });
+    expect(existsSync(own)).toBe(false);
+    expect(existsSync(file)).toBe(true);
+
+    fsErrs.open.set(file, mkErr('EFBIG'));
+    await expect(placeOwn(shared, projects, 'acme-app')).rejects.toMatchObject({ code: 'EFBIG' });
+  });
+
+  test('freshLock propagates non-ENOENT lstatSync errors and returns false on ENOENT', () => {
+    const oldDir = join(projects, `.old-acme-app-${process.pid}-0123456789abcdef`);
+    mkdirSync(oldDir, { recursive: true, mode: 0o700 });
+    const lockPath = join(oldDir, '.nb.lock');
+    fsErrs.lstat.set(lockPath, mkErr('ENOENT'));
+    expect(unfinishedMoves(projects, 'acme-app')).toEqual([{ dir: oldDir, pid: process.pid, shelves: [], inProgress: false }]);
+
+    fsErrs.lstat.set(lockPath, mkErr('EACCES'));
+    expect(() => unfinishedMoves(projects, 'acme-app')).toThrow(expect.objectContaining({ code: 'EACCES' }));
+  });
+
+  test('unfinishedMoves propagates non-ENOENT readdirSync errors and tolerates ENOENT/ENOTDIR', () => {
+    fsErrs.readdir.set(projects, mkErr('ENOENT'));
+    expect(unfinishedMoves(projects, 'acme-app')).toEqual([]);
+    fsErrs.readdir.set(projects, mkErr('ENOTDIR'));
+    expect(unfinishedMoves(projects, 'acme-app')).toEqual([]);
+    fsErrs.readdir.set(projects, mkErr('EACCES'));
+    expect(() => unfinishedMoves(projects, 'acme-app')).toThrow(expect.objectContaining({ code: 'EACCES' }));
+  });
+
+  test('linkAll propagates non-ENOENT lstatSync(src) errors and skips ENOENT', () => {
+    mkdirSync(own, { recursive: true, mode: 0o700 });
+    const kept: { shelf: string; why: string }[] = [];
+    const missingSrc = join(shared, 'gone.md');
+    fsErrs.lstat.set(missingSrc, mkErr('ENOENT'));
+    expect(linkAll(shared, own, ['gone'], kept).size).toBe(0);
+    expect(kept).toEqual([]);
+
+    const badSrc = join(shared, 'unreadable.md');
+    writeFileSync(badSrc, SHELF);
+    fsErrs.lstat.set(badSrc, mkErr('EIO'));
+    expect(() => linkAll(shared, own, ['unreadable'], kept)).toThrow(expect.objectContaining({ code: 'EIO' }));
   });
 });
