@@ -776,9 +776,10 @@ describe('the one-line notice (issue #576)', () => {
       const row = parseUsage(d)[0]!;
       expect(row.note.length).toBeLessThanOrEqual(20);
       expect(row.note).toBe('a'.repeat(18) + '…');
-      const longEmojiPath = '/' + 'a'.repeat(511) + '😀' + 'z';
+      const longEmojiPath = '/' + 'a'.repeat(510) + '😀' + 'z';
       const notice = usageNotice({ refused: 'folder', path: longEmojiPath }, '');
       expect(notice).not.toBeNull();
+      expect(notice).toContain('/' + 'a'.repeat(510) + '...');
       expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(notice!)).toBe(false);
     } finally {
       if (prevMax === undefined) delete process.env.NB_MAX_CHARS;
