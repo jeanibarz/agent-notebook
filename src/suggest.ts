@@ -45,12 +45,12 @@ export function closestMatch(input: string, candidates: readonly string[]): stri
   if (needle === '') return undefined;
   // An exact candidate is not a typo to recover from (and never reaches the
   // recovery path anyway) — never "suggest" the input back to itself.
-  if (candidates.includes(needle)) return undefined;
+  if (candidates.includes(input.trim())) return undefined;
 
   let best: string | undefined;
   let bestDist = Infinity;
   for (const cand of candidates) {
-    const d = editDistance(needle, cand);
+    const d = editDistance(needle, cand.toLowerCase());
     if (d < bestDist) {
       bestDist = d;
       best = cand;
@@ -63,7 +63,7 @@ export function closestMatch(input: string, candidates: readonly string[]): stri
   // Otherwise an abbreviation: `input` is a prefix of a candidate (first match
   // wins under the caller's ordering), e.g. `desc` → `describe`.
   if (needle.length >= 3) {
-    const prefixHit = candidates.find((cand) => cand.startsWith(needle));
+    const prefixHit = candidates.find((cand) => cand.toLowerCase().startsWith(needle));
     if (prefixHit) return prefixHit;
   }
   return undefined;

@@ -407,14 +407,29 @@ function percentile(sorted: number[], p: number): number {
 
 /** Accepted `--since` window shape: a count followed by d (days), h (hours), or m (minutes). */
 const WINDOW_RE = /^(\d+)([dhm])$/;
+const DEFAULT_WINDOW_MS = 7 * 86_400_000;
+/** Largest accepted `--since` window (10 years): keeps bucket arrays and sparklines bounded. */
+const MAX_WINDOW_MS = 3650 * 86_400_000;
+
+function parseValidWindowMs(raw: string | undefined): number | null {
+  if (raw == null) return null;
+  const m = WINDOW_RE.exec(raw.trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (!Number.isSafeInteger(n) || n <= 0) return null;
+  const unitMs = m[2] === 'd' ? 86_400_000 : m[2] === 'h' ? 3_600_000 : 60_000;
+  const ms = n * unitMs;
+  return Number.isFinite(ms) && ms > 0 && ms <= MAX_WINDOW_MS ? ms : null;
+}
 
 /**
- * True when `raw` is a window `parseWindowMs` recognizes (Nd/Nh/Nm). Lets the
- * CLI tell a mistyped `--since` (which would silently fall back to the default)
- * apart from a genuinely valid one, so it can warn instead of misleading.
+ * True when `raw` is a window `parseWindowMs` recognizes (Nd/Nh/Nm) within the
+ * supported upper bound. Lets the CLI tell a mistyped or oversized `--since`
+ * (which falls back to the default) apart from a genuinely valid one, so it can
+ * warn instead of misleading.
  */
 export function isValidWindow(raw: string | undefined): boolean {
-  return raw != null && WINDOW_RE.test(raw.trim());
+  return parseValidWindowMs(raw) !== null;
 }
 
 /** The eight Unicode block glyphs, low→high, that `sparkline` scales counts over. */
@@ -447,9 +462,11 @@ const SPARK_ASCII = '0123456789';
  * `[]` → `''`; an all-zero (or all-equal-at-0) series → all floor glyphs.
  */
 export function sparkline(counts: number[], glyphs: string = SPARK_GLYPHS): string {
-  // `Math.max(...[])` is `-Infinity` (≤ 0), so this one branch also covers the
-  // empty series — `''.repeat(0)` is `''` — with no separate length guard.
-  const max = Math.max(...counts);
+  // Scan with a loop rather than `Math.max(...counts)` so a large series cannot
+  // overflow the call stack. Initializing to `-Infinity` preserves the empty-
+  // series behavior (`-Infinity <= 0` → `glyphs[0].repeat(0)` === `''`).
+  let max = -Infinity;
+  for (const c of counts) if (c > max) max = c;
   if (max <= 0) return glyphs[0].repeat(counts.length);
   // 0 → index 0 (floor); max → index (len-1) (top). For 0 ≤ c ≤ max the index is
   // always within [0, glyphs.length-1], so no clamp is needed.
@@ -501,9 +518,12 @@ const ACTIVITY_BUCKET_MS = 86_400_000;
  * already-windowed, scoped rows, so that sum equals the report's `totalCalls`.
  */
 export function activityByDay(tsList: number[], now: number, windowMs: number): number[] {
-  const nBuckets = Math.max(1, Math.ceil(windowMs / ACTIVITY_BUCKET_MS));
+  const maxBuckets = Math.ceil(MAX_WINDOW_MS / ACTIVITY_BUCKET_MS);
+  const rawBuckets = Number.isFinite(windowMs) && windowMs > 0 ? Math.ceil(windowMs / ACTIVITY_BUCKET_MS) : 1;
+  const nBuckets = Math.min(maxBuckets, Math.max(1, rawBuckets));
   const buckets = new Array<number>(nBuckets).fill(0);
   for (const t of tsList) {
+    if (!Number.isFinite(t)) continue;
     const age = now - t;
     const fromRight = Math.min(nBuckets - 1, Math.floor(Math.max(0, age) / ACTIVITY_BUCKET_MS));
     buckets[nBuckets - 1 - fromRight]++;
@@ -513,11 +533,7 @@ export function activityByDay(tsList: number[], now: number, windowMs: number): 
 
 /** Parse a window like `7d`, `12h`, `30m` into milliseconds. Default 7 days. */
 export function parseWindowMs(raw: string | undefined): number {
-  if (!raw) return 7 * 24 * 3600_000;
-  const m = WINDOW_RE.exec(raw.trim());
-  if (!m) return 7 * 24 * 3600_000;
-  const n = Number.parseInt(m[1], 10);
-  return n * (m[2] === 'd' ? 86_400_000 : m[2] === 'h' ? 3_600_000 : 60_000);
+  return parseValidWindowMs(raw) ?? DEFAULT_WINDOW_MS;
 }
 
 /**
@@ -766,22 +782,21 @@ function diagnosticSignals(recent: UsageRow[], existingShelves: ReadonlySet<stri
   //     downvoted in a DIFFERENT session → correct but mis-aimed. Needs a session
   //     on both votes; same-session reversals don't count (not "across sessions").
   {
-    const ups = new Map<string, Set<string>>(); // id → sessions it was upvoted in
-    const downs = new Map<string, Set<string>>(); // id → sessions it was downvoted in
-    const shelfOf = new Map<string, string>(); // id → shelf, for reporting
+    const ups = new Map<string, Set<string>>(); // shelf \u0000 id → sessions it was upvoted in
+    const downs = new Map<string, Set<string>>(); // shelf \u0000 id → sessions it was downvoted in
     for (const r of recent) {
       if (r.command !== 'vote' || r.session === '') continue;
       const target = r.outcome === 'up' ? ups : r.outcome === 'down' ? downs : null;
       if (!target) continue;
       for (const id of r.entries) {
-        let s = target.get(id);
-        if (!s) { s = new Set(); target.set(id, s); }
+        const k = `${r.role}\u0000${id}`;
+        let s = target.get(k);
+        if (!s) { s = new Set(); target.set(k, s); }
         s.add(r.session);
-        shelfOf.set(id, r.role);
       }
     }
-    for (const [id, upSessions] of ups) {
-      const downSessions = downs.get(id);
+    for (const [k, upSessions] of ups) {
+      const downSessions = downs.get(k);
       if (!downSessions) continue;
       // Reversal "across sessions" ⇔ some up-session differs from some down-session (O(1) on non-empty sets).
       const crossSession =
@@ -789,10 +804,13 @@ function diagnosticSignals(recent: UsageRow[], existingShelves: ReadonlySet<stri
         downSessions.size > 1 ||
         upSessions.values().next().value !== downSessions.values().next().value;
       if (!crossSession) continue;
+      const sep = k.indexOf('\u0000');
+      const shelf = k.slice(0, sep);
+      const id = k.slice(sep + 1);
       signals.push({
         kind: 'vote-reversal',
-        role: shelfOf.get(id) ?? '',
-        shelf: shelfOf.get(id) ?? '',
+        role: shelf,
+        shelf,
         entry: id,
         detail: `entry ${id} was upvoted and downvoted in different sessions — it may be correct but mis-aimed`,
       });
@@ -824,7 +842,11 @@ function diagnosticSignals(recent: UsageRow[], existingShelves: ReadonlySet<stri
       for (const r of rows) {
         if (r.command === 'search' && r.outcome === 'no-match') {
           lastFailedQuery = r.note !== '' ? r.note : '(query not recorded)';
+        } else if (r.command === 'search' && r.outcome === 'match') {
+          lastFailedQuery = null;
         } else if (r.command === 'add' && r.outcome === 'accepted' && lastFailedQuery !== null) {
+          const query = lastFailedQuery;
+          lastFailedQuery = null;
           const addId = r.entries[0] ?? '';
           const k = `${session}\u0000${addId}`;
           if (seen.has(k)) continue;
@@ -835,7 +857,7 @@ function diagnosticSignals(recent: UsageRow[], existingShelves: ReadonlySet<stri
             shelf: r.role,
             session,
             entry: addId !== '' ? addId : undefined,
-            detail: `a search for "${lastFailedQuery}" returned nothing, then a lesson was added to "${r.role}" in the same session — a coverage gap the notebook did not hold`,
+            detail: `a search for "${query}" returned nothing, then a lesson was added to "${r.role}" in the same session — a coverage gap the notebook did not hold`,
           });
         }
       }
@@ -913,7 +935,8 @@ export function stats(
 ): StatsReport {
   const scope = opts.shelf ?? opts.role;
   const now = opts.now ?? Date.now();
-  const windowMs = opts.windowMs ?? 7 * 24 * 3600_000;
+  const rawWindowMs = opts.windowMs ?? DEFAULT_WINDOW_MS;
+  const windowMs = Number.isFinite(rawWindowMs) && rawWindowMs > 0 && rawWindowMs <= MAX_WINDOW_MS ? rawWindowMs : DEFAULT_WINDOW_MS;
   const parsed = parseUsage(dir);
   // Parse each row's timestamp once per stats() call and reuse it across windowing,
   // loop detection, went-silent, failed-search sorting, ring coverage, and activity.
@@ -979,7 +1002,14 @@ export function stats(
       const lat = rows.map((r) => r.ms).sort((a, b) => a - b);
       const errors = rows.filter((r) => !r.ok).length;
       let lastUsed = '';
-      for (const r of rows) if (r.ts > lastUsed) lastUsed = r.ts;
+      let lastUsedMs = -Infinity;
+      for (const r of rows) {
+        const t = rowTs(r);
+        if (t > lastUsedMs) {
+          lastUsedMs = t;
+          lastUsed = r.ts;
+        }
+      }
       return {
         command,
         calls: rows.length,
@@ -1046,6 +1076,7 @@ export function stats(
     // real command that broke, so it never counts as "used historically".
     if (r.errorClass === 'unknown_subcommand') continue;
     const t = rowTs(r);
+    if (!Number.isFinite(t)) continue;
     lastSeen.set(r.command, Math.max(lastSeen.get(r.command) ?? 0, t));
   }
   // A hook that moved from `nb enabled` + `nb list` to `nb brief` / `nb retro`
@@ -1221,7 +1252,7 @@ export function stats(
     if (read.value!.conflict !== null) conflicts.push({ shelf, marker: read.value!.conflict });
     const lineCount = read.value!.entries.length;
     const adds = acceptedAdds.get(shelf) ?? 0;
-    const addsPerDay = adds / rateDays;
+    const addsPerDay = rateDays > 0 ? adds / rateDays : 0;
     notebooks.push({
       role: shelf,
       shelf,
@@ -1229,7 +1260,7 @@ export function stats(
       cap,
       adds,
       addsPerDay: Math.round(addsPerDay * 100) / 100,
-      retentionDays: lineCount >= cap && adds > 0 && retentionKnown ? Math.max(0.1, Math.round((cap / addsPerDay) * 10) / 10) : null, // floor 0.1d: never a misleading 0
+      retentionDays: lineCount >= cap && adds > 0 && addsPerDay > 0 && retentionKnown ? Math.max(0.1, Math.round((cap / addsPerDay) * 10) / 10) : null, // floor 0.1d: never a misleading 0
     });
   }
   const notebookTotals: NotebookTotals = {

@@ -204,9 +204,10 @@ export function retro(opts: RetroOptions): RetroResult {
 
   // 3. Sweep old sentinels. Ours was just written, so it is never a candidate.
   try {
+    const ownName = `.retro-${session}`;
     const cutoff = now() - retroTtlDays(env) * 86_400_000;
     for (const name of readdirSync(opts.dir)) {
-      if (!name.startsWith('.retro-')) continue;
+      if (!name.startsWith('.retro-') || name === ownName) continue;
       const p = join(opts.dir, name);
       try {
         if (statSync(p).mtimeMs < cutoff) unlinkSync(p);
@@ -640,7 +641,16 @@ export function brief(opts: BriefOptions): BriefResult {
   // empty value counts as unset, as `!env.NB_PROJECT_SLUG` below reads it); else, when the
   // store already holds a project shelf, the derived name, if it came from the remote
   // (a folder name could be shared by two unrelated repositories, FR-BRIEF-003).
-  let slug = (env.NB_PROJECT_SLUG ?? '').trim().slice(0, 128);
+  const rawSlug = (env.NB_PROJECT_SLUG ?? '').trim();
+  const slugEnd =
+    rawSlug.length > 128 &&
+    rawSlug.charCodeAt(127) >= 0xd800 &&
+    rawSlug.charCodeAt(127) <= 0xdbff &&
+    rawSlug.charCodeAt(128) >= 0xdc00 &&
+    rawSlug.charCodeAt(128) <= 0xdfff
+      ? 127
+      : 128;
+  let slug = rawSlug.length <= 128 ? rawSlug : rawSlug.slice(0, slugEnd);
   let derived = false;
   if (!env.NB_PROJECT_SLUG && opts.cwd !== null && (opts.layoutGroup === true || hasProjectShelf(opts.dir))) {
     const st = ask();

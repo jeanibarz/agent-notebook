@@ -262,7 +262,9 @@ export function readReleaseDate(version: string): string | null {
 export function releaseDateIn(text: string, version: string): string | null {
   const esc = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const m = new RegExp(`^## \\[${esc}\\](?:\\([^)\\n]*\\))? - (\\d{4}-\\d{2}-\\d{2})[ \\t]*$`, 'm').exec(text);
-  if (m === null || !Number.isFinite(Date.parse(m[1]!))) return null;
+  if (m === null) return null;
+  const ms = Date.parse(m[1]!);
+  if (!Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 10) !== m[1]) return null;
   return m[1]!;
 }
 
@@ -288,7 +290,7 @@ function messageFacts(deps: FactsDeps, home: string, sharedDir: string, project:
       if (f === null) continue;
       files.push({
         kind,
-        file: shown(f.file, homes, process.platform),
+        file: shown(f.file, homes, deps.platform),
         status: f.status,
         reason: f.status === 'refused' ? refusalCode(f.reason) : null,
       });
@@ -383,9 +385,13 @@ export function gatherFacts(input: FactsInput, overrides: Partial<FactsDeps> = {
   const all = merge(sharedRows, ownRows);
   const rows: StatusRow[] = [];
   let lastAddAt: string | null = null;
+  let lastAddMs = -Infinity;
   for (const x of all) {
     if (x.row !== null) rows.push(x.row);
-    if (x.addAccepted) lastAddAt = x.at;
+    if (x.addAccepted && x.atMs >= lastAddMs) {
+      lastAddMs = x.atMs;
+      lastAddAt = x.at;
+    }
   }
   let since: string | null = null;
   let sinceMs = Infinity;

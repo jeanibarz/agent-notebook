@@ -485,6 +485,13 @@ describe('nb retro sweeps old sentinels (FR-RETRO-003)', () => {
     expect(retroJson(r).outcome).toBe('already');
     expect(existsSync(old)).toBe(true);
   });
+
+  test('a tiny positive NB_RETRO_TTL_DAYS does not sweep the newly created sentinel (issue #657)', () => {
+    const first = nb(['retro', '--session', 's1', '--json'], { env: { NB_RETRO_TTL_DAYS: '1e-10' } });
+    const second = nb(['retro', '--session', 's1', '--json'], { env: { NB_RETRO_TTL_DAYS: '1e-10' } });
+    expect(retroJson(first).outcome).toBe('nudge');
+    expect(retroJson(second).outcome).toBe('already');
+  });
 });
 
 describe('nb retro fails open (FR-RETRO-001)', () => {

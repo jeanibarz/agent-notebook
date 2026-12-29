@@ -185,6 +185,12 @@ const LOG_KIND_WORDS = {
   'too-large': 'too large, and a folder named .nb-usage.log.1 keeps it from starting a new one',
 } as const;
 
+const LOG_FIX_WORDS = {
+  link: 'delete it (a link itself, not what it points to)',
+  folder: 'look inside it before you delete it',
+  special: 'delete it',
+} as const;
+
 function logWords(live: StatusFacts['live']): keyof typeof LOG_KIND_WORDS {
   return live.log === 'too-large' ? 'too-large' : (live.logKind ?? 'special');
 }
@@ -206,6 +212,28 @@ export const NAMES_HEADING = 'Names and paths (remove these lines before posting
 // ---------------------------------------------------------------------------
 
 const START_OUTCOMES = new Set(['index', 'layered', 'empty', 'off', 'broken']);
+const FUTURE_SLACK_MS = 5 * 60_000;
+
+/**
+ * Compare two row positions by timestamp (ties → later file position), falling
+ * back to file position whenever either row is dated far in the future (>5 min
+ * ahead of `now`) so a forged future row never outranks a later row.
+ */
+function compareRows(rows: readonly StatusRow[], aIx: number, bIx: number, now: number): number {
+  const a = rows[aIx]!;
+  const b = rows[bIx]!;
+  const future = a.atMs > now + FUTURE_SLACK_MS || b.atMs > now + FUTURE_SLACK_MS;
+  if (!future && a.atMs !== b.atMs) return a.atMs - b.atMs;
+  return aIx - bIx;
+}
+
+function newestOf(rows: readonly StatusRow[], ix: readonly number[], now: number): number {
+  let best = -1;
+  for (const i of ix) {
+    if (best === -1 || compareRows(rows, i, best, now) >= 0) best = i;
+  }
+  return best;
+}
 
 function evidence(r: StatusRow, now: number): RowEvidence {
   return {
@@ -260,16 +288,15 @@ export function decideStatus(f: StatusFacts, now: number): StatusDecision {
     if (r.command === 'brief' && START_OUTCOMES.has(r.outcome)) startIx.push(i);
     else if (r.command === 'retro' && r.outcome === 'nudge') endIx.push(i);
   });
-  const rowAt = (ix: number[]): StatusRow | null => (ix.length === 0 ? null : f.rows[ix[ix.length - 1]!]!);
-  const lastStartRow = rowAt(startIx);
-  const lastEndRow = rowAt(endIx);
-  const lastStartPos = startIx.length === 0 ? -1 : startIx[startIx.length - 1]!;
-  const lastEndPos = endIx.length === 0 ? -1 : endIx[endIx.length - 1]!;
-  const newestProjectPos = Math.max(lastStartPos, lastEndPos);
+  const lastStartPos = newestOf(f.rows, startIx, now);
+  const lastEndPos = newestOf(f.rows, endIx, now);
+  const lastStartRow = lastStartPos < 0 ? null : f.rows[lastStartPos]!;
+  const lastEndRow = lastEndPos < 0 ? null : f.rows[lastEndPos]!;
+  const newestProjectPos = newestOf(f.rows, [lastStartPos, lastEndPos].filter((i) => i >= 0), now);
   // A place that was `unknown` when a chat started writes an ok row with outcome `broken` and key `?`.
-  const lastUnknownBroken = rowAt(unknownBrokenIx);
-  const lastUnknownBrokenPos = unknownBrokenIx.length === 0 ? -1 : unknownBrokenIx[unknownBrokenIx.length - 1]!;
-  const lastOlder = rowAt(olderIx);
+  const lastUnknownBrokenPos = newestOf(f.rows, unknownBrokenIx, now);
+  const lastUnknownBroken = lastUnknownBrokenPos < 0 ? null : f.rows[lastUnknownBrokenPos]!;
+  const lastOlder = olderIx.length === 0 ? null : f.rows[olderIx[olderIx.length - 1]!]!;
   const lastOlderPos = olderIx.length === 0 ? -1 : olderIx[olderIx.length - 1]!;
 
   const lastStart = lastStartRow === null ? null : evidence(lastStartRow, now);
@@ -317,7 +344,8 @@ export function decideStatus(f: StatusFacts, now: number): StatusDecision {
   }
   const ownBroken = lastStartRow !== null && lastStartRow.outcome === 'broken';
   // A `?` row counts only when it is newer than this project's newest start or end row.
-  const noticedBroken = lastUnknownBroken !== null && lastUnknownBrokenPos > newestProjectPos;
+  const noticedBroken =
+    lastUnknownBrokenPos >= 0 && (newestProjectPos < 0 || compareRows(f.rows, lastUnknownBrokenPos, newestProjectPos, now) > 0);
   if (ownBroken || noticedBroken) {
     const row = ownBroken ? lastStartRow! : lastUnknownBroken!;
     // The live checks above passed, so the notebook opens now.
@@ -389,9 +417,10 @@ export function renderStatus(f: StatusFacts, d: StatusDecision, now: number): st
   const msgText = msgs.map((m) => `${m.file} ${m.status === 'used' ? 'used' : `refused (${REFUSAL_WORDS[m.reason ?? 'other']})`}`).join('; ');
   lines.push(`Message files: ${msgText === '' ? 'none' : msgText}${f.messages.state === 'unreadable' ? ' (the messages folder cannot be read)' : ''}`);
   if (f.live.log === 'not-file' || f.live.log === 'too-large') {
+    const kind = f.live.logKind ?? 'special';
     lines.push(
       f.live.log === 'not-file'
-        ? `Usage log: ${LOG_KIND_WORDS[logWords(f.live)]}; nb does not write it or read it. The lessons are not in it; delete it (a link itself, not what it points to) and nb starts a new log.`
+        ? `Usage log: ${LOG_KIND_WORDS[kind]}; nb does not write it or read it. The lessons are not in it; ${LOG_FIX_WORDS[kind]} and nb starts a new log.`
         : `Usage log: ${LOG_KIND_WORDS['too-large']}; nb does not write it. The lessons are not in either; remove .nb-usage.log.1 and nb starts a new log.`,
     );
   }

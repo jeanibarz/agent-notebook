@@ -31,6 +31,7 @@ import {
   entryId,
   escapeDiskName,
   maxChars,
+  noteRecovery,
   releaseLock,
   sanitizeLesson,
   stripLineControls,
@@ -213,10 +214,22 @@ function usageShelfField(shelf: string): string {
  * ring-count x per-row cap. Also applied to the equally caller-influenced
  * `session` column (issue #202), so no single free-text field can bloat a row.
  */
+/** Slice `s` to at most `maxUnits` UTF-16 code units without splitting a surrogate pair. */
+function sliceNoSplit(s: string, maxUnits: number): string {
+  if (s.length <= maxUnits) return s;
+  let end = maxUnits;
+  if (end > 0) {
+    const prev = s.charCodeAt(end - 1);
+    const next = s.charCodeAt(end);
+    if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end--;
+  }
+  return s.slice(0, end);
+}
+
 function capNote(note: string): string {
   const cap = maxChars();
   if (note.length <= cap) return note;
-  return note.slice(0, cap - 1) + '…';
+  return sliceNoSplit(note, cap - 1) + '…';
 }
 
 /**
@@ -742,12 +755,13 @@ export function appendUsage(
   // drained into a row that cannot be written.
   if (opts.noCreate === true && !existsSync(dir)) return 'no-folder';
   let fd: number | undefined;
+  const emptyRec: Recovery = { lockSteals: 0, tempReaps: 0 };
+  let rec: Recovery = emptyRec;
   try {
     if (opts.noCreate !== true) mkdirSync(dir, { recursive: true });
     const file = usageFile(dir);
     const at = new Date();
-    let rec = drainPendingRecovery();
-    let line = usageLine(shelf, command, ok, ms, meta, rec, at);
+    let line = usageLine(shelf, command, ok, ms, meta, emptyRec, at);
     const ring = usageRing();
     const budget = usageByteBudget();
     const rowBytes = Buffer.byteLength(line) + 1;
@@ -762,7 +776,9 @@ export function appendUsage(
     let size = fstatSync(fd).size;
     let trusted = state !== undefined && state.bytes === size;
     let rows = trusted ? state!.rows : countRows(fd, size, ring, budget);
-    let retryAt = state?.retryAt ?? 0;
+    // Gate retryAt on trusted so deleting, truncating, or replacing the log
+    // clears a stale backoff left in .nb-usage.log.count.
+    let retryAt = trusted ? state!.retryAt : 0;
 
     // Rotate before appending, so the row goes to the new live file. A failed or
     // busy rotation is tried again `usageRingSlack()` rows later (by size, which
@@ -772,14 +788,6 @@ export function appendUsage(
     const tooLarge = usageTooLargeBytes();
     if ((rows + 1 >= ring || size + rowBytes >= budget) && (size >= retryAt || size >= tooLarge)) {
       const rotated = rotateUsage(dir, ring, budget, rowBytes);
-      // A stale `.nb.lock` the rotation stole (issue #585) is tallied after the row
-      // was built: drain again, whatever the rotation's result, and build the row
-      // again with both counts. Only a call that tried to rotate gets here.
-      const late = drainPendingRecovery();
-      if (late.lockSteals > 0 || late.tempReaps > 0) {
-        rec = { lockSteals: rec.lockSteals + late.lockSteals, tempReaps: rec.tempReaps + late.tempReaps };
-        line = usageLine(shelf, command, ok, ms, meta, rec, at);
-      }
       if (rotated) {
         closeQuietly(fd);
         fd = undefined;
@@ -803,15 +811,25 @@ export function appendUsage(
       if (typeof prev === 'object' && prev.refused === 'folder') return { refused: 'folder', path: usagePrevFile(dir) };
       return { tooLarge: true, path: file };
     }
+    // Drain crash-recovery counts only once openLive, rotation, and the size cap
+    // have passed, so a refused or too-large log never drops them, and any stale
+    // lock stolen by rotation above (issue #585) lands on this same row.
+    rec = drainPendingRecovery();
+    if (rec.lockSteals > 0 || rec.tempReaps > 0) {
+      line = usageLine(shelf, command, ok, ms, meta, rec, at);
+    }
     // A previous writer may have crashed mid-row, leaving no final `\n`: a blind
     // append would glue our row onto theirs. A trusted sidecar proves the file
     // still ends with the `\n` we wrote.
     const lead = !trusted && !endsWithNewline(fd, size) ? '\n' : '';
     const buf = Buffer.from(`${lead}${line}\n`, 'utf-8');
     writeSync(fd, buf, 0, buf.length);
+    rec = emptyRec; // row is written; never re-queue if writeUsageState throws
     writeUsageState(dir, { rows: rows + 1, bytes: size + buf.length, retryAt });
     return 'written';
   } catch (e) {
+    if (rec.lockSteals > 0) noteRecovery('lock-steal', rec.lockSteals);
+    if (rec.tempReaps > 0) noteRecovery('temp-reap', rec.tempReaps);
     // The folder went away between the check above and the write: the caller logs elsewhere.
     if (opts.noCreate === true && (e as NodeJS.ErrnoException)?.code === 'ENOENT' && !existsSync(dir)) return 'no-folder';
     /* monitoring is best-effort; never fail a real operation because the log write failed */
@@ -831,7 +849,7 @@ export function usageNotice(result: AppendResult, home: string): string | null {
   if (typeof result === 'string') return null;
   let shown = result.path;
   if (home !== '' && isAbsolute(home) && home !== sep && shown.startsWith(home + sep)) shown = `~${shown.slice(home.length)}`;
-  shown = escapeDiskName(shown.length > 512 ? `${shown.slice(0, 512)}...` : shown);
+  shown = escapeDiskName(shown.length > 512 ? `${sliceNoSplit(shown, 512)}...` : shown);
   const head = `nb (the notebook): this use of the notebook was not recorded in its usage log, because ${shown}`;
   if ('tooLarge' in result) {
     return `${head} has grown past ${Math.round(usageTooLargeBytes() / (1024 * 1024))} MB and the notebook could not start a new one. Your lessons are not in that file; delete it and the notebook starts a new log.`;
