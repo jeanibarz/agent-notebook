@@ -568,15 +568,17 @@ export async function handlePlace(call: SessionCall): Promise<CommandOutcome> {
       const parts = [
         r.moved.length > 0 ? `moved ${r.moved.map(escapeDiskName).join(', ')} (${plural(r.lessons, 'lesson')})` : '',
         r.resumed.length > 0 ? `removed ${r.resumed.map(escapeDiskName).join(', ')}` : '',
+        r.kept.length > 0 ? `kept ${r.kept.map((k) => `${escapeDiskName(k.shelf)} (${escapeDiskName(k.why)})`).join(', ')}` : '',
+        r.left !== undefined ? `left ${escapeDiskName(r.left)} in place` : '',
       ].filter(Boolean);
-      return parts.length === 0
-        ? ' Nothing changed.'
-        : ` Finished an earlier \`nb place shared\` first (${parts.join(' and ')}), then stopped; ${escapeDiskName(own)} was left in place.`;
+      if (parts.length === 0) return ' Nothing changed.';
+      const status = r.left !== undefined || r.kept.length > 0 ? 'Partially resumed' : 'Finished';
+      return ` ${status} an earlier \`nb place shared\` first (${parts.join(' and ')}), then stopped; ${escapeDiskName(own)} was left in place.`;
     })();
     if (b !== undefined && b.foreign.length > 0) {
       throw new NbError(
         'bad_args',
-        `${own} holds files that are not lessons (${b.foreign.map(escapeDiskName).join(', ')}); move or remove them first.${prior}`,
+        `${escapeDiskName(own)} holds files that are not lessons (${b.foreign.map(escapeDiskName).join(', ')}); move or remove them first.${prior}`,
       );
     }
     if (b !== undefined && b.invalid !== undefined && b.invalid.length > 0) {

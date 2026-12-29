@@ -123,11 +123,13 @@ describe('doctor reporting gaps (issue #659)', () => {
 
   test('reports invalid UTF-8 bytes as unreadable and over-cap # desc: as lesson-too-long', () => {
     writeFileSync(join(dir, 'badutf8.md'), Buffer.from([0x80, 0xff]));
+    writeFileSync(join(dir, 'bomonly.md'), Buffer.from([0xef, 0xbb, 0xbf]));
     writeFileSync(join(dir, 'longdesc.md'), `# desc: ${'x'.repeat(201)}\n+1\tok\n`);
     const rep = doctor(dir);
     expect(rep.findings).toContainEqual(
       expect.objectContaining({ code: 'unreadable', shelf: 'badutf8', message: 'badutf8.md is not valid UTF-8' }),
     );
+    expect(rep.findings.filter((f) => f.shelf === 'bomonly')).toEqual([]);
     expect(rep.findings).toContainEqual(
       expect.objectContaining({ code: 'lesson-too-long', shelf: 'longdesc', line: 1 }),
     );

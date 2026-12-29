@@ -1015,18 +1015,20 @@ describe('nb-janitor correctness fixes (issue #661)', () => {
   test('escapes ANSI/OSC/control chars from usage shelf column and NB_DIR in human output and warnings (#656)', () => {
     const evilShelf = 'evil\x1b]0;PWNED\x07\x1b[31m';
     const evilIso = 'iso\x1b]0;ISO\x07';
-    const evilDir = mkdtempSync(join(tmpdir(), 'nb-jan-\x1b[31m-'));
-    try {
-      writeFileSync(join(evilDir, 'good.md'), '# desc: ok\n1\tone\n', 'utf-8');
-      symlinkSync(join(evilDir, 'nope'), join(evilDir, '.nb-usage.log'));
-      const rWarn = spawnSync('node', [janitor], { env: { ...process.env, NB_DIR: evilDir }, encoding: 'utf-8' });
-      expect(rWarn.status).toBe(0);
-      expect(rWarn.stdout).not.toMatch(/[\x1b\x07]/);
-      expect(rWarn.stderr).not.toMatch(/[\x1b\x07]/);
-      expect(rWarn.stdout).toContain('\\u001b[31m');
-      expect(rWarn.stderr).toContain('\\u001b[31m');
-    } finally {
-      rmSync(evilDir, { recursive: true, force: true });
+    if (process.platform !== 'win32') {
+      const evilDir = mkdtempSync(join(tmpdir(), 'nb-jan-\x1b[31m-'));
+      try {
+        writeFileSync(join(evilDir, 'good.md'), '# desc: ok\n1\tone\n', 'utf-8');
+        symlinkSync(join(evilDir, 'nope'), join(evilDir, '.nb-usage.log'));
+        const rWarn = spawnSync('node', [janitor], { env: { ...process.env, NB_DIR: evilDir }, encoding: 'utf-8' });
+        expect(rWarn.status).toBe(0);
+        expect(rWarn.stdout).not.toMatch(/[\x1b\x07]/);
+        expect(rWarn.stderr).not.toMatch(/[\x1b\x07]/);
+        expect(rWarn.stdout).toContain('\\u001b[31m');
+        expect(rWarn.stderr).toContain('\\u001b[31m');
+      } finally {
+        rmSync(evilDir, { recursive: true, force: true });
+      }
     }
 
     seed([

@@ -766,7 +766,7 @@ export async function placeShared(shared: string, own: string, project: string, 
     hooks.onLocked?.();
     const blocked = sharedBlockers(shared, own, project);
     if (blocked.foreign.length > 0 || blocked.clashes.length > 0 || (blocked.invalid?.length ?? 0) > 0) {
-      return { ...base, moved, renamed: renamedOf(moved), blocked };
+      return { ...base, moved, renamed: renamedOf(moved), blocked, ...(left === undefined ? {} : { left }) };
     }
     assertHeld(l, 'shared');
     const away = join(projectsDir, oldName(project));

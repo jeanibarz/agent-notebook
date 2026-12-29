@@ -165,10 +165,11 @@ describe('placeOwn and placeShared (FR-PLACE-003)', () => {
     expect(sharedBlockers(shared, own, 'acme-app')).toEqual({ foreign: [], clashes: [] });
   });
 
-  test.skipIf(process.platform === 'win32')('linkAll keeps case-insensitive destination collisions instead of creating both files (#659)', () => {
+  test('linkAll keeps case-insensitive destination collisions instead of creating both files (#659)', (ctx) => {
     mkdirSync(own, { recursive: true });
     writeFileSync(join(shared, 'Review@acme-app.md'), '+1 upper\n');
     writeFileSync(join(shared, 'review@acme-app.md'), '+1 lower\n');
+    if (readdirSync(shared).filter((n) => n.endsWith('.md')).length < 2) ctx.skip();
     const kept: { shelf: string; why: string }[] = [];
     const linked = linkAll(shared, own, ['Review@acme-app', 'review@acme-app'], kept);
     expect(linked.size).toBe(1);
@@ -763,6 +764,19 @@ describe('nb place own / shared through the built CLI (FR-PLACE-003)', { timeout
     expect(r.err).toContain(oldDir);
     expect(existsSync(oldDir)).toBe(false);
     expect(existsSync(join(shared, 'rescued@acme-app.md'))).toBe(true);
+
+    // Partially resumed `.old-*` (one shelf kept due to clash) + blocked `own` reports kept/left too.
+    const partialOld = join(projects, '.old-acme-app-999999998-0123456789abcdef');
+    mkdirSync(partialOld, { recursive: true, mode: 0o700 });
+    writeFileSync(join(partialOld, 'rescued.md'), '+1 duplicate still in old\n');
+    writeFileSync(join(partialOld, 'moved2.md'), '+1 moved ok\n');
+    const r2 = nb(['place', 'shared']);
+    expect(r2.code).toBe(1);
+    expect(r2.err).toContain('Partially resumed');
+    expect(r2.err).toContain('kept rescued');
+    expect(r2.err).toContain(partialOld);
+    expect(existsSync(join(partialOld, 'rescued.md'))).toBe(true);
+    expect(existsSync(join(shared, 'moved2@acme-app.md'))).toBe(true);
   });
 
   test.skipIf(isWin)('a place shared killed while it waits for the folder lock is finished by the next one [timing]', async () => {

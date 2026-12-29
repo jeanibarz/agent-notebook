@@ -1480,7 +1480,7 @@ export function readShelfFile(path: string, maxBytes = SHELF_MAX_BYTES, opts?: {
       throw errnoError('EFBIG', `EFBIG: file '${path}' exceeds maximum size of ${maxBytes} bytes`);
     }
     const buf = chunks.length === 0 ? null : chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
-    if (opts?.fatalUtf8) return buf === null ? '' : new TextDecoder('utf-8', { fatal: true }).decode(buf);
+    if (opts?.fatalUtf8) return buf === null ? '' : new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buf);
     return buf === null ? '' : buf.toString('utf8');
   } finally {
     if (fd !== undefined) {
