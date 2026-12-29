@@ -122,7 +122,14 @@ function safe<T>(fn: () => T, fallback: T): T {
 const FIELD_CAP = 512;
 
 function cap(s: string, n: number = FIELD_CAP): string {
-  return s.length > n ? `${s.slice(0, n)}...` : s;
+  if (s.length <= n) return s;
+  let end = n;
+  if (end > 0) {
+    const prev = s.charCodeAt(end - 1);
+    const next = s.charCodeAt(end);
+    if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end--;
+  }
+  return `${s.slice(0, end)}...`;
 }
 
 /** `p` with the home folder (either spelling) shown as `~`, matched on a path boundary. */

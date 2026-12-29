@@ -873,6 +873,13 @@ describe('every value shown is capped, escaped, and the home folder is ~ (design
     expect(shown('\n'.repeat(10_000), homes, 'linux').length).toBeLessThan(3500);
   });
 
+  test('cap() does not split a UTF-16 surrogate pair straddling the 512-unit boundary (#667)', () => {
+    const straddling = `${'a'.repeat(511)}😀tail`;
+    const out = shown(straddling, homes, 'linux');
+    expect(out).toBe(`${'a'.repeat(511)}...`);
+    expect(out).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/);
+  });
+
   test('hostile facts reach the detail block only escaped, one line each', () => {
     const f = gatherFacts(
       input({ cwd: '/work/a\nProject name: forged\u2028', place: { kind: 'shared', dir: '/nb\r\nx', shared: '/nb', reason: 'why\nforged' } }),
