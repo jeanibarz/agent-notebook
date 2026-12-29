@@ -66,7 +66,7 @@ describe('bash completion @-splitting and ambient IFS (issue #662)', () => {
       return [l.slice(0, idx), l.slice(idx + 1)];
     }));
     expect(lines.split.split(/\s+/).filter(Boolean).sort()).toEqual(['main', 'my-repo']);
-    expect(lines.at.split(/\s+/).filter(Boolean).sort()).toEqual(['@main', '@my-repo']);
+    expect(lines.at.split(/\s+/).filter(Boolean).sort()).toEqual(['main', 'my-repo']);
     expect(lines.empty.split(/\s+/).filter(Boolean).sort()).toEqual(['main', 'my-repo']);
     expect(lines.move2).toBe('other');
     expect(lines.move3.split(/\s+/).filter(Boolean).sort()).toEqual(['main', 'my-repo']);

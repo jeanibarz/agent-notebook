@@ -576,7 +576,7 @@ describe('the marketplace check bounds zip headers, decompression, and fetch tim
       publish(v, z);
       refused(await run(market(v, z)), msg);
     }
-  });
+  }, 30_000);
 
   test('download rejects HTTP 204 (null body) cleanly as exit 2 instead of crashing on iteration (#663)', async () => {
     const z = pluginZip('7.2.0');

@@ -362,7 +362,9 @@ _nb_complete() {
 
   cur="\${words[cword]-}"
   trim=""
-  if [ "$cur" != "$raw_cur" ] && [[ "$cur" == *"$raw_cur" ]]; then
+  if [ "$raw_cur" = "@" ] && [[ "\${COMP_WORDBREAKS:-@}" == *@* ]]; then
+    trim="$cur"
+  elif [ "$cur" != "$raw_cur" ] && [[ "$cur" == *"$raw_cur" ]]; then
     trim="\${cur%"$raw_cur"}"
   fi
 
