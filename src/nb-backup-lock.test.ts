@@ -1029,3 +1029,42 @@ describe('nb-backup.sh relative NB_DIR canonicalization (issue #651)', () => {
     }
   });
 });
+
+describe('nb-backup.sh scrubs inherited GIT_* env vars (issue #652)', () => {
+  test('ignores inherited GIT_DIR, GIT_WORK_TREE, and GIT_INDEX_FILE pointing at another repo', () => {
+    const base = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-gitenv-'));
+    const nb = join(base, 'nb');
+    const decoy = join(base, 'decoy');
+    try {
+      for (const r of [nb, decoy]) {
+        mkdirSync(r);
+        execFileSync('git', ['init', '-q', '-b', 'main', r]);
+        execFileSync('git', ['-C', r, 'config', 'user.email', 't@t']);
+        execFileSync('git', ['-C', r, 'config', 'user.name', 't']);
+        writeFileSync(join(r, 'init.md'), 'x\n');
+        execFileSync('git', ['-C', r, 'add', '.']);
+        execFileSync('git', ['-C', r, 'commit', '-qm', 'init']);
+      }
+      writeFileSync(join(nb, 'a.md'), '+1\tnb\n');
+      writeFileSync(join(decoy, 'secret.txt'), 'decoy\n');
+
+      const r = spawnSync('bash', [script], {
+        env: {
+          ...process.env,
+          NB_DIR: nb,
+          GIT_DIR: join(decoy, '.git'),
+          GIT_WORK_TREE: decoy,
+          GIT_INDEX_FILE: join(decoy, '.git', 'index'),
+        },
+        encoding: 'utf-8',
+      });
+      expect(r.status).toBe(0);
+      expect(execFileSync('git', ['-C', nb, 'rev-list', '--count', 'HEAD'], { encoding: 'utf-8' }).trim()).toBe('2');
+      expect(execFileSync('git', ['-C', nb, 'show', '--name-only', '--format=', 'HEAD'], { encoding: 'utf-8' })).toContain('a.md');
+      expect(execFileSync('git', ['-C', decoy, 'rev-list', '--count', 'HEAD'], { encoding: 'utf-8' }).trim()).toBe('1');
+      expect(execFileSync('git', ['-C', decoy, 'status', '--porcelain'], { encoding: 'utf-8' }).trim()).toBe('?? secret.txt');
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});

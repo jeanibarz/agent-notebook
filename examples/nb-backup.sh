@@ -55,6 +55,19 @@
 
 set -uo pipefail
 
+# Scrub inherited GIT_* vars that pin git to another repo/worktree/index
+# (mirrors NESTED_GIT_ENV_VARS in examples/nb-git-wrapper.mjs, issue #652).
+unset GIT_ALTERNATE_OBJECT_DIRECTORIES \
+    GIT_CEILING_DIRECTORIES \
+    GIT_COMMON_DIR \
+    GIT_CONFIG_COUNT \
+    GIT_CONFIG_PARAMETERS \
+    GIT_DIR \
+    GIT_INDEX_FILE \
+    GIT_OBJECT_DIRECTORY \
+    GIT_PREFIX \
+    GIT_WORK_TREE
+
 # A leading `~` / `~/` in NB_DIR is expanded here, exactly like the package does (issue #334):
 # a value set where no shell expands it (settings.json env, systemd, cron) would otherwise
 # create a literal `~` directory in the current project. `~user/...` is left alone.
