@@ -1568,7 +1568,9 @@ export function readShelf(dir: string, shelf: string): ShelfContents {
     // A merge-conflict marker is not a lesson (issue #333): record the first one
     // so callers can warn/refuse, but still parse the line below so show/list
     // output stays what a read would have produced before the guard.
-    if (conflict === null && isConflictMarker(line)) conflict = line;
+    // Strip trailing `\r` (e.g. `\r\r\n` lines) so bare markers still match (issue #681).
+    const markerLine = line.replace(/\r+$/, '');
+    if (conflict === null && isConflictMarker(markerLine)) conflict = markerLine;
     if (inMeta && META_RE.test(line)) {
       metaLines.push(line);
       continue;
@@ -1615,6 +1617,14 @@ function writeEntries(dir: string, shelf: string, entries: Entry[], metaLines?: 
     }
   }
   const body = lines.join('\n');
+  const content = lines.length ? body + '\n' : '';
+  const byteLen = Buffer.byteLength(content, 'utf8');
+  if (byteLen > SHELF_MAX_BYTES) {
+    throw errnoError(
+      'EFBIG',
+      `EFBIG: shelf '${shelf}' would be ${byteLen} bytes, exceeding maximum size of ${SHELF_MAX_BYTES} bytes`,
+    );
+  }
   // Per-process-unique temp path (issue #270). withLock serializes writers on a
   // healthy host, but its single-host mkdir spinlock can declare a slow holder
   // STALE and let a second process steal the lock while the first is still alive
@@ -1625,7 +1635,7 @@ function writeEntries(dir: string, shelf: string, entries: Entry[], metaLines?: 
   // degrades a stolen-lock overlap to a lost update (last rename wins), never a
   // torn file. reapLeftoverTemps sweeps both this and the legacy name.
   const tmp = `${file}.${process.pid}.tmp`;
-  writeFileDurable(file, tmp, lines.length ? body + '\n' : '');
+  writeFileDurable(file, tmp, content);
 }
 
 function unlinkQuietly(path: string): void {
@@ -2818,9 +2828,10 @@ export function listNotebooks(dir: string, opts: ListOptions = {}): NotebookList
       const { metaLines, entries, conflict } = read.value!;
       if (conflict !== null) conflicts.push({ shelf, marker: conflict });
       // Keep VT/FF here so `nb brief` can escape them visibly as `\u000b`/`\u000c`
-      // (FR-BRIEF-003); `renderList` cleans them for human `nb list` output.
+      // (FR-BRIEF-003); normalize tab/CR/LF/U+2028/U+2029 to spaces like
+      // `showJson`/`search` (issue #681), and `renderList` cleans VT/FF for `nb list`.
       const descRaw = getMetaValue(metaLines, DESC_KEY);
-      const desc = descRaw === null ? null : stripControlChars(descRaw);
+      const desc = descRaw === null ? null : stripControlChars(descRaw).replace(/[\t\r\n\u2028\u2029]+/g, ' ').replace(/^ +| +$/g, '');
       // Fall back to the top-scored lesson only when there is no explicit
       // description; `ordered` is score-desc with an insertion-order tie-break.
       const auto = desc === null && entries.length > 0 ? stripControlChars(ordered(entries)[0].e.text) : null;

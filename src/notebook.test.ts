@@ -7338,3 +7338,41 @@ describe('search dedup, META_RE line separators, duplicate metadata collapse, an
     }
   });
 });
+
+describe('writeEntries byte cap, CRLFCRLF conflict markers, and listNotebooks desc (issue #681)', () => {
+  test('writeEntries rejects a multi-byte shelf exceeding SHELF_MAX_BYTES with EFBIG before writing', async () => {
+    process.env.NB_MAX_LINES = '5000';
+    process.env.NB_MAX_CHARS = '2000';
+    const maxBytes = 16 * 1024 * 1024;
+    const seedLine = (i: number): string => `+99999\t${String(i).padStart(4, '0')}${'é'.repeat(1996)}`;
+    const lineBytes = Buffer.byteLength(seedLine(0) + '\n', 'utf8');
+    const count = Math.floor(maxBytes / lineBytes);
+    const seed = Array.from({ length: count }, (_, i) => seedLine(i)).join('\n') + '\n';
+    expect(Buffer.byteLength(seed, 'utf8')).toBeLessThanOrEqual(maxBytes);
+    expect(Buffer.byteLength(seed, 'utf8') + lineBytes).toBeGreaterThan(maxBytes);
+    const file = join(dir, 'big.md');
+    writeFileSync(file, seed, 'utf-8');
+
+    await expect(addEntry(dir, 'big', 'new ' + 'é'.repeat(1996))).rejects.toMatchObject({ code: 'EFBIG' });
+    // Existing shelf remains intact and readable.
+    expect(readShelf(dir, 'big').entries).toHaveLength(count);
+    expect(readdirSync(dir).filter((f) => f.endsWith('.tmp'))).toEqual([]);
+  });
+
+  test('readShelf detects bare conflict markers ending in CRLFCRLF and refuses mutations', async () => {
+    const file = join(dir, 'conf.md');
+    const raw = '<<<<<<<\r\r\n+1\tA\r\r\n=======\r\r\n+1\tB\r\r\n>>>>>>>\r\r\n';
+    writeFileSync(file, raw, 'utf-8');
+    expect(readShelf(dir, 'conf').conflict).toBe('<<<<<<<');
+    await expect(addEntry(dir, 'conf', 'third')).rejects.toMatchObject({ errorClass: 'corrupt' });
+    expect(readFileSync(file, 'utf-8')).toBe(raw);
+  });
+
+  test('listNotebooks normalizes tab/CR/U+2028/U+2029 in desc while preserving VT/FF for nb brief', () => {
+    writeFileSync(join(dir, 'd.md'), '# desc: good\rFAKE\tTAB\u2028LS\u2029PS\n+1\tlesson\n', 'utf-8');
+    writeFileSync(join(dir, 'vt.md'), '# desc: keep\u000bvt\u000cff\n+1\tlesson\n', 'utf-8');
+    const rows = listNotebooks(dir).rows;
+    expect(rows.find((r) => r.shelf === 'd')?.desc).toBe('good FAKE TAB LS PS');
+    expect(rows.find((r) => r.shelf === 'vt')?.desc).toBe('keep\u000bvt\u000cff');
+  });
+});
