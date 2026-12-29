@@ -68,6 +68,12 @@ describe('isDistStale', () => {
     expect(isDistStale(root)).toBe(true);
   });
 
+  test('package.json build script cleans dist/ before tsc so orphaned outputs do not persist (#669)', () => {
+    const pkg = JSON.parse(readFileSync(join(repo, 'package.json'), 'utf8')) as { scripts: { build: string } };
+    expect(pkg.scripts.build).toMatch(/rmSync\(['"]dist['"]/);
+    expect(pkg.scripts.build.indexOf('rmSync')).toBeLessThan(pkg.scripts.build.indexOf('tsc'));
+  });
+
   test('editing only a *.test.ts file does not make dist stale (tsc excludes tests)', () => {
     touch('src/cli.ts', 200);
     touch('dist/cli.js', 100);
