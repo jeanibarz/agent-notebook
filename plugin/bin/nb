@@ -21,7 +21,15 @@ case $self in
 esac
 i=0
 while [ -L "$self" ] && [ "$i" -lt 20 ]; do
-  link=$(readlink "$self" 2>/dev/null) || break
+  if command -v readlink >/dev/null 2>&1; then
+    link=$(readlink "$self" 2>/dev/null) || break
+  elif [ -x /usr/bin/readlink ]; then
+    link=$(/usr/bin/readlink "$self" 2>/dev/null) || break
+  elif [ -x /bin/readlink ]; then
+    link=$(/bin/readlink "$self" 2>/dev/null) || break
+  else
+    break
+  fi
   case $link in
     /*) self=$link ;;
     *)

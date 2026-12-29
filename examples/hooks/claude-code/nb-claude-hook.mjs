@@ -43,7 +43,8 @@ function main() {
     return;
   }
   if (!['session-start', 'subagent-start', 'stop'].includes(event)) {
-    process.stderr.write(`nb-claude-hook: unknown event "${event}" (session-start, subagent-start, stop, print-settings)\n`);
+    const safeEvent = event.replace(/[\x00-\x1f\x7f]/g, '?');
+    process.stderr.write(`nb-claude-hook: unknown event "${safeEvent}" (session-start, subagent-start, stop, print-settings)\n`);
     return;
   }
 
@@ -176,8 +177,8 @@ function main() {
   if (text !== '') {
     if (event === 'session-start') process.stdout.write(text);
     else if (event === 'subagent-start') {
-      process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SubagentStart', additionalContext: text.replace(/\n$/, '') } }));
-    } else process.stdout.write(JSON.stringify({ decision: 'block', reason: text.replace(/\n$/, '') }));
+      process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SubagentStart', additionalContext: text.replace(/\r?\n$/, '') } }));
+    } else process.stdout.write(JSON.stringify({ decision: 'block', reason: text.replace(/\r?\n$/, '') }));
   }
 }
 
@@ -309,7 +310,7 @@ function resolveNbCommand({
     return null;
   };
 
-  const pathValue = isWin ? (env.PATH ?? env.Path ?? '') : (env.PATH ?? '');
+  const pathValue = isWin ? (env.PATH || env.Path || '') : (env.PATH ?? '');
   const pathDirs = pathValue.split(pathDelim).filter((d) => p.isAbsolute(d));
 
   const bin = (env.NB_BIN ?? '').trim();
