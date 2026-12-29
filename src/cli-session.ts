@@ -244,7 +244,7 @@ export async function applyLayoutAtStart(env: NodeJS.ProcessEnv, memo: HookMemo 
  * Returns the usage-log `outcome` string; `handlePlace` assigns it to `meta.outcome`.
  */
 export async function placeDefault(p: Place, value: string | undefined, extra: string | undefined, json: boolean): Promise<string> {
-  if (extra !== undefined) throw new NbError('bad_args', `unexpected extra argument "${extra}" for \`nb place default\``);
+  if (extra !== undefined) throw new NbError('bad_args', `unexpected extra argument "${escapeDiskName(extra)}" for \`nb place default\``);
   const nbDirSet = p.kind === 'env';
   if (value === undefined) {
     const r = readLayout(p.projectsDir);
@@ -252,7 +252,7 @@ export async function placeDefault(p: Place, value: string | undefined, extra: s
     return 'default';
   }
   if (!(LAYOUT_VALUES as readonly string[]).includes(value)) {
-    throw new NbError('bad_args', `unknown choice "${value}" for \`nb place default\` (use shared, own or ask)`);
+    throw new NbError('bad_args', `unknown choice "${escapeDiskName(value)}" for \`nb place default\` (use shared, own or ask)`);
   }
   const choice = value as Layout;
   try {
@@ -524,10 +524,10 @@ export async function handlePlace(call: SessionCall): Promise<CommandOutcome> {
     return;
   }
   if (action !== undefined && action !== 'own' && action !== 'shared') {
-    throw new NbError('bad_args', `unknown action "${action}" for \`nb place\` (use \`nb place\`, \`nb place own\`, \`nb place shared\` or \`nb place default\`)`);
+    throw new NbError('bad_args', `unknown action "${escapeDiskName(action)}" for \`nb place\` (use \`nb place\`, \`nb place own\`, \`nb place shared\` or \`nb place default\`)`);
   }
   const extraOperand = args.slice(2)[0];
-  if (extraOperand !== undefined) throw new NbError('bad_args', `unexpected extra argument "${extraOperand}" for \`nb place\``);
+  if (extraOperand !== undefined) throw new NbError('bad_args', `unexpected extra argument "${escapeDiskName(extraOperand)}" for \`nb place\``);
   const p = place!;
   if (action === undefined) {
     const layout = layoutOf(p);
@@ -680,7 +680,7 @@ export function handleRetro(call: SessionCall): CommandOutcome {
   // No positional operand: anything left besides the command word was
   // unexpected (a stray word, or an operand after a `--` terminator).
   const extraOperand = rest.slice(1).concat(operands)[0];
-  if (extraOperand !== undefined) throw new NbError('bad_args', `unexpected extra argument "${extraOperand}" for \`nb retro\``);
+  if (extraOperand !== undefined) throw new NbError('bad_args', `unexpected extra argument "${escapeDiskName(extraOperand)}" for \`nb retro\``);
   if (sessionRaw === undefined) throw new NbError('bad_args', 'missing --session <id> (the harness session id; pass --session "" when there is none)');
   // The marker lives in the shared notebook whatever the place (issue #548), so a
   // session that changes project, or a project that gets its own notebook, is

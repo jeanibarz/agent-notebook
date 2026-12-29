@@ -7,6 +7,7 @@ import {
   assertOperandCount,
   extractSingleOptions,
   LIST_DEFAULT_LIMIT,
+  LIST_MAX_ARGS,
   need,
   parseNonNegIntFlag,
   SEARCH_DEFAULT_LIMIT,
@@ -18,6 +19,7 @@ import { doctor, renderDoctor } from './doctor.js';
 import { resolveEnabled } from './enabled.js';
 import {
   assertSafeShelf,
+  escapeDiskName,
   listNotebooks,
   listShelves,
   NbError,
@@ -190,12 +192,12 @@ export function handleStats(call: QueryCall): CommandOutcome {
   if (sawSince && !isValidWindow(sinceVal)) {
     warnDefaultedFlag(
       json,
-      `nb stats: unrecognized --since '${sinceVal ?? ''}' (use Nd/Nh/Nm); showing 7d\n`,
+      `nb stats: unrecognized --since '${escapeDiskName(sinceVal ?? '')}' (use Nd/Nh/Nm); showing 7d\n`,
       { command: 'stats', flag: '--since', value: sinceVal ?? '', usedDefault: '7d' },
     );
   }
   const windowMs = sawSince ? parseWindowMs(sinceVal) : undefined;
-  const maybeShelf = positional[0] ?? operands.find((a) => !a.startsWith('--'));
+  const maybeShelf = positional[0] ?? operands[0];
   setShelf(maybeShelf ?? '-');
   // Compute the report once: both the --json dump and the human render
   // consume it, and the --exit-code gate reads its anomaly count.
@@ -223,8 +225,8 @@ export function handleStats(call: QueryCall): CommandOutcome {
     }
     if (!exists) {
       const near = closestShelf(maybeShelf, listShelves(dir));
-      const hint = near ? ` — did you mean "${near}"?` : '';
-      process.stderr.write(`nb stats: no shelf named "${maybeShelf}"${hint}\n`);
+      const hint = near ? ` — did you mean "${escapeDiskName(near)}"?` : '';
+      process.stderr.write(`nb stats: no shelf named "${escapeDiskName(maybeShelf)}"${hint}\n`);
     }
   }
   // `--json` emits the raw StatsReport (stable, machine-readable) so a
@@ -271,10 +273,18 @@ export function handlePath(call: QueryCall): CommandOutcome {
   // operands, so `nb path -- --usage` is validated as a shelf name and
   // combining `--usage` with a shelf operand is rejected (issue #655).
   const preTerm = flagArgs.slice(1);
-  const wantUsage = preTerm.includes('--usage');
-  const maybeShelf = preTerm.filter((a) => a !== '--usage').concat(operands)[0];
+  const usageCount = preTerm.filter((a) => a === '--usage').length;
+  if (usageCount > 1) {
+    throw new NbError('bad_args', '--usage given more than once for `nb path` — pass it once');
+  }
+  const wantUsage = usageCount === 1;
+  const pathOperands = preTerm.filter((a) => a !== '--usage').concat(operands);
+  const maybeShelf = pathOperands[0];
   if (wantUsage && maybeShelf !== undefined) {
-    throw new NbError('bad_args', `unexpected argument "${maybeShelf}" with \`nb path --usage\``);
+    throw new NbError('bad_args', `unexpected argument "${escapeDiskName(maybeShelf)}" with \`nb path --usage\``);
+  }
+  if (pathOperands.length > 1) {
+    throw new NbError('bad_args', `unexpected extra argument "${escapeDiskName(pathOperands[1]!)}" for \`nb path\``);
   }
   // The resolved FILE this invocation points at, or null when it resolves to
   // the notebooks dir itself (the no-shelf case). `dir` is always the
@@ -322,6 +332,7 @@ export function handleList(call: QueryCall): CommandOutcome {
   const { values: listFlags, rest: listRest } = extractSingleOptions(flagArgs, ['--limit'], cmd);
   const limitRaw = listFlags['--limit'];
   const listArgs = listRest.concat(operands);
+  assertOperandCount(cmd, listArgs, LIST_MAX_ARGS);
   // Forgiving like `stats --since`: an unparseable --limit warns on
   // stderr (stdout/JSON stays clean) and falls back to the default,
   // rather than rejecting — the least-surprising path.

@@ -1,6 +1,6 @@
 import { LIST_DEFAULT_LIMIT, SEARCH_DEFAULT_LIMIT, STALE_DEFAULT_LIMIT } from './cli-args.js';
 import { KNOWN_COMMANDS } from './commands.js';
-import { NbError } from './notebook.js';
+import { escapeDiskName, NbError } from './notebook.js';
 
 /**
  * Row cap the emitted shell-completion scripts pass to `nb list` (issue #456). A
@@ -307,7 +307,7 @@ export function completionScript(shell: string): string {
   const shelfCase = SHELF_FIRST_COMMANDS.join('|');
   if (shell === 'bash') return bashCompletion(commands, shelfCase);
   if (shell === 'zsh') return zshCompletion(commands, shelfCase);
-  throw new NbError('bad_args', `unknown shell "${shell}" for \`nb completion\` — supported shells: bash, zsh`);
+  throw new NbError('bad_args', `unknown shell "${escapeDiskName(shell)}" for \`nb completion\` — supported shells: bash, zsh`);
 }
 
 /** The bash completion script, with the command set and shelf-command case interpolated. */
