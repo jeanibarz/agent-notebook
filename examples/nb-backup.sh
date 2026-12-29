@@ -63,6 +63,20 @@ case "${NB_DIR:-}" in
   "~/"*) NB_DIR="$HOME/${NB_DIR#\~/}" ;;
 esac
 NB_DIR="${NB_DIR:-${HOME}/.agent-notebook/notebooks}"
+
+if [ ! -d "${NB_DIR}/.git" ]; then
+    echo "nb-backup: ${NB_DIR} is not a git repo — nothing to back up." >&2
+    echo "           Set it up once:  (cd \"${NB_DIR}\" && git init && git remote add origin <url>)" >&2
+    exit 0
+fi
+
+# Canonicalize NB_DIR before constructing LOG_FILE/LOCK_FILE/GIT_LOCK so a
+# relative NB_DIR still resolves cleanly after `cd "$NB_DIR"` (issue #651).
+NB_DIR="$(CDPATH='' cd -- "$NB_DIR" && pwd)" || {
+    echo "nb-backup: cannot access ${NB_DIR}" >&2
+    exit 1
+}
+
 LOG_FILE="${NB_DIR}/.nb-backup.log"
 # Keep the lock in a user-owned, non-shared location so it can't collide with or
 # be squatted/symlink-attacked by another user on a multi-user host (CWE-377).
@@ -112,14 +126,6 @@ ensure_gitignore() {
         log "seeded .gitignore pattern(s): ${missing[*]}"
     fi
 }
-
-if [ ! -d "${NB_DIR}/.git" ]; then
-    echo "nb-backup: ${NB_DIR} is not a git repo — nothing to back up." >&2
-    echo "           Set it up once:  (cd \"${NB_DIR}\" && git init && git remote add origin <url>)" >&2
-    exit 0
-fi
-
-mkdir -p "$NB_DIR" 2>/dev/null || true
 
 # Rotate the log if >1 MB so it never grows unbounded. `wc -c` is portable.
 if [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)" -gt 1048576 ]; then

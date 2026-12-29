@@ -993,3 +993,39 @@ describe('nb-backup.sh git-identity diagnostic (issue #308)', () => {
     expect(log).not.toMatch(/no git identity/i);
   });
 });
+
+describe('nb-backup.sh relative NB_DIR canonicalization (issue #651)', () => {
+  test('relative NB_DIR commits, logs, releases lock, and pushes without <NB_DIR>/<NB_DIR> errors', () => {
+    const base = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-rel-'));
+    const nb = join(base, 'nb');
+    const rem = join(base, 'rem.git');
+    try {
+      mkdirSync(nb);
+      execFileSync('git', ['init', '-q', '-b', 'main', '--bare', rem]);
+      execFileSync('git', ['init', '-q', '-b', 'main', nb]);
+      execFileSync('git', ['-C', nb, 'config', 'user.email', 't@t']);
+      execFileSync('git', ['-C', nb, 'config', 'user.name', 't']);
+      execFileSync('git', ['-C', nb, 'remote', 'add', 'origin', rem]);
+      writeFileSync(join(nb, 'init.md'), '+1\tinit\n');
+      execFileSync('git', ['-C', nb, 'add', '.']);
+      execFileSync('git', ['-C', nb, 'commit', '-qm', 'init']);
+      writeFileSync(join(nb, 'a.md'), '+1\tnew\n');
+
+      const r = spawnSync('bash', [script], {
+        cwd: base,
+        env: { ...process.env, NB_DIR: 'nb' },
+        encoding: 'utf-8',
+      });
+      expect(r.status).toBe(0);
+      expect(r.stderr).toBe('');
+      expect(existsSync(join(nb, 'nb'))).toBe(false);
+      expect(existsSync(join(nb, '.nb-git.lock'))).toBe(false);
+      const log = readFileSync(join(nb, '.nb-backup.log'), 'utf-8');
+      expect(log).toContain('committed straggler changes');
+      expect(log).toContain('pushed main OK');
+      expect(execFileSync('git', ['-C', rem, 'show', 'main:a.md'], { encoding: 'utf-8' })).toBe('+1\tnew\n');
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
