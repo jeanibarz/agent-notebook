@@ -36,8 +36,15 @@ function conflict(mode: 'merge' | 'rebase'): void {
   else git(a, 'rebase', 'origin/main');
 }
 
+function isolatedEnv(nbDir: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, NB_DIR: nbDir, ...extra };
+  // Isolate XDG_RUNTIME_DIR so parallel Vitest suites do not contend on one host-wide flock file (issue #673).
+  delete env.XDG_RUNTIME_DIR;
+  return env;
+}
+
 function run() {
-  const r = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: a }, encoding: 'utf-8' });
+  const r = spawnSync('bash', [script], { env: isolatedEnv(a), encoding: 'utf-8' });
   return { status: r.status, log: readFileSync(join(a, '.nb-backup.log'), 'utf-8') };
 }
 
@@ -90,7 +97,7 @@ describe('nb-backup.sh refuses to conclude a conflicted merge/rebase (issue #399
     mkdirSync(lock);
     const before = remoteReview();
     const r = spawnSync('bash', [script], {
-      env: { ...process.env, NB_DIR: a, NB_BACKUP_GIT_LOCK_WAIT: '0' },
+      env: isolatedEnv(a, { NB_BACKUP_GIT_LOCK_WAIT: '0' }),
       encoding: 'utf-8',
     });
     const log = readFileSync(join(a, '.nb-backup.log'), 'utf-8');
@@ -114,7 +121,7 @@ describe('nb-backup.sh refuses to conclude a conflicted merge/rebase (issue #399
     writeFileSync(join(binDir, 'git'), `#!/bin/sh\nif [ "$1" = "add" ] && [ "$2" = "-A" ]; then exit 128; fi\nexec "${realGit}" "$@"\n`);
     chmodSync(join(binDir, 'git'), 0o755);
     const r = spawnSync('bash', [script], {
-      env: { ...process.env, NB_DIR: a, PATH: `${binDir}:${process.env.PATH ?? ''}` },
+      env: isolatedEnv(a, { PATH: `${binDir}:${process.env.PATH ?? ''}` }),
       encoding: 'utf-8',
     });
     const log = readFileSync(join(a, '.nb-backup.log'), 'utf-8');
@@ -139,7 +146,7 @@ describe('nb-backup.sh refuses to conclude a conflicted merge/rebase (issue #399
     writeFileSync(join(binDir, 'git'), `#!/bin/sh\ncase "$*" in *"diff --cached --quiet"*) exit 128;; esac\nexec "${realGit}" "$@"\n`);
     chmodSync(join(binDir, 'git'), 0o755);
     const r = spawnSync('bash', [script], {
-      env: { ...process.env, NB_DIR: a, PATH: `${binDir}:${process.env.PATH ?? ''}` },
+      env: isolatedEnv(a, { PATH: `${binDir}:${process.env.PATH ?? ''}` }),
       encoding: 'utf-8',
     });
     const log = readFileSync(join(a, '.nb-backup.log'), 'utf-8');
@@ -183,7 +190,7 @@ describe('nb-backup.sh refuses to conclude a conflicted merge/rebase (issue #399
     git(nb, 'config', 'user.name', 't');
     git(nb, 'remote', 'add', 'origin', r2);
     writeFileSync(join(nb, 'a.md'), '+1\thello\n');
-    const r = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: nb }, encoding: 'utf-8' });
+    const r = spawnSync('bash', [script], { env: isolatedEnv(nb), encoding: 'utf-8' });
     const log = readFileSync(join(nb, '.nb-backup.log'), 'utf-8');
     expect(r.status).toBe(0);
     expect(log).toContain(`pushed ${branch} OK`);

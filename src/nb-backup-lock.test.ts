@@ -935,6 +935,7 @@ describe('nb-backup.sh git-identity diagnostic (issue #308)', () => {
         'GIT_COMMITTER_EMAIL',
         'EMAIL',
         'XDG_CONFIG_HOME',
+        'XDG_RUNTIME_DIR',
       ]) {
         delete env[v];
       }
@@ -1015,9 +1016,11 @@ describe('nb-backup.sh relative NB_DIR canonicalization (issue #651)', () => {
       execFileSync('git', ['-C', nb, 'commit', '-qm', 'init']);
       writeFileSync(join(nb, 'a.md'), '+1\tnew\n');
 
+      const env: NodeJS.ProcessEnv = { ...process.env, NB_DIR: 'nb' };
+      delete env.XDG_RUNTIME_DIR;
       const r = spawnSync('bash', [script], {
         cwd: base,
-        env: { ...process.env, NB_DIR: 'nb' },
+        env,
         encoding: 'utf-8',
       });
       expect(r.status).toBe(0);
@@ -1052,14 +1055,16 @@ describe('nb-backup.sh scrubs inherited GIT_* env vars (issue #652)', () => {
       writeFileSync(join(nb, 'a.md'), '+1\tnb\n');
       writeFileSync(join(decoy, 'secret.txt'), 'decoy\n');
 
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        NB_DIR: nb,
+        GIT_DIR: join(decoy, '.git'),
+        GIT_WORK_TREE: decoy,
+        GIT_INDEX_FILE: join(decoy, '.git', 'index'),
+      };
+      delete env.XDG_RUNTIME_DIR;
       const r = spawnSync('bash', [script], {
-        env: {
-          ...process.env,
-          NB_DIR: nb,
-          GIT_DIR: join(decoy, '.git'),
-          GIT_WORK_TREE: decoy,
-          GIT_INDEX_FILE: join(decoy, '.git', 'index'),
-        },
+        env,
         encoding: 'utf-8',
       });
       expect(r.status).toBe(0);
@@ -1081,9 +1086,15 @@ describe('nb-backup.sh security and portability edge cases (issue #660)', () => 
     const old = new Date(Date.now() - 120_000);
     utimesSync(lock, old, old);
 
+    const envWith = (extra: Record<string, string> = {}): NodeJS.ProcessEnv => {
+      const env: NodeJS.ProcessEnv = { ...process.env, NB_DIR: dir, ...extra };
+      delete env.XDG_RUNTIME_DIR;
+      return env;
+    };
+
     // On Linux (where utimesSync leaves birthtime fresh), verify the unmocked path refuses to steal.
     if (lstatSync(lock).birthtimeMs > 0 && Date.now() - lstatSync(lock).birthtimeMs < 10_000) {
-      const r0 = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: dir, NB_BACKUP_GIT_LOCK_WAIT: '0' }, encoding: 'utf-8' });
+      const r0 = spawnSync('bash', [script], { env: envWith({ NB_BACKUP_GIT_LOCK_WAIT: '0' }), encoding: 'utf-8' });
       expect(r0.status).toBe(0);
       expect(existsSync(lock)).toBe(true);
       expect(existsSync(join(lock, 'reap'))).toBe(false);
@@ -1114,7 +1125,7 @@ exec "${realStat}" "$@"
         // Re-age lock mtime before each run because the prior mkdir/rmdir of `reap` bumped it to now.
         utimesSync(lock, old, old);
         const r = spawnSync('bash', [script], {
-          env: { ...process.env, NB_DIR: dir, NB_BACKUP_GIT_LOCK_WAIT: '0', FAKE_BIRTH: fakeBirth, PATH: `${bin}:${process.env.PATH ?? ''}` },
+          env: envWith({ NB_BACKUP_GIT_LOCK_WAIT: '0', FAKE_BIRTH: fakeBirth, PATH: `${bin}:${process.env.PATH ?? ''}` }),
           encoding: 'utf-8',
         });
         expect(r.status).toBe(0);
@@ -1138,7 +1149,7 @@ exec "${realStat}" "$@"
       writeFileSync(victim, 'untouched\n');
       symlinkSync(victim, join(dir, '.gitignore'));
       writeFileSync(join(dir, 'a.md'), 'lesson\n');
-      const rSym = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8' });
+      const rSym = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: dir, XDG_RUNTIME_DIR: xdg }, encoding: 'utf-8' });
       expect(rSym.status).toBe(0);
       expect(readFileSync(victim, 'utf-8')).toBe('untouched\n');
       expect(readFileSync(join(dir, '.nb-backup.log'), 'utf-8')).toContain('symlink');
@@ -1147,7 +1158,7 @@ exec "${realStat}" "$@"
       const crlf = ['.nb-usage.log*', '.nb.lock', '*.tmp', '.retro-*', '.nb-backup.*'].join('\r\n') + '\r\n';
       writeFileSync(join(dir, '.gitignore'), crlf);
       writeFileSync(join(dir, 'b.md'), 'lesson2\n');
-      const rCrlf = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8' });
+      const rCrlf = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: dir, XDG_RUNTIME_DIR: xdg }, encoding: 'utf-8' });
       expect(rCrlf.status).toBe(0);
       const after = readFileSync(join(dir, '.gitignore'), 'utf-8');
       expect(after).toBe(crlf);
@@ -1174,7 +1185,8 @@ exec "${realStat}" "$@"
       execFileSync('git', ['-C', wt, 'remote', 'add', 'backup', rem]);
       writeFileSync(join(wt, 'wt.md'), 'worktree lesson\n');
 
-      const r = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: wt }, encoding: 'utf-8' });
+      const wtEnv: NodeJS.ProcessEnv = { ...process.env, NB_DIR: wt, XDG_RUNTIME_DIR: xdg };
+      const r = spawnSync('bash', [script], { env: wtEnv, encoding: 'utf-8' });
       expect(r.status).toBe(0);
       expect(r.stderr).not.toContain('is not a git repo');
       expect(execFileSync('git', ['-C', rem, 'show', 'wt:wt.md'], { encoding: 'utf-8' })).toBe('worktree lesson\n');
