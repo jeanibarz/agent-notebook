@@ -486,12 +486,16 @@ function cliPositionals(argv) {
   const termIdx = argv.findIndex((a, i) => a === '--' && i < argv.length - 1);
   const head = termIdx === -1 ? argv : argv.slice(0, termIdx);
   const operands = termIdx === -1 ? [] : argv.slice(termIdx + 1);
-  let args = head.includes('--json') ? head.filter((a) => a !== '--json') : head;
-  if (REASON_COMMANDS.has((argv[0] ?? '').trim())) {
-    for (const flag of ['--reason', '--note']) {
-      const i = args.indexOf(flag);
-      if (i !== -1 && i + 1 < args.length) args = args.slice(0, i).concat(args.slice(i + 2));
+  const takesReason = REASON_COMMANDS.has((argv[0] ?? '').trim());
+  const args = [];
+  for (let i = 0; i < head.length; i++) {
+    const tok = head[i];
+    if (i > 0 && tok === '--json') continue;
+    if (i > 0 && takesReason && (tok === '--reason' || tok === '--note') && i + 1 < head.length) {
+      i++;
+      continue;
     }
+    args.push(tok);
   }
   return args.concat(operands);
 }

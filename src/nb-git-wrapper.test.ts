@@ -552,4 +552,44 @@ describe('nb-git-wrapper commit safety guards', () => {
     expect(body).toContain('Nb-Session: s1 tail');
     expect(body).not.toMatch(/[\v\f\u2028\u2029]/);
   });
+
+  test('cliPositionals preserves --json inside --note/--reason value slots and scans left-to-right (issue #678)', () => {
+    writeFileSync(join(nbDir, 'wrong.md'), '+1\tunrelated\n');
+    let before = commitCount(nbDir);
+    const rAdd = runWrapper(['add', '--note', '--json', 'alpha', 'wrong']);
+    expect(rAdd.status).toBe(0);
+    expect(commitCount(nbDir)).toBe(before + 1);
+    expect(lastSubject(nbDir)).toBe('nb add alpha');
+    const porcelainAfterAdd = execFileSync('git', ['-C', nbDir, 'status', '--porcelain'], { encoding: 'utf-8' });
+    expect(porcelainAfterAdd).toContain('?? wrong.md');
+    expect(porcelainAfterAdd).not.toContain('alpha.md');
+
+    before = commitCount(nbDir);
+    const rDesc = runWrapper(['describe', '--reason', '--json', 'alpha2', 'my desc']);
+    expect(rDesc.status).toBe(0);
+    expect(commitCount(nbDir)).toBe(before + 1);
+    expect(lastSubject(nbDir)).toBe('nb describe alpha2');
+
+    // Left-to-right: `--reason --note` passes core today; also extract `cliPositionals` directly to pin `--note --reason`.
+    before = commitCount(nbDir);
+    const rLtr = runWrapper(['add', '--reason', '--note', 'beta', 'ltr lesson']);
+    expect(rLtr.status).toBe(0);
+    expect(commitCount(nbDir)).toBe(before + 1);
+    expect(lastSubject(nbDir)).toBe('nb add beta');
+
+    const start = source.indexOf('const REASON_COMMANDS =');
+    const end = source.indexOf('/**\n * The shelf files THIS command wrote');
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    const cliPositionals = new Function(`${source.slice(start, end)}\nreturn cliPositionals;`)() as (argv: string[]) => string[];
+    expect(cliPositionals(['add', '--note', '--reason', 'beta', 'ltr lesson'])).toEqual(['add', 'beta', 'ltr lesson']);
+    expect(cliPositionals(['add', '--note', '--json', 'alpha', 'wrong'])).toEqual(['add', 'alpha', 'wrong']);
+
+    // `--json` in flag position before the shelf is still stripped, and `--json` after `--` stays literal.
+    before = commitCount(nbDir);
+    const rFlag = runWrapper(['add', '--json', 'gamma', '--', '--json']);
+    expect(rFlag.status).toBe(0);
+    expect(commitCount(nbDir)).toBe(before + 1);
+    expect(lastSubject(nbDir)).toBe('nb add gamma');
+  });
 });
