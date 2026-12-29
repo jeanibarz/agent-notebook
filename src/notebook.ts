@@ -75,9 +75,17 @@ export function resolveIntTunable(t: IntTunable): number {
  * child processes or into a later in-process call. Internal: not exported from
  * `index.ts`; library callers keep using `NB_MAX_CHARS`.
  */
+function normalizeCallMaxChars(n: number | undefined): number | undefined {
+  if (n === undefined) return undefined;
+  if (Number.isFinite(n) && Number.isInteger(n)) {
+    return Math.min(Number.MAX_SAFE_INTEGER, Math.max(-Number.MAX_SAFE_INTEGER, n));
+  }
+  return n;
+}
+
 let callMaxChars: number | undefined;
 export function setCallMaxChars(n: number | undefined): void {
-  callMaxChars = n;
+  callMaxChars = normalizeCallMaxChars(n);
 }
 
 /**
@@ -682,7 +690,7 @@ function trigrams(s: string): Set<string> {
  * is a bare score-0 lesson with no `#`), so a `#`-leading `key:` line is
  * unambiguous and backward-compatible — existing notebooks have no `#` lines.
  */
-const META_RE = /^#\s*([a-z][a-z0-9_-]*):\s?(.*)$/;
+const META_RE = /^#\s*([a-z][a-z0-9_-]*):\s?([^\n]*)$/;
 
 /** True when `line` is a notebook metadata line (`# key: value`). */
 export function isMetaLine(line: string): boolean {
@@ -725,8 +733,11 @@ export function setMetaValue(lines: string[], key: string, value: string): strin
   for (const line of lines) {
     const m = META_RE.exec(line);
     if (m && m[1] === key) {
-      seen = true;
-      if (value !== '') out.push(`# ${key}: ${value}`); // empty value → drop (clear)
+      if (!seen) {
+        seen = true;
+        if (value !== '') out.push(`# ${key}: ${value}`); // empty value → drop (clear)
+      }
+      // Subsequent duplicate lines for the same key are dropped.
     } else {
       out.push(line);
     }
@@ -2831,7 +2842,7 @@ export interface SearchResult {
  * by shelf name — all deterministic.
  */
 export function search(dir: string, query: string, opts: SearchOptions = {}): SearchResult {
-  const terms = query.toLowerCase().split(/\s+/).filter((t) => t !== '');
+  const terms = [...new Set(query.toLowerCase().split(/\s+/).filter((t) => t !== ''))];
   if (terms.length === 0) return { terms: [], groups: [], total: 0, surfacedIds: [], skipped: [], conflicts: [] };
   const prefix = opts.prefix ?? '';
   const needAll = !opts.any;

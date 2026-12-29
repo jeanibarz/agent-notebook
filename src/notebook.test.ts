@@ -163,6 +163,7 @@ import {
   listRoles,
   listShelves,
   maxChars,
+  MAX_CHARS,
   maxLines,
   merge,
   move,
@@ -188,7 +189,9 @@ import {
   stripControlChars,
   search,
   setDescription,
+  setCallMaxChars,
   setMetaValue,
+  resolveIntTunableStatus,
   showJson,
   showJsonMany,
   staleCandidates,
@@ -7202,5 +7205,48 @@ describe('empty or whitespace-only selector rejected (issue #646)', () => {
     expect(readEntries(dir, 's')).toEqual([{ score: 1, text: 'critical production secret rule' }]);
     expect(existsSync(join(dir, 's.md'))).toBe(true);
     expect(existsSync(join(dir, 'other.md'))).toBe(false);
+  });
+});
+
+describe('search dedup, META_RE line separators, duplicate metadata collapse, and setCallMaxChars clamping (issue #654)', () => {
+  test('search deduplicates repeated query terms preserving order so --any ranks by distinct matches', async () => {
+    await addEntry(dir, 's-alpha', 'alpha only lesson');
+    await addEntry(dir, 's-beta', 'beta gamma lesson');
+    const r = search(dir, 'alpha alpha beta gamma', { any: true });
+    expect(r.terms).toEqual(['alpha', 'beta', 'gamma']);
+    expect(r.groups.map((g) => g.shelf)).toEqual(['s-beta', 's-alpha']);
+    expect(r.groups[0].hits[0].matched).toBe(2);
+    expect(r.groups[1].hits[0].matched).toBe(1);
+  });
+
+  test.each(['\u2028', '\u2029', '\r'])('readShelf keeps # desc: containing %j in metaLines', (sep) => {
+    writeFileSync(join(dir, 'u.md'), `# desc: open when${sep}testing\n+1\treal lesson\n`, 'utf-8');
+    const shelf = readShelf(dir, 'u');
+    expect(shelf.metaLines).toEqual([`# desc: open when${sep}testing`]);
+    expect(shelf.entries).toEqual([{ score: 1, text: 'real lesson' }]);
+  });
+
+  test('setMetaValue and setDescription collapse duplicate leading # desc: lines to one', async () => {
+    expect(setMetaValue(['# desc: first', '# owner: jean', '# desc: second'], 'desc', 'updated')).toEqual([
+      '# desc: updated',
+      '# owner: jean',
+    ]);
+    expect(setMetaValue(['# desc: first', '# desc: second'], 'desc', '')).toEqual([]);
+    writeFileSync(join(dir, 'dupdesc.md'), '# desc: first\n# desc: second\n+1\thello\n', 'utf-8');
+    await setDescription(dir, 'dupdesc', 'updated');
+    expect(readFileSync(join(dir, 'dupdesc.md'), 'utf-8')).toBe('# desc: updated\n+1\thello\n');
+  });
+
+  test('setCallMaxChars clamps large finite integers to MAX_SAFE_INTEGER instead of ignoring them', () => {
+    try {
+      setCallMaxChars(1e25);
+      expect(resolveIntTunableStatus(MAX_CHARS)).toMatchObject({ value: MAX_CHARS.hi, status: 'clamped', fromFile: true });
+      setCallMaxChars(-1e25);
+      expect(resolveIntTunableStatus(MAX_CHARS)).toMatchObject({ value: MAX_CHARS.lo, status: 'clamped', fromFile: true });
+      setCallMaxChars(12.5);
+      expect(resolveIntTunableStatus(MAX_CHARS)).toMatchObject({ value: MAX_CHARS.dflt, status: 'ignored', fromFile: true });
+    } finally {
+      setCallMaxChars(undefined);
+    }
   });
 });
