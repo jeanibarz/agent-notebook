@@ -534,4 +534,17 @@ return { OWNER_FILE, REAP_DIR, GIT_LOCK_STALE_MS, readLockOwner, tryStealStaleGi
     await hSpc.withGitLock(nbDir, () => 'ok');
     expect(existsSync(lock)).toBe(false);
   });
+
+  test('GIT_LOCK_STALE_MS exceeds worst-case git op timeouts and does not steal a 35s-old live lock (issue #680)', () => {
+    const { tryStealStaleGitLock, GIT_LOCK_STALE_MS } = loadLockHelpers();
+    expect(GIT_LOCK_STALE_MS).toBeGreaterThanOrEqual(60_000);
+    const lock = join(nbDir, '.nb-git.lock');
+    mkdirSync(lock);
+    writeFileSync(join(lock, 'owner'), '333.live000000000000');
+    const thirtyFiveSecAgo = new Date(Date.now() - 35_000);
+    utimesSync(join(lock, 'owner'), thirtyFiveSecAgo, thirtyFiveSecAgo);
+    utimesSync(lock, thirtyFiveSecAgo, thirtyFiveSecAgo);
+    expect(tryStealStaleGitLock(lock, GIT_LOCK_STALE_MS)).toBe(false);
+    expect(existsSync(lock)).toBe(true);
+  });
 });

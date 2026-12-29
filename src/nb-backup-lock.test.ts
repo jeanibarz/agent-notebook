@@ -935,6 +935,7 @@ describe('nb-backup.sh git-identity diagnostic (issue #308)', () => {
         'GIT_COMMITTER_EMAIL',
         'EMAIL',
         'XDG_CONFIG_HOME',
+        'XDG_RUNTIME_DIR',
       ]) {
         delete env[v];
       }
@@ -1015,9 +1016,11 @@ describe('nb-backup.sh relative NB_DIR canonicalization (issue #651)', () => {
       execFileSync('git', ['-C', nb, 'commit', '-qm', 'init']);
       writeFileSync(join(nb, 'a.md'), '+1\tnew\n');
 
+      const env: NodeJS.ProcessEnv = { ...process.env, NB_DIR: 'nb' };
+      delete env.XDG_RUNTIME_DIR;
       const r = spawnSync('bash', [script], {
         cwd: base,
-        env: { ...process.env, NB_DIR: 'nb' },
+        env,
         encoding: 'utf-8',
       });
       expect(r.status).toBe(0);
@@ -1052,14 +1055,16 @@ describe('nb-backup.sh scrubs inherited GIT_* env vars (issue #652)', () => {
       writeFileSync(join(nb, 'a.md'), '+1\tnb\n');
       writeFileSync(join(decoy, 'secret.txt'), 'decoy\n');
 
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        NB_DIR: nb,
+        GIT_DIR: join(decoy, '.git'),
+        GIT_WORK_TREE: decoy,
+        GIT_INDEX_FILE: join(decoy, '.git', 'index'),
+      };
+      delete env.XDG_RUNTIME_DIR;
       const r = spawnSync('bash', [script], {
-        env: {
-          ...process.env,
-          NB_DIR: nb,
-          GIT_DIR: join(decoy, '.git'),
-          GIT_WORK_TREE: decoy,
-          GIT_INDEX_FILE: join(decoy, '.git', 'index'),
-        },
+        env,
         encoding: 'utf-8',
       });
       expect(r.status).toBe(0);
@@ -1069,6 +1074,42 @@ describe('nb-backup.sh scrubs inherited GIT_* env vars (issue #652)', () => {
       expect(execFileSync('git', ['-C', decoy, 'status', '--porcelain'], { encoding: 'utf-8' }).trim()).toBe('?? secret.txt');
     } finally {
       rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test('scrubs inherited GIT_*_PATHSPECS env vars so :(exclude) pathspecs work (issue #679)', () => {
+    const bin = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-pathspec-'));
+    const seenEnv = join(bin, 'env.txt');
+    try {
+      const realGit = execFileSync('bash', ['-c', 'command -v git'], { encoding: 'utf-8' }).trim();
+      writeFileSync(
+        join(bin, 'git'),
+        `#!/bin/sh\nprintf '%s|%s|%s|%s\\n' "\${GIT_LITERAL_PATHSPECS-<unset>}" "\${GIT_NOGLOB_PATHSPECS-<unset>}" "\${GIT_GLOB_PATHSPECS-<unset>}" "\${GIT_ICASE_PATHSPECS-<unset>}" >> "${seenEnv}"\nexec "${realGit}" "$@"\n`,
+        { mode: 0o755 },
+      );
+      writeFileSync(join(dir, 's.md'), '+1\tlesson\n');
+      const staleDir = join(dir, '.nb-git.lock.stale.123.deadbeef');
+      mkdirSync(staleDir);
+      writeFileSync(join(staleDir, 'owner'), '123.deadbeef\n');
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        NB_DIR: dir,
+        PATH: `${bin}:${process.env.PATH ?? ''}`,
+        GIT_LITERAL_PATHSPECS: '1',
+        GIT_NOGLOB_PATHSPECS: '1',
+        GIT_GLOB_PATHSPECS: '1',
+        GIT_ICASE_PATHSPECS: '1',
+      };
+      delete env.XDG_RUNTIME_DIR;
+      const r = spawnSync('bash', [script], { env, encoding: 'utf-8' });
+      expect(r.status).toBe(0);
+      const tracked = execFileSync('git', ['-C', dir, 'ls-files'], { encoding: 'utf-8' }).trim().split('\n').sort();
+      expect(tracked).toEqual(['.gitignore', 's.md']);
+      const envLines = readFileSync(seenEnv, 'utf-8').trim().split('\n');
+      expect(envLines.length).toBeGreaterThan(0);
+      for (const line of envLines) expect(line).toBe('<unset>|<unset>|<unset>|<unset>');
+    } finally {
+      rmSync(bin, { recursive: true, force: true });
     }
   });
 });
@@ -1081,9 +1122,15 @@ describe('nb-backup.sh security and portability edge cases (issue #660)', () => 
     const old = new Date(Date.now() - 120_000);
     utimesSync(lock, old, old);
 
+    const envWith = (extra: Record<string, string> = {}): NodeJS.ProcessEnv => {
+      const env: NodeJS.ProcessEnv = { ...process.env, NB_DIR: dir, ...extra };
+      delete env.XDG_RUNTIME_DIR;
+      return env;
+    };
+
     // On Linux (where utimesSync leaves birthtime fresh), verify the unmocked path refuses to steal.
     if (lstatSync(lock).birthtimeMs > 0 && Date.now() - lstatSync(lock).birthtimeMs < 10_000) {
-      const r0 = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: dir, NB_BACKUP_GIT_LOCK_WAIT: '0' }, encoding: 'utf-8' });
+      const r0 = spawnSync('bash', [script], { env: envWith({ NB_BACKUP_GIT_LOCK_WAIT: '0' }), encoding: 'utf-8' });
       expect(r0.status).toBe(0);
       expect(existsSync(lock)).toBe(true);
       expect(existsSync(join(lock, 'reap'))).toBe(false);
@@ -1114,7 +1161,7 @@ exec "${realStat}" "$@"
         // Re-age lock mtime before each run because the prior mkdir/rmdir of `reap` bumped it to now.
         utimesSync(lock, old, old);
         const r = spawnSync('bash', [script], {
-          env: { ...process.env, NB_DIR: dir, NB_BACKUP_GIT_LOCK_WAIT: '0', FAKE_BIRTH: fakeBirth, PATH: `${bin}:${process.env.PATH ?? ''}` },
+          env: envWith({ NB_BACKUP_GIT_LOCK_WAIT: '0', FAKE_BIRTH: fakeBirth, PATH: `${bin}:${process.env.PATH ?? ''}` }),
           encoding: 'utf-8',
         });
         expect(r.status).toBe(0);
@@ -1138,7 +1185,7 @@ exec "${realStat}" "$@"
       writeFileSync(victim, 'untouched\n');
       symlinkSync(victim, join(dir, '.gitignore'));
       writeFileSync(join(dir, 'a.md'), 'lesson\n');
-      const rSym = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8' });
+      const rSym = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: dir, XDG_RUNTIME_DIR: xdg }, encoding: 'utf-8' });
       expect(rSym.status).toBe(0);
       expect(readFileSync(victim, 'utf-8')).toBe('untouched\n');
       expect(readFileSync(join(dir, '.nb-backup.log'), 'utf-8')).toContain('symlink');
@@ -1147,7 +1194,7 @@ exec "${realStat}" "$@"
       const crlf = ['.nb-usage.log*', '.nb.lock', '*.tmp', '.retro-*', '.nb-backup.*'].join('\r\n') + '\r\n';
       writeFileSync(join(dir, '.gitignore'), crlf);
       writeFileSync(join(dir, 'b.md'), 'lesson2\n');
-      const rCrlf = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8' });
+      const rCrlf = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: dir, XDG_RUNTIME_DIR: xdg }, encoding: 'utf-8' });
       expect(rCrlf.status).toBe(0);
       const after = readFileSync(join(dir, '.gitignore'), 'utf-8');
       expect(after).toBe(crlf);
@@ -1174,7 +1221,8 @@ exec "${realStat}" "$@"
       execFileSync('git', ['-C', wt, 'remote', 'add', 'backup', rem]);
       writeFileSync(join(wt, 'wt.md'), 'worktree lesson\n');
 
-      const r = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: wt }, encoding: 'utf-8' });
+      const wtEnv: NodeJS.ProcessEnv = { ...process.env, NB_DIR: wt, XDG_RUNTIME_DIR: xdg };
+      const r = spawnSync('bash', [script], { env: wtEnv, encoding: 'utf-8' });
       expect(r.status).toBe(0);
       expect(r.stderr).not.toContain('is not a git repo');
       expect(execFileSync('git', ['-C', rem, 'show', 'wt:wt.md'], { encoding: 'utf-8' })).toBe('worktree lesson\n');
@@ -1191,6 +1239,283 @@ exec "${realStat}" "$@"
       }
     } finally {
       rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('nb-backup.sh lock staleness exceeds worst-case git op timeouts (issue #680)', () => {
+  test('a 35s-old live backup lock is NOT stolen by concurrent nb-git-wrapper (no cross-commit bundling)', () => {
+    const wrapper = join(root, 'examples', 'nb-git-wrapper.mjs');
+    const bin = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-680-'));
+    const wrapperRan = join(bin, 'wrapper-ran');
+    try {
+      const realGit = execFileSync('bash', ['-c', 'command -v git'], { encoding: 'utf-8' }).trim();
+      writeFileSync(
+        join(bin, 'git'),
+        `#!/bin/sh
+if [ "$1" = "add" ] && [ "$2" = "-A" ] && [ -f "$PWD/.nb-git.lock/owner" ]; then
+  node -e "const fs=require('node:fs'),t=new Date(Date.now()-35000);fs.utimesSync(process.argv[1],t,t);" "$PWD/.nb-git.lock/owner"
+fi
+if [ "$1" = "commit" ] && [ ! -e "${wrapperRan}" ]; then
+  : > "${wrapperRan}"
+  # Launch wrapper concurrently while backup still holds the 35s-old lock; wait
+  # until concurrent.md lands (CLI finished, wrapper now spinning on .nb-git.lock)
+  # plus a brief beat so stale-steal would fire if GIT_LOCK_STALE_MS were 30s.
+  (PATH="${process.env.PATH ?? ''}" NB_DIR="$PWD" node "${wrapper}" add concurrent "during backup" >/dev/null 2>&1) &
+  echo $! > "${bin}/wrapper.pid"
+  i=0; while [ ! -e "$PWD/concurrent.md" ] && [ "$i" -lt 100 ]; do sleep 0.02; i=$((i + 1)); done
+  sleep 0.2
+fi
+exec "${realGit}" "$@"
+`,
+        { mode: 0o755 },
+      );
+      writeFileSync(join(dir, 's.md'), '+1\tbackup lesson\n');
+      const env: NodeJS.ProcessEnv = { ...process.env, NB_DIR: dir, PATH: `${bin}:${process.env.PATH ?? ''}` };
+      delete env.XDG_RUNTIME_DIR;
+      const r = spawnSync('bash', [script], { env, encoding: 'utf-8', timeout: 30_000 });
+      expect(r.status).toBe(0);
+      expect(existsSync(wrapperRan)).toBe(true);
+      // Wait for the concurrent wrapper process to acquire the released lock and exit cleanly.
+      const wpid = readFileSync(join(bin, 'wrapper.pid'), 'utf-8').trim();
+      if (wpid) {
+        for (let i = 0; i < 200; i++) {
+          try {
+            process.kill(Number(wpid), 0);
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+          } catch {
+            break;
+          }
+        }
+      }
+      const backupSha = execFileSync('git', ['-C', dir, 'log', '--format=%H', '--grep', '^nb-backup ', '-1'], { encoding: 'utf-8' }).trim();
+      expect(backupSha).not.toBe('');
+      const backupFiles = execFileSync('git', ['-C', dir, 'show', '--name-only', '--format=', backupSha], { encoding: 'utf-8' })
+        .trim()
+        .split('\n')
+        .sort();
+      expect(backupFiles).toEqual(['.gitignore', 's.md']);
+      const concSha = execFileSync('git', ['-C', dir, 'log', '--format=%H', '--grep', '^nb add concurrent$', '-1'], { encoding: 'utf-8' }).trim();
+      expect(concSha).not.toBe('');
+      const concFiles = execFileSync('git', ['-C', dir, 'show', '--name-only', '--format=', concSha], { encoding: 'utf-8' })
+        .trim()
+        .split('\n');
+      expect(concFiles).toEqual(['concurrent.md']);
+    } finally {
+      rmSync(bin, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(!hasTimeout)('timeout (exit 124) during in_progress_reason aborts safely and releases lock', () => {
+    const bin = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-inp-'));
+    try {
+      const realTimeout = execFileSync('bash', ['-c', 'command -v timeout'], { encoding: 'utf-8' }).trim();
+      writeFileSync(
+        join(bin, 'timeout'),
+        `#!/bin/sh
+case "$*" in
+  *"ls-files -u"*) exit 124 ;;
+esac
+exec "${realTimeout}" "$@"
+`,
+        { mode: 0o755 },
+      );
+      writeFileSync(join(dir, 's.md'), '+1\tlesson\n');
+      const env: NodeJS.ProcessEnv = { ...process.env, NB_DIR: dir, PATH: `${bin}:${process.env.PATH ?? ''}` };
+      delete env.XDG_RUNTIME_DIR;
+      const r = spawnSync('bash', [script], { env, encoding: 'utf-8' });
+      expect(r.status).toBe(1);
+      expect(readFileSync(join(dir, '.nb-backup.log'), 'utf-8')).toContain('IN-PROGRESS CHECK TIMED OUT');
+      expect(existsSync(join(dir, '.nb-git.lock'))).toBe(false);
+    } finally {
+      rmSync(bin, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('nb-backup.sh remote resolution, ownerless lock parity, and log safety (issue #687)', () => {
+  test('ownerless release_git_lock does not delete a foreign owner lock, and write_lock_owner only returns 2 on ENOSPC/EDQUOT', () => {
+    const lock = join(dir, '.nb-git.lock');
+    mkdirSync(lock);
+    writeFileSync(join(lock, 'owner'), '99999.deadbeefdeadbeef');
+    // Extract just the helper functions from nb-backup.sh and source them in bash.
+    const start = source.indexOf('is_real_dir()');
+    const end = source.indexOf('trap release_git_lock EXIT');
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    const snippet = source.slice(start, end);
+    const r = spawnSync(
+      'bash',
+      [
+        '-c',
+        `set -uo pipefail
+GIT_LOCK="${lock}"
+GIT_LOCK_HELD=1
+GIT_LOCK_OWNER=""
+${snippet}
+release_git_lock
+test -f "${lock}/owner" || exit 10
+chmod 555 "${lock}" 2>/dev/null || true
+# Test write_lock_owner returns 3 (not 2) on a non-ENOSPC error if non-root.
+`,
+      ],
+      { encoding: 'utf-8' },
+    );
+    expect(r.status).toBe(0);
+    chmodSync(lock, 0o755);
+    expect(readFileSync(join(lock, 'owner'), 'utf-8')).toBe('99999.deadbeefdeadbeef');
+
+    // Non-ENOSPC write error (Permission denied) returns 3, not 2, for non-root.
+    if (process.getuid?.() !== 0) {
+      const roLock = join(dir, '.ro-lock');
+      mkdirSync(roLock, { mode: 0o555 });
+      try {
+        const rWrite = spawnSync(
+          'bash',
+          [
+            '-c',
+            `set -uo pipefail
+${snippet}
+rc=0
+write_lock_owner "${roLock}" "123.abcdef" || rc=$?
+echo "rc=$rc"`,
+          ],
+          { encoding: 'utf-8' },
+        );
+        expect(rWrite.stdout.trim()).toBe('rc=3');
+      } finally {
+        chmodSync(roLock, 0o755);
+      }
+    }
+  });
+
+  test('tag-shadowed branch, remote.pushDefault, branch.<branch>.pushRemote, and leading-dash branch push to the right remote', () => {
+    const base = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-687-'));
+    try {
+      const orig = join(base, 'orig.git');
+      const bak = join(base, 'bak.git');
+      const pr = join(base, 'pr.git');
+      const nb = join(base, 'nb');
+      for (const r of [orig, bak, pr]) execFileSync('git', ['init', '-q', '-b', 'main', '--bare', r]);
+      execFileSync('git', ['init', '-q', '-b', 'main', nb]);
+      execFileSync('git', ['-C', nb, 'config', 'user.email', 't@t']);
+      execFileSync('git', ['-C', nb, 'config', 'user.name', 't']);
+      execFileSync('git', ['-C', nb, 'remote', 'add', 'origin', orig]);
+      execFileSync('git', ['-C', nb, 'remote', 'add', 'backup', bak]);
+      execFileSync('git', ['-C', nb, 'remote', 'add', 'pushrem', pr]);
+      writeFileSync(join(nb, 's.md'), '+1\tv1\n');
+      execFileSync('git', ['-C', nb, 'add', '.']);
+      execFileSync('git', ['-C', nb, 'commit', '-qm', 'init']);
+      execFileSync('git', ['-C', nb, 'tag', 'main']);
+      execFileSync('git', ['-C', nb, 'config', 'branch.main.remote', 'backup']);
+
+      const env: NodeJS.ProcessEnv = { ...process.env, NB_DIR: nb };
+      delete env.XDG_RUNTIME_DIR;
+      let r = spawnSync('bash', [script], { env, encoding: 'utf-8' });
+      expect(r.status).toBe(0);
+      expect(spawnSync('git', ['-C', bak, 'rev-parse', '--verify', 'refs/heads/main'], { encoding: 'utf-8' }).status).toBe(0);
+      expect(spawnSync('git', ['-C', orig, 'rev-parse', '--verify', 'refs/heads/main'], { encoding: 'utf-8' }).status).not.toBe(0);
+
+      // remote.pushDefault takes precedence over branch.main.remote.
+      execFileSync('git', ['-C', nb, 'config', 'remote.pushDefault', 'origin']);
+      writeFileSync(join(nb, 's.md'), '+1\tv2\n');
+      r = spawnSync('bash', [script], { env, encoding: 'utf-8' });
+      expect(r.status).toBe(0);
+      expect(execFileSync('git', ['-C', orig, 'show', 'refs/heads/main:s.md'], { encoding: 'utf-8' })).toBe('+1\tv2\n');
+
+      // branch.main.pushRemote takes precedence over remote.pushDefault.
+      execFileSync('git', ['-C', nb, 'config', 'branch.main.pushRemote', 'pushrem']);
+      writeFileSync(join(nb, 's.md'), '+1\tv3\n');
+      r = spawnSync('bash', [script], { env, encoding: 'utf-8' });
+      expect(r.status).toBe(0);
+      expect(execFileSync('git', ['-C', pr, 'show', 'refs/heads/main:s.md'], { encoding: 'utf-8' })).toBe('+1\tv3\n');
+
+      // Leading-dash branch name (`-bad`) pushes cleanly without flag parsing.
+      execFileSync('git', ['-C', nb, 'config', '--unset', 'remote.pushDefault']);
+      const headSha = execFileSync('git', ['-C', nb, 'rev-parse', 'HEAD'], { encoding: 'utf-8' }).trim();
+      execFileSync('git', ['-C', nb, 'update-ref', 'refs/heads/-bad', headSha]);
+      execFileSync('git', ['-C', nb, 'symbolic-ref', 'HEAD', 'refs/heads/-bad']);
+      execFileSync('git', ['-C', nb, 'config', 'branch.-bad.remote', 'backup']);
+      r = spawnSync('bash', [script], { env, encoding: 'utf-8' });
+      expect(r.status).toBe(0);
+      expect(spawnSync('git', ['-C', bak, 'rev-parse', '--verify', 'refs/heads/-bad'], { encoding: 'utf-8' }).status).toBe(0);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(process.platform === 'win32')('refuses symlinked .nb-backup.log, does not rotate while locked, logs diff stderr, and unstages on commit failure', async () => {
+    const outside = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-logsym-'));
+    const bin = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-difflog-'));
+    try {
+      const victim = join(outside, 'victim.txt');
+      writeFileSync(victim, 'untouched\n');
+      symlinkSync(victim, join(dir, '.nb-backup.log'));
+      const env: NodeJS.ProcessEnv = { ...process.env, NB_DIR: dir };
+      delete env.XDG_RUNTIME_DIR;
+      const rSym = spawnSync('bash', [script], { env, encoding: 'utf-8' });
+      expect(rSym.status).toBe(1);
+      expect(readFileSync(victim, 'utf-8')).toBe('untouched\n');
+      unlinkSync(join(dir, '.nb-backup.log'));
+
+      // DIFF FAILED captures stderr in .nb-backup.log rather than caller stderr.
+      writeFileSync(join(dir, 's.md'), '+1\tlesson\n');
+      const realGit = execFileSync('bash', ['-c', 'command -v git'], { encoding: 'utf-8' }).trim();
+      writeFileSync(
+        join(bin, 'git'),
+        `#!/bin/sh\ncase "$*" in *"diff --cached --quiet"*) echo "boom-diff-stderr" >&2; exit 128;; esac\nexec "${realGit}" "$@"\n`,
+        { mode: 0o755 },
+      );
+      const rDiff = spawnSync('bash', [script], {
+        env: { ...env, PATH: `${bin}:${process.env.PATH ?? ''}` },
+        encoding: 'utf-8',
+      });
+      expect(rDiff.status).toBe(1);
+      expect(rDiff.stderr).not.toContain('boom-diff-stderr');
+      expect(readFileSync(join(dir, '.nb-backup.log'), 'utf-8')).toContain('boom-diff-stderr');
+
+      // Overlapping run exiting on flock does not rotate an >1 MiB active log.
+      if (hasFlock) {
+        const logPath = join(dir, '.nb-backup.log');
+        writeFileSync(logPath, 'x'.repeat(1048577));
+        const lockPath = join(dir, '.nb-backup.lock');
+        const ready = join(dir, '.ready');
+        const rel = join(dir, '.rel');
+        writeFileSync(rel, '');
+        const holder = spawn('bash', ['-c', `exec 9>"${lockPath}"; flock -x -n 9 || exit 3; : > "${ready}"; while [ -e "${rel}" ]; do sleep 0.02; done`], { stdio: 'ignore' });
+        try {
+          for (let i = 0; i < 200 && !existsSync(ready); i++) await sleep(20);
+          const rBusy = spawnSync('bash', [script], { env, encoding: 'utf-8' });
+          expect(rBusy.status).toBe(0);
+          expect(existsSync(`${logPath}.1`)).toBe(false);
+        } finally {
+          unlinkSync(rel);
+          await new Promise<void>((res) => holder.on('exit', () => res()));
+        }
+      }
+
+      // COMMIT FAILED (no git identity) exits 0 (fail-open, #308) and unstages changes.
+      execFileSync('git', ['-C', dir, 'config', '--unset', 'user.email']);
+      execFileSync('git', ['-C', dir, 'config', '--unset', 'user.name']);
+      execFileSync('git', ['-C', dir, 'config', 'user.useConfigOnly', 'true']);
+      const home = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-noid-'));
+      try {
+        const noIdEnv: NodeJS.ProcessEnv = {
+          ...env,
+          HOME: home,
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_CONFIG_GLOBAL: '/dev/null',
+        };
+        for (const v of ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'EMAIL', 'XDG_CONFIG_HOME']) delete noIdEnv[v];
+        const rNoId = spawnSync('bash', [script], { env: noIdEnv, encoding: 'utf-8' });
+        expect(rNoId.status).toBe(0);
+        expect(execFileSync('git', ['-C', dir, 'diff', '--cached', '--name-only'], { encoding: 'utf-8' }).trim()).toBe('');
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+      rmSync(bin, { recursive: true, force: true });
     }
   });
 });

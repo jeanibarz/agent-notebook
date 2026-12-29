@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync, readdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readdirSync, readFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -272,11 +272,39 @@ describe('nb-janitor section 8 — exact duplicate lessons across shelves sharin
     expect(d.shelves).toBe(2);
     expect(d.sharedHolds).toBe(true);
     expect(d.blocked).toBeNull();
+    expect(d.keep).toBe('orchestrator');
     expect(d.copies.map((c) => c.shelf)).toEqual(['orchestrator@proj-a', 'orchestrator']);
     expect(d.commands).toEqual([`nb rm orchestrator@proj-a ${d.id} --reason obsolete --note duplicate`]);
     for (const cmd of d.commands) nb(...cmd.split(' ').slice(1));
     expect(json().crossShelfDups).toEqual([]);
     expect(JSON.parse(nb('show', 'orchestrator', '--json')).entries.length).toBe(1);
+  });
+
+  test('§8 case-variant detection matches core assertNoCaseVariant for phantom and unreadable shelves (issue #686)', () => {
+    shelf('orch@proj-a', [[3, 'shared lesson across scopes']]);
+    shelf('orch@proj-b', [[1, 'shared lesson across scopes']]);
+
+    // Phantom `Orch.md` blocks `nb move ... orch`.
+    writeFileSync(join(dir, 'Orch.md'), '# scope: global\n', 'utf-8');
+    let [d] = json().crossShelfDups;
+    expect(d.blocked).toBe('case-variant');
+    expect(d.commands).toEqual([]);
+
+    // Unreadable `Orch.md` dir also blocks `nb move ... orch`.
+    rmSync(join(dir, 'Orch.md'));
+    mkdirSync(join(dir, 'Orch.md'));
+    [d] = json().crossShelfDups;
+    expect(d.blocked).toBe('case-variant');
+    expect(d.commands).toEqual([]);
+
+    // When exact-case phantom `orch.md` exists alongside real `Orch.md`, core allows `nb move ... orch`.
+    rmSync(join(dir, 'Orch.md'), { recursive: true, force: true });
+    writeFileSync(join(dir, 'orch.md'), '# scope: global\n', 'utf-8');
+    shelf('Orch', [[1, 'other lesson']]);
+    [d] = json().crossShelfDups;
+    expect(d.blocked).toBeNull();
+    expect(d.commands).toHaveLength(2);
+    for (const cmd of d.commands) nb(...cmd.split(' ').slice(1));
   });
 
   test('negative: a bare shelf alone forms no group, and neither does a bare shelf of another base', () => {

@@ -552,4 +552,104 @@ describe('nb-git-wrapper commit safety guards', () => {
     expect(body).toContain('Nb-Session: s1 tail');
     expect(body).not.toMatch(/[\v\f\u2028\u2029]/);
   });
+
+  test('cliPositionals preserves --json inside --note/--reason value slots and scans left-to-right (issue #678)', () => {
+    writeFileSync(join(nbDir, 'wrong.md'), '+1\tunrelated\n');
+    let before = commitCount(nbDir);
+    const rAdd = runWrapper(['add', '--note', '--json', 'alpha', 'wrong']);
+    expect(rAdd.status).toBe(0);
+    expect(commitCount(nbDir)).toBe(before + 1);
+    expect(lastSubject(nbDir)).toBe('nb add alpha');
+    const porcelainAfterAdd = execFileSync('git', ['-C', nbDir, 'status', '--porcelain'], { encoding: 'utf-8' });
+    expect(porcelainAfterAdd).toContain('?? wrong.md');
+    expect(porcelainAfterAdd).not.toContain('alpha.md');
+
+    before = commitCount(nbDir);
+    const rDesc = runWrapper(['describe', '--reason', '--json', 'alpha2', 'my desc']);
+    expect(rDesc.status).toBe(0);
+    expect(commitCount(nbDir)).toBe(before + 1);
+    expect(lastSubject(nbDir)).toBe('nb describe alpha2');
+
+    // Left-to-right: `--reason --note` passes core today; also extract `cliPositionals` directly to pin `--note --reason`.
+    before = commitCount(nbDir);
+    const rLtr = runWrapper(['add', '--reason', '--note', 'beta', 'ltr lesson']);
+    expect(rLtr.status).toBe(0);
+    expect(commitCount(nbDir)).toBe(before + 1);
+    expect(lastSubject(nbDir)).toBe('nb add beta');
+
+    const start = source.indexOf('const REASON_COMMANDS =');
+    const end = source.indexOf('/**\n * The shelf files THIS command wrote');
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    const cliPositionals = new Function(`${source.slice(start, end)}\nreturn cliPositionals;`)() as (argv: string[]) => string[];
+    expect(cliPositionals(['add', '--note', '--reason', 'beta', 'ltr lesson'])).toEqual(['add', 'beta', 'ltr lesson']);
+    expect(cliPositionals(['add', '--note', '--json', 'alpha', 'wrong'])).toEqual(['add', 'alpha', 'wrong']);
+
+    // `--json` in flag position before the shelf is still stripped, and `--json` after `--` stays literal.
+    before = commitCount(nbDir);
+    const rFlag = runWrapper(['add', '--json', 'gamma', '--', '--json']);
+    expect(rFlag.status).toBe(0);
+    expect(commitCount(nbDir)).toBe(before + 1);
+    expect(lastSubject(nbDir)).toBe('nb add gamma');
+  });
+
+  test('scrubs inherited GIT_*_PATHSPECS env vars so :(exclude) pathspecs work (issue #679)', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'nb-git-wrap-pathspec-'));
+    try {
+      const binDir = join(tmp, 'bin');
+      const seenEnv = join(tmp, 'env.txt');
+      mkdirSync(binDir);
+      const realGit = execFileSync('which', ['git'], { encoding: 'utf-8' }).trim();
+      writeFileSync(
+        join(binDir, 'git'),
+        `#!/bin/sh\nprintf '%s|%s|%s|%s\\n' "\${GIT_LITERAL_PATHSPECS-<unset>}" "\${GIT_NOGLOB_PATHSPECS-<unset>}" "\${GIT_GLOB_PATHSPECS-<unset>}" "\${GIT_ICASE_PATHSPECS-<unset>}" >> "${seenEnv}"\nexec "${realGit}" "$@"\n`,
+      );
+      chmodSync(join(binDir, 'git'), 0o755);
+      writeFileSync(join(nbDir, 'other.md'), '+1\tunrelated\n');
+      const staleDir = join(nbDir, '.nb-git.lock.stale.123.deadbeef');
+      mkdirSync(staleDir);
+      writeFileSync(join(staleDir, 'owner'), '123.deadbeef\n');
+      const before = commitCount(nbDir);
+      const r = runWrapper(['add', 'mine', 'my lesson'], {
+        PATH: `${binDir}:${process.env.PATH ?? ''}`,
+        GIT_LITERAL_PATHSPECS: '1',
+        GIT_NOGLOB_PATHSPECS: '1',
+        GIT_GLOB_PATHSPECS: '1',
+        GIT_ICASE_PATHSPECS: '1',
+      });
+      expect(r.status).toBe(0);
+      expect(commitCount(nbDir)).toBe(before + 1);
+      const files = execFileSync('git', ['-C', nbDir, 'show', '--name-only', '--format=', 'HEAD'], { encoding: 'utf-8' })
+        .trim()
+        .split('\n')
+        .sort();
+      expect(files).toEqual(['.gitignore', 'mine.md']);
+      const envLines = readFileSync(seenEnv, 'utf-8').trim().split('\n');
+      expect(envLines.length).toBeGreaterThan(0);
+      for (const line of envLines) expect(line).toBe('<unset>|<unset>|<unset>|<unset>');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('nb move phantom-reaping an untracked source shelf still commits dst.md (issue #687)', () => {
+    writeFileSync(join(nbDir, 'src.md'), '+1\tmoving untracked lesson\n');
+    const shown = execFileSync('node', [join(root, 'dist', 'cli.js'), 'show', 'src', '--json'], {
+      env: { ...process.env, NB_DIR: nbDir },
+      encoding: 'utf-8',
+    });
+    const id = (JSON.parse(shown) as { entries: { id: string }[] }).entries[0].id;
+    const before = commitCount(nbDir);
+    const r = runWrapper(['move', 'src', 'dst', id]);
+    expect(r.status).toBe(0);
+    expect(existsSync(join(nbDir, 'src.md'))).toBe(false);
+    expect(existsSync(join(nbDir, 'dst.md'))).toBe(true);
+    expect(commitCount(nbDir)).toBe(before + 1);
+    const files = execFileSync('git', ['-C', nbDir, 'show', '--name-only', '--format=', 'HEAD'], { encoding: 'utf-8' })
+      .trim()
+      .split('\n')
+      .sort();
+    expect(files).toContain('dst.md');
+    expect(files).not.toContain('src.md');
+  });
 });

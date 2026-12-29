@@ -62,19 +62,7 @@ import { createHash } from 'node:crypto';
 
 // ---- args -----------------------------------------------------------------
 const argv = process.argv.slice(2);
-const flag = (name, dflt) => {
-  const prefix = `${name}=`;
-  for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === name && argv[i + 1] != null) return argv[i + 1];
-    if (argv[i].startsWith(prefix)) return argv[i].slice(prefix.length);
-  }
-  return dflt;
-};
-const JSON_OUT = argv.includes('--json');
-const parsedDays = Number.parseInt(flag('--days', '30'), 10);
-const DAYS = Math.max(1, Number.isFinite(parsedDays) ? parsedDays : 30);
-const parsedSim = Number.parseFloat(flag('--sim', '0.6'));
-const SIM = Math.min(1, Math.max(0, Number.isFinite(parsedSim) ? parsedSim : 0.6));
+const MAX_DAYS = 10000; // ~27y: safely after Unix epoch so `git log --since` never overflows
 /** Expand a leading `~` / `~/…` (and `~\\…` on Windows) exactly like the package's
  *  `expandHomeDir` (issue #334): `NB_DIR` set where no shell expands it (settings.json
  *  `env`, systemd, cron) must not become a literal `~` directory. `~user/…` is left alone. */
@@ -131,6 +119,47 @@ function escapeDiskName(raw) {
     return cp > 0xffff ? `\\u{${hex}}` : `\\u${hex}`;
   });
 }
+function failArg(msg) {
+  process.stderr.write(`nb-janitor: ${msg}\n`);
+  process.exit(1);
+}
+let JSON_OUT = false;
+let daysRaw = '30';
+let simRaw = '0.6';
+for (let i = 0; i < argv.length; i++) {
+  const tok = argv[i];
+  if (tok === '--') break;
+  if (tok === '--json') {
+    JSON_OUT = true;
+    continue;
+  }
+  if (tok === '--days') {
+    if (i + 1 >= argv.length) failArg('--days needs a value');
+    daysRaw = argv[++i];
+    continue;
+  }
+  if (tok.startsWith('--days=')) {
+    daysRaw = tok.slice('--days='.length);
+    continue;
+  }
+  if (tok === '--sim') {
+    if (i + 1 >= argv.length) failArg('--sim needs a value');
+    simRaw = argv[++i];
+    continue;
+  }
+  if (tok.startsWith('--sim=')) {
+    simRaw = tok.slice('--sim='.length);
+    continue;
+  }
+  if (tok.startsWith('-')) failArg(`unknown option "${escapeDiskName(tok)}"`);
+  failArg(`unexpected argument "${escapeDiskName(tok)}"`);
+}
+const trimmedDays = daysRaw.trim();
+if (!/^[+-]?\d+$/.test(trimmedDays)) failArg(`invalid --days value "${escapeDiskName(daysRaw)}" (expected an integer)`);
+const DAYS = Math.min(MAX_DAYS, Math.max(1, Number.parseInt(trimmedDays, 10)));
+const trimmedSim = simRaw.trim();
+if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmedSim)) failArg(`invalid --sim value "${escapeDiskName(simRaw)}" (expected a number)`);
+const SIM = Math.min(1, Math.max(0, Number.parseFloat(trimmedSim)));
 // A git merge-conflict marker line (nb refuses to rewrite a shelf holding one): its text
 // ("<<<<<<< HEAD", "=======") is not a lesson, so it never counts as a duplicate.
 // nb's metadata-line shape (`# key: value`); only the leading run of these is metadata.
@@ -258,16 +287,22 @@ function readBoundedUtf8(fd, file, maxBytes, sizeHint) {
 }
 
 function readNotebooks(dir) {
-  let files = [];
+  let entries = [];
   try {
-    // A stray `review copy.md` (issue #369), a 129-character name or `con.md` is not a shelf.
-    files = readdirSync(dir).filter((f) => f.endsWith('.md') && isShelfName(f.slice(0, -3)));
+    entries = readdirSync(dir);
   } catch (e) {
     const code = e?.code;
-    if (code === 'ENOENT') return { notebooks: [], skipped: [] };
+    if (code === 'ENOENT') return { notebooks: [], skipped: [], diskShelves: [] };
     process.stderr.write(`nb-janitor: cannot read ${escapeDiskName(dir)} (${code ?? 'error'})\n`);
     process.exit(1);
   }
+  // Match core `listShelves(dir)` (src/notebook.ts) so §8's case-variant check
+  // sees empty phantom and unreadable entries just like `assertNoCaseVariant()`.
+  const diskShelves = entries
+    .filter((f) => !f.startsWith('.') && f.endsWith('.md') && f.toLowerCase() !== 'readme.md')
+    .map((f) => f.slice(0, -3));
+  // A stray `review copy.md` (issue #369), a 129-character name or `con.md` is not a shelf.
+  const files = entries.filter((f) => f.endsWith('.md') && isShelfName(f.slice(0, -3)));
   const notebooks = [];
   const skipped = [];
   for (const f of files) {
@@ -320,7 +355,7 @@ function readNotebooks(dir) {
     if (lessons.length === 0 && !described) continue;
     notebooks.push({ shelf, lessons, described });
   }
-  return { notebooks, skipped };
+  return { notebooks, skipped, diskShelves };
 }
 
 // ---- lexical similarity (the paraphrase-duplicate detector) ---------------
@@ -494,15 +529,40 @@ function readUsage(dir) {
 //                  corrupt repo, or git missing from PATH). The repo IS versioned;
 //                  the tool just could not read it this run.
 //   Commit[]     — history read successfully (possibly empty).
+// Scrub inherited GIT_* vars (mirrors NESTED_GIT_ENV_VARS in examples/nb-git-wrapper.mjs
+// and examples/nb-backup.sh) so `git log` always reads NB_DIR, never an inherited repo.
+const NESTED_GIT_ENV_VARS = [
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_CEILING_DIRECTORIES',
+  'GIT_COMMON_DIR',
+  'GIT_CONFIG_COUNT',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_DIR',
+  'GIT_GLOB_PATHSPECS',
+  'GIT_ICASE_PATHSPECS',
+  'GIT_INDEX_FILE',
+  'GIT_LITERAL_PATHSPECS',
+  'GIT_NOGLOB_PATHSPECS',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_PREFIX',
+  'GIT_WORK_TREE',
+];
+function cleanGitEnv() {
+  const env = { ...process.env };
+  for (const name of NESTED_GIT_ENV_VARS) delete env[name];
+  return env;
+}
+
 const GIT_FAILED = Symbol('git-failed');
 function gitHistory(dir, days) {
   if (!existsSync(join(dir, '.git'))) return null;
   try {
-    const since = `${days} days ago`;
+    const since = `${Math.min(MAX_DAYS, Math.max(1, days))} days ago`;
     const out = execFileSync('git', ['-C', dir, 'log', `--since=${since}`, '--format=%cI\t%s'], {
       encoding: 'utf-8',
       timeout: 5000,
       stdio: ['ignore', 'pipe', 'ignore'],
+      env: cleanGitEnv(),
     });
     const commits = out
       .split('\n')
@@ -519,7 +579,7 @@ function gitHistory(dir, days) {
 }
 
 // ---------------------------------------------------------------------------
-const { notebooks, skipped: skippedShelves } = readNotebooks(NB_DIR);
+const { notebooks, skipped: skippedShelves, diskShelves } = readNotebooks(NB_DIR);
 const { rows: usage, warnings: usageWarnings } = readUsage(NB_DIR);
 for (const s of skippedShelves) process.stderr.write(`nb-janitor: skipped unreadable shelf ${escapeDiskName(s.shelf)} (${s.code})\n`);
 for (const w of usageWarnings) process.stderr.write(`${w}\n`);
@@ -562,6 +622,7 @@ const lossByShelf = new Map();
 const evictedBefore = new Map(); // shelf → ids evicted earlier in the log
 const EVICTING_COMMANDS = new Set(['add', 'merge', 'split']);
 for (const r of usage) {
+  if (!r.ok || r.shelf === '' || r.shelf === '-' || !isShelfName(r.shelf)) continue;
   if (!EVICTING_COMMANDS.has(r.command)) continue;
   const inWindow = Number.isFinite(r.t) && now - r.t <= DAYS * 86400000;
   let seen = evictedBefore.get(r.shelf);
@@ -680,6 +741,8 @@ for (const base of sortedBases) {
 // 3) likely duplicate lessons (within a shelf)
 const lessonDups = [];
 for (const nb of notebooks) {
+  // Skip shelves holding merge-conflict markers (matches §8; nb refuses `merge` on them).
+  if (nb.lessons.some((e) => e.marker)) continue;
   const toks = nb.lessons.map((e) => ({ ...e, tk: tokens(e.text) }));
   for (let i = 0; i < toks.length; i++)
     for (let j = i + 1; j < toks.length; j++) {
@@ -837,6 +900,7 @@ const curation = { windowUpvotes: upvotes, windowDownvotes: downvotes, floorScor
 //    count so the noisiest get a real trigger first. Needs NB_SESSION (same gate
 //    as co-access): the unit is the (session, shelf) pair.
 const bwuByShelf = new Map();
+let undescribedComputed = false;
 {
   const seen = new Map(); // session\tshelf → { shown, voted }
   for (const r of usage) {
@@ -845,6 +909,7 @@ const bwuByShelf = new Map();
     const isShow = r.command === 'show' && r.ok && r.outcome !== 'no-shelf';
     const isVote = r.command === 'vote' && r.ok && (r.outcome === 'up' || r.outcome === 'down');
     if (!isShow && !isVote) continue;
+    undescribedComputed = true;
     const k = `${r.session}\t${r.shelf}`;
     const cur = seen.get(k) ?? { shown: false, voted: false };
     if (isShow) cur.shown = true;
@@ -857,7 +922,6 @@ const bwuByShelf = new Map();
     bwuByShelf.set(shelf, (bwuByShelf.get(shelf) ?? 0) + 1);
   }
 }
-const undescribedComputed = usage.some((r) => r.session !== '');
 const undescribedShelves = notebooks
   .filter((n) => !n.described)
   .map((n) => ({ shelf: n.shelf, browseWithoutUse: bwuByShelf.get(n.shelf) ?? 0 }))
@@ -877,9 +941,10 @@ const undescribed = { computed: undescribedComputed, shelves: undescribedShelves
 //    code, not an `rm` one, so the rm carries it as `--note`.)
 const conflictedShelves = new Set(notebooks.filter((n) => n.lessons.some((e) => e.marker)).map((n) => n.shelf));
 const skippedSet = new Set(skippedShelves.map((s) => s.shelf));
+const diskShelfSet = new Set(diskShelves);
 const lowerShelfCounts = new Map();
-for (const n of notebooks) {
-  const low = n.shelf.toLowerCase();
+for (const s of diskShelves) {
+  const low = s.toLowerCase();
   lowerShelfCounts.set(low, (lowerShelfCounts.get(low) ?? 0) + 1);
 }
 const crossShelfDups = [];
@@ -887,6 +952,7 @@ for (const base of sortedBases) {
   // The `@` shelves of this base, plus the bare `<base>` shelf when it exists: a copy already in the
   // shared shelf counts as a holder too (then only the `@` copies are left to drop).
   const hasBase = shelfKeys.has(base);
+  const baseOnDisk = diskShelfSet.has(base);
   const baseLowerCount = lowerShelfCounts.get(base.toLowerCase()) ?? 0;
   const baseBlocked = !isShelfName(base)
     ? 'invalid-base'
@@ -894,7 +960,7 @@ for (const base of sortedBases) {
       ? 'unreadable'
       : conflictedShelves.has(base)
         ? 'conflict'
-        : baseLowerCount > (hasBase ? 1 : 0)
+        : !baseOnDisk && baseLowerCount > 0
           ? 'case-variant'
           : null;
   const holderShelves = [...scopedByBase.get(base).map((m) => m.shelf), ...(hasBase ? [base] : [])];
@@ -907,8 +973,8 @@ for (const base of sortedBases) {
   for (const [key, copies] of holders) {
     if (copies.length < 2) continue;
     copies.sort((a, b) => b.score - a.score || byName(a.shelf, b.shelf));
-    const keep = copies[0];
     const sharedHolds = shelfKeys.get(base)?.has(key) ?? false;
+    const keep = sharedHolds ? copies.find((c) => c.shelf === base) : copies[0];
     const rmTargets = sharedHolds ? copies.filter((c) => c.shelf !== base) : copies.slice(1);
     // nb refuses to move into the bare `<base>` shelf when it holds a merge-conflict marker, or when
     // another shelf differs from it only by case (#337). Then no command is printed: dropping the copies

@@ -104,7 +104,11 @@ const NESTED_GIT_ENV_VARS = [
   'GIT_CONFIG_COUNT',
   'GIT_CONFIG_PARAMETERS',
   'GIT_DIR',
+  'GIT_GLOB_PATHSPECS',
+  'GIT_ICASE_PATHSPECS',
   'GIT_INDEX_FILE',
+  'GIT_LITERAL_PATHSPECS',
+  'GIT_NOGLOB_PATHSPECS',
   'GIT_OBJECT_DIRECTORY',
   'GIT_PREFIX',
   'GIT_WORK_TREE',
@@ -198,11 +202,11 @@ function ensureGitignore(dir) {
 // serialization (fail-open — the lesson is already safe, written before the lock).
 const GIT_LOCK_WAIT_MS = 12_000;
 // Reclaim a lock this old: its holder has crashed. Set safely ABOVE the git-only
-// critical section this lock guards — at most a few `git` calls, each capped at
-// 5s by autoCommit's timeout, so ~20s worst case — so a live holder is never
-// stolen. (The CLI write and its nested `.nb.lock` wait are OUTSIDE this lock, so
-// they can't stretch the section, whatever NB_STALE_LOCK_MS is set to.)
-const GIT_LOCK_STALE_MS = 30_000;
+// critical section this lock guards (worst-case sum of timed git calls in both
+// this wrapper and nb-backup.sh, issue #680) so a live holder is never stolen.
+// (The CLI write and its nested `.nb.lock` wait are OUTSIDE this lock, so they
+// can't stretch the section, whatever NB_STALE_LOCK_MS is set to.)
+const GIT_LOCK_STALE_MS = 95_000;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -486,12 +490,16 @@ function cliPositionals(argv) {
   const termIdx = argv.findIndex((a, i) => a === '--' && i < argv.length - 1);
   const head = termIdx === -1 ? argv : argv.slice(0, termIdx);
   const operands = termIdx === -1 ? [] : argv.slice(termIdx + 1);
-  let args = head.includes('--json') ? head.filter((a) => a !== '--json') : head;
-  if (REASON_COMMANDS.has((argv[0] ?? '').trim())) {
-    for (const flag of ['--reason', '--note']) {
-      const i = args.indexOf(flag);
-      if (i !== -1 && i + 1 < args.length) args = args.slice(0, i).concat(args.slice(i + 2));
+  const takesReason = REASON_COMMANDS.has((argv[0] ?? '').trim());
+  const args = [];
+  for (let i = 0; i < head.length; i++) {
+    const tok = head[i];
+    if (i > 0 && tok === '--json') continue;
+    if (i > 0 && takesReason && (tok === '--reason' || tok === '--note') && i + 1 < head.length) {
+      i++;
+      continue;
     }
+    args.push(tok);
   }
   return args.concat(operands);
 }
@@ -548,7 +556,8 @@ function isGitInProgress(dir, env) {
     let gpath = '';
     try {
       gpath = read(['rev-parse', '--git-path', gp]);
-    } catch {
+    } catch (e) {
+      if (e && e.code === 'ETIMEDOUT') throw e;
       continue;
     }
     if (gpath !== '' && existsSync(resolve(dir, gpath))) return true;
@@ -564,6 +573,32 @@ function shouldAutoCommit(argv) {
   if (!MUTATING.has(cmd)) return false;
   if (cmd === 'describe' && cliPositionals(argv).length < 3) return false;
   return true;
+}
+
+/** Keep paths that exist on disk or are tracked in git's index, so a phantom-reaped
+ *  untracked source shelf (e.g. `nb move` or `nb place own`) does not fail `git add -A --`
+ *  with exit 128 and leave the destination shelf uncommitted (issue #687). */
+function filterStageablePaths(dir, paths, env) {
+  if (paths.length === 0) return [];
+  const keep = [];
+  const missing = [];
+  for (const p of paths) {
+    if (lstatOrNull(join(dir, p)) !== null) keep.push(p);
+    else missing.push(p);
+  }
+  if (missing.length > 0) {
+    const out = execFileSync('git', ['-C', dir, 'ls-files', '-z', '--', ...missing], {
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000,
+      env,
+      encoding: 'utf-8',
+    });
+    const tracked = new Set(out.split('\0').filter(Boolean));
+    for (const p of missing) {
+      if (tracked.has(p)) keep.push(p);
+    }
+  }
+  return keep;
 }
 
 /** Commit a notebook change when NB_DIR is a git repo. Best-effort, fail-open.
@@ -587,7 +622,8 @@ async function autoCommit(dir, argv, sessionTrailer = '', paths = null) {
       // Stage ONLY the shelves THIS command wrote FIRST, so a failed shelf
       // `git add` (e.g. shelf matched by .gitignore) cannot leave .gitignore and
       // stray files staged (issue #660).
-      const shelves = paths ?? changedShelfPaths(cmd, args);
+      const rawShelves = paths ?? changedShelfPaths(cmd, args);
+      const shelves = filterStageablePaths(dir, rawShelves, env);
       if (shelves.length) run(['add', '-A', '--', ...shelves]);
       // ...then stage every NON-shelf change (the seeded .gitignore, and whatever
       // a bare `git add -A` would sweep), excluding the transient lock dir/owner
