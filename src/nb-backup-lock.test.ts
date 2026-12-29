@@ -1081,33 +1081,43 @@ describe('nb-backup.sh security and portability edge cases (issue #660)', () => 
     const old = new Date(Date.now() - 120_000);
     utimesSync(lock, old, old);
 
-    // Fresh birthtime (only mtime back-dated) must not be stolen.
-    const r1 = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: dir, NB_BACKUP_GIT_LOCK_WAIT: '0' }, encoding: 'utf-8' });
-    expect(r1.status).toBe(0);
-    expect(existsSync(lock)).toBe(true);
-    expect(existsSync(join(lock, 'reap'))).toBe(false);
+    // On Linux (where utimesSync leaves birthtime fresh), verify the unmocked path refuses to steal.
+    if (lstatSync(lock).birthtimeMs > 0 && Date.now() - lstatSync(lock).birthtimeMs < 10_000) {
+      const r0 = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: dir, NB_BACKUP_GIT_LOCK_WAIT: '0' }, encoding: 'utf-8' });
+      expect(r0.status).toBe(0);
+      expect(existsSync(lock)).toBe(true);
+      expect(existsSync(join(lock, 'reap'))).toBe(false);
+    }
 
-    // Zero/unsupported birthtime also backs off (and GNU stat -f is never run when stat -c fails).
+    // Shim stat so both Linux and macOS (APFS utimes back-dates st_birthtime) deterministically
+    // exercise fresh birthtime (now) and zero/unsupported birthtime (0).
     const bin = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-stat-'));
     try {
       const realStat = execFileSync('bash', ['-c', 'command -v stat'], { encoding: 'utf-8' }).trim();
+      const isGnuStat = spawnSync(realStat, ['--version'], { stdio: 'ignore' }).status === 0;
+      const nowSec = Math.floor(Date.now() / 1000);
       writeFileSync(
         join(bin, 'stat'),
         `#!/bin/sh
 if [ "$1" = "--version" ]; then exec "${realStat}" "$@"; fi
-if [ "$1" = "-c" ] && [ "$2" = "%W" ]; then echo 0; exit 0; fi
-if [ "$1" = "-f" ]; then echo "ERROR: GNU stat -f called" >&2; exit 1; fi
+if [ "$1" = "-c" ] && [ "$2" = "%W" ]; then echo "$FAKE_BIRTH"; exit 0; fi
+if [ "$1" = "-f" ] && [ "$2" = "%B" ]; then echo "$FAKE_BIRTH"; exit 0; fi
+if [ "${isGnuStat ? '1' : '0'}" = "1" ] && [ "$1" = "-f" ]; then echo "ERROR: GNU stat -f called" >&2; exit 1; fi
 exec "${realStat}" "$@"
 `,
         { mode: 0o755 },
       );
-      const r2 = spawnSync('bash', [script], {
-        env: { ...process.env, NB_DIR: dir, NB_BACKUP_GIT_LOCK_WAIT: '0', PATH: `${bin}:${process.env.PATH ?? ''}` },
-        encoding: 'utf-8',
-      });
-      expect(r2.status).toBe(0);
-      expect(r2.stderr).not.toContain('GNU stat -f called');
-      expect(existsSync(lock)).toBe(true);
+
+      for (const fakeBirth of [String(nowSec), '0']) {
+        const r = spawnSync('bash', [script], {
+          env: { ...process.env, NB_DIR: dir, NB_BACKUP_GIT_LOCK_WAIT: '0', FAKE_BIRTH: fakeBirth, PATH: `${bin}:${process.env.PATH ?? ''}` },
+          encoding: 'utf-8',
+        });
+        expect(r.status).toBe(0);
+        expect(r.stderr).not.toContain('GNU stat -f called');
+        expect(existsSync(lock)).toBe(true);
+        expect(existsSync(join(lock, 'reap'))).toBe(false);
+      }
     } finally {
       rmSync(bin, { recursive: true, force: true });
     }

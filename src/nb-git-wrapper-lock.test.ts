@@ -447,13 +447,20 @@ return { OWNER_FILE, REAP_DIR, GIT_LOCK_STALE_MS, readLockOwner, tryStealStaleGi
     const past = new Date(Date.now() - 120_000);
     utimesSync(lock, past, past);
 
-    // Fresh birthtime (utimesSync only back-dated mtime) must NOT be stolen.
+    // Fresh birthtime (mocked so macOS APFS — where utimesSync back-dates st_birthtime —
+    // also exercises the guard) must NOT be stolen.
     const real = loadLockHelpers();
-    if (lstatSync(lock).birthtimeMs > 0) {
-      expect(real.tryStealStaleGitLock(lock, real.GIT_LOCK_STALE_MS)).toBe(false);
-      expect(existsSync(lock)).toBe(true);
-      expect(existsSync(join(lock, 'reap'))).toBe(false);
-    }
+    const freshBirthMs = Date.now();
+    const freshBirth = loadLockHelpers({
+      lstatSync: ((p: Parameters<typeof lstatSync>[0]) => {
+        const st = lstatSync(p);
+        if (String(p) === lock) return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { birthtimeMs: freshBirthMs });
+        return st;
+      }) as typeof lstatSync,
+    });
+    expect(freshBirth.tryStealStaleGitLock(lock, freshBirth.GIT_LOCK_STALE_MS)).toBe(false);
+    expect(existsSync(lock)).toBe(true);
+    expect(existsSync(join(lock, 'reap'))).toBe(false);
 
     // Unsupported birthtime (0) fails safe (does not steal).
     const noBirth = loadLockHelpers({
@@ -465,6 +472,14 @@ return { OWNER_FILE, REAP_DIR, GIT_LOCK_STALE_MS, readLockOwner, tryStealStaleGi
     });
     expect(noBirth.tryStealStaleGitLock(lock, noBirth.GIT_LOCK_STALE_MS)).toBe(false);
     expect(existsSync(lock)).toBe(true);
+
+    // Also confirm the unmocked path refuses to steal when the OS kept birthtime fresh.
+    const realBirth = lstatSync(lock).birthtimeMs;
+    if (realBirth > 0 && Date.now() - realBirth < 10_000) {
+      expect(real.tryStealStaleGitLock(lock, real.GIT_LOCK_STALE_MS)).toBe(false);
+      expect(existsSync(lock)).toBe(true);
+      expect(existsSync(join(lock, 'reap'))).toBe(false);
+    }
 
     // Genuinely aged birthtime IS still stolen.
     await new Promise((r) => setTimeout(r, 80));
