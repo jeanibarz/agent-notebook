@@ -205,6 +205,26 @@ export function stripJsonFlag(head: string[]): { json: boolean; args: string[] }
 }
 
 /**
+ * Find the index of the first `--` end-of-options terminator (a `--` with at
+ * least one token after it), scanning left-to-right and skipping the value slot
+ * of any flag accepted by `cmd` that takes a value (`KNOWN_FLAGS[cmd] ∩ VALUE_FLAGS`).
+ * A literal `--` passed as a value (e.g. `nb stats --json --since -- --exit-code`,
+ * `nb add s lesson --note -- --json`) is consumed as that flag's value rather
+ * than splitting `argv` (issue #677). Returns `-1` when no terminator exists.
+ */
+export function findTerminatorIndex(argv: string[]): number {
+  const cmd = (argv[0] ?? '').trim();
+  const known = Object.hasOwn(KNOWN_FLAGS, cmd) ? KNOWN_FLAGS[cmd] : undefined;
+  const accepted = known ? new Set<string>(known) : undefined;
+  for (let i = 1; i < argv.length - 1; i++) {
+    const tok = argv[i]!;
+    if (tok === '--') return i;
+    if (accepted?.has(tok) && VALUE_FLAGS.has(tok)) i++;
+  }
+  return -1;
+}
+
+/**
  * Which command's help a call asks for, or undefined when it is not a help
  * request (issue #370). `nb help <command>` and a `--help`/`-h` token after the
  * command word (before a `--` terminator, and never as a value-flag's value)
@@ -215,9 +235,9 @@ export function helpRequest(argv: string[]): string | null | undefined {
   const known = (KNOWN_COMMANDS as readonly string[]);
   if (cmd === 'help') return known.includes((argv[1] ?? '').trim()) ? argv[1]!.trim() : null;
   if (!known.includes(cmd) || cmd === 'version') return undefined;
-  // Match `cli.ts`'s `termIdx` rule so `--` inside a value-flag slot does not
-  // let tokens after `--` trigger help.
-  const termIdx = argv.findIndex((a, i) => a === '--' && i < argv.length - 1);
+  // Share `findTerminatorIndex` with `cli.ts` so `--` inside an accepted
+  // value-flag slot neither truncates option parsing nor hides `--help`.
+  const termIdx = findTerminatorIndex(argv);
   const limit = termIdx === -1 ? argv.length : termIdx;
   for (let i = 1; i < limit; i++) {
     const tok = argv[i]!;

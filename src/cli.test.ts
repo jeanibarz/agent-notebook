@@ -6364,11 +6364,42 @@ describe('CLI flag parsing, -- terminator, concurrent runNbCli context, and merg
     }
   });
 
-  test('helpRequest stops before termIdx so -- after a value flag shields --help', async () => {
-    const r = await run(['stats', '--since', '--', '--help']);
-    expect(r.code).toBe(0);
-    expect(r.out).not.toContain('usage:');
-    expect(r.err).toContain("unrecognized --since ''");
+  test('findTerminatorIndex skips accepted value-flag slots so literal -- does not split argv (issue #677)', async () => {
+    // `--` as `--since`'s value must not shield `--help`.
+    const help = await run(['stats', '--since', '--', '--help']);
+    expect(help.code).toBe(0);
+    expect(help.out).toContain('nb stats — usage:');
+
+    // A second `--` after `--since --` IS the real terminator and shields `--help`.
+    const shielded = await run(['stats', '--since', '--', '--', '--help']);
+    expect(shielded.code).toBe(0);
+    expect(shielded.out).not.toContain('usage:');
+    expect(shielded.err).toContain("unrecognized --since '--'");
+
+    // Seed enough recent `add` rows to trigger a loop anomaly so `--exit-code` exits 3.
+    const now = Date.now();
+    const rows = Array.from({ length: 20 }, (_, i) => `${new Date(now - i * 1000).toISOString()}\ts\tadd\tok\t1ms\ts1`);
+    writeFileSync(join(dir, '.nb-usage.log'), rows.join('\n') + '\n', 'utf-8');
+
+    const ctrl = await run(['stats', '--json', '--exit-code']);
+    expect(ctrl.code).toBe(3);
+
+    const r1 = await run(['stats', '--json', '--since', '--', '--exit-code']);
+    expect(r1.code).toBe(3);
+    expect(JSON.parse(r1.out)).toHaveProperty('anomalies');
+    expect(r1.err).toContain("unrecognized --since '--'");
+
+    const r2 = await run(['stats', '--since', '--', '--exit-code', '--json']);
+    expect(r2.code).toBe(3);
+    expect(JSON.parse(r2.out)).toHaveProperty('anomalies');
+    expect(r2.err).toContain("unrecognized --since '--'");
+
+    const rAdd = await run(['add', 's', 'hello', '--note', '--', '--json']);
+    expect(rAdd.code).toBe(0);
+    expect(JSON.parse(rAdd.out)).toMatchObject({ reason: 'added' });
+    expect(readFileSync(join(dir, 's.md'), 'utf-8')).toContain('hello');
+    const last = parseUsage(dir).at(-1)!;
+    expect(last.note).toBe('--');
   });
 
   test('handleMerge reports no notebook for a missing shelf', async () => {

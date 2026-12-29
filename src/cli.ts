@@ -48,6 +48,7 @@ import {
   briefArgsValid,
   closestCommand,
   extractSingleOptions,
+  findTerminatorIndex,
   helpRequest,
   KNOWN_FLAGS,
   need,
@@ -142,7 +143,7 @@ export async function runNbCli(
     return 0;
   }
 
-  const termIdx = argv.findIndex((a, i) => a === '--' && i < argv.length - 1);
+  const termIdx = findTerminatorIndex(argv);
   const head = termIdx === -1 ? argv : argv.slice(0, termIdx);
   const operands = termIdx === -1 ? [] : argv.slice(termIdx + 1);
   // The shared notebook: `NB_DIR`, or the default folder. It also holds the

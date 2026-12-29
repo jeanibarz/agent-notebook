@@ -477,17 +477,53 @@ async function withGitLock(dir, fn) {
 // shelf (cli.ts only strips these for this set). `vote` takes neither.
 const REASON_COMMANDS = new Set(['add', 'merge', 'rm', 'split', 'describe', 'move']);
 
+// Accepted value-taking flags per command (mirrors KNOWN_FLAGS ∩ VALUE_FLAGS in src/cli-args.ts).
+const COMMAND_VALUE_FLAGS = {
+  stale: new Set(['--limit']),
+  add: new Set(['--reason', '--note']),
+  merge: new Set(['--reason', '--note']),
+  split: new Set(['--reason', '--note']),
+  rm: new Set(['--reason', '--note']),
+  move: new Set(['--reason', '--note']),
+  describe: new Set(['--reason', '--note']),
+  search: new Set(['--limit']),
+  stats: new Set(['--since']),
+  brief: new Set(['--max-chars', '--session', '--hook']),
+  retro: new Set(['--session', '--work-dir', '--hook']),
+  list: new Set(['--limit']),
+  ls: new Set(['--limit']),
+  shelves: new Set(['--limit']),
+  roles: new Set(['--limit']),
+};
+
+/**
+ * Find the first `--` end-of-options terminator (with at least one token after
+ * it), skipping the value slot of accepted value-taking flags for `cmd`
+ * (mirrors `findTerminatorIndex` in src/cli-args.ts, issue #677).
+ */
+function findTerminatorIndex(argv) {
+  const cmd = (argv[0] ?? '').trim();
+  const valueFlags = Object.hasOwn(COMMAND_VALUE_FLAGS, cmd) ? COMMAND_VALUE_FLAGS[cmd] : undefined;
+  for (let i = 1; i < argv.length - 1; i++) {
+    const tok = argv[i];
+    if (tok === '--') return i;
+    if (valueFlags && valueFlags.has(tok)) i++;
+  }
+  return -1;
+}
+
 /**
  * The CLI's positional args, resolved exactly as cli.ts does, so we read the SAME
  * shelf it wrote. The global flags `--json` / `--reason <v>` / `--note <v>` may
  * precede the shelf (`nb add --json beta "…"`), so reading raw argv[1] would miss
  * it and leave the change uncommitted. Mirror the CLI parse: split at the `--`
- * end-of-options terminator (a `--` with a token after it), strip `--json` from
- * the head, strip `--reason`/`--note` and their values for the commands that take
- * them, then re-append the post-`--` operands. Kept in lockstep with cli.ts.
+ * end-of-options terminator (a `--` with a token after it, skipping accepted
+ * value-flag slots), strip `--json` from the head, strip `--reason`/`--note` and
+ * their values for the commands that take them, then re-append the post-`--`
+ * operands. Kept in lockstep with cli.ts.
  */
 function cliPositionals(argv) {
-  const termIdx = argv.findIndex((a, i) => a === '--' && i < argv.length - 1);
+  const termIdx = findTerminatorIndex(argv);
   const head = termIdx === -1 ? argv : argv.slice(0, termIdx);
   const operands = termIdx === -1 ? [] : argv.slice(termIdx + 1);
   const takesReason = REASON_COMMANDS.has((argv[0] ?? '').trim());
@@ -531,17 +567,16 @@ function shelfFiles(dir) {
   }
 }
 
-// Flags that take a following value token (mirrors VALUE_FLAGS in src/cli-args.ts).
-const VALUE_FLAGS = new Set(['--reason', '--note', '--limit', '--since', '--session', '--work-dir', '--hook', '--max-chars']);
-
-/** True when argv asks for help (mirrors src/cli-args.ts `helpRequest`, issue #660). */
+/** True when argv asks for help (mirrors src/cli-args.ts `helpRequest`, issues #660, #677). */
 function isHelpRequest(argv) {
   const cmd = (argv[0] ?? '').trim();
   if (cmd === 'help' || cmd === '--help' || cmd === '-h') return true;
-  for (let i = 1; i < argv.length; i++) {
+  const valueFlags = Object.hasOwn(COMMAND_VALUE_FLAGS, cmd) ? COMMAND_VALUE_FLAGS[cmd] : undefined;
+  const termIdx = findTerminatorIndex(argv);
+  const limit = termIdx === -1 ? argv.length : termIdx;
+  for (let i = 1; i < limit; i++) {
     const tok = argv[i];
-    if (tok === '--') break;
-    if (VALUE_FLAGS.has(tok)) { i++; continue; }
+    if (valueFlags && valueFlags.has(tok)) { i++; continue; }
     if (tok === '--help' || tok === '-h') return true;
   }
   return false;
