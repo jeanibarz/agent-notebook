@@ -208,7 +208,8 @@ describe('resolvePlace: the rule, first match wins (FR-PLACE-001)', () => {
     expect(place().p).toMatchObject({ kind: 'unknown', reason: 'projects/acme-app is a symbolic link', folders: ['beta'] });
     unlinkSync(join(projects, 'acme-app'));
     mkdirSync(join(projects, 'acme-app'));
-    // Keep `projects/` owned by the tested uid so scanProjects reaches the child-entry check (#622).
+    // Keep `.agent-notebook/` and `projects/` owned by the tested uid so scanProjects reaches the child-entry check (#622, #647).
+    overrideUid.set(join(home, '.agent-notebook'), 999_999);
     overrideUid.set(projects, 999_999);
     overrideUid.set(join(projects, 'beta'), 999_999);
     expect(place({}, st(), tmp, 999_999).p).toMatchObject({ kind: 'unknown', reason: 'projects/acme-app is owned by another user' });
@@ -218,7 +219,8 @@ describe('resolvePlace: the rule, first match wins (FR-PLACE-001)', () => {
 
   test.skipIf(isWin)('every folder failing the check (another owner): the name is still asked, and a match is unknown', () => {
     mkdirSync(join(projects, 'acme-app'), { recursive: true });
-    // Keep `projects/` owned by the tested uid so scanProjects reaches the child-entry check (#622).
+    // Keep `.agent-notebook/` and `projects/` owned by the tested uid so scanProjects reaches the child-entry check (#622, #647).
+    overrideUid.set(join(home, '.agent-notebook'), 999_999);
     overrideUid.set(projects, 999_999);
     const { p, asked } = place({}, st(), tmp, 999_999);
     expect(p).toMatchObject({ kind: 'unknown', reason: 'projects/acme-app is owned by another user', folders: [] });
@@ -697,5 +699,23 @@ describe('non-ENOENT readdirSync errors propagate in placeRefusal, strandedShelv
       throw mkErr('ENOENT');
     });
     expect(unfinishedOf(p)).toEqual([]);
+  });
+});
+
+describe('symlinked or foreign .agent-notebook parent rejected by scanProjects (issue #647)', () => {
+  test.skipIf(isWin)('resolvePlace returns unknown when ~/.agent-notebook is a symlink or owned by another user', () => {
+    const target = join(tmp, 'target');
+    mkdirSync(join(target, 'projects', 'acme-app'), { recursive: true });
+    const parent = join(home, '.agent-notebook');
+    symlinkSync(target, parent);
+    expect(place().p).toMatchObject({ kind: 'unknown', dir: null, reason: expect.stringContaining('a symbolic link') });
+    unlinkSync(parent);
+    mkdirSync(join(projects, 'acme-app'), { recursive: true });
+    overrideUid.set(parent, 999_999);
+    overrideUid.set(projects, 999_999);
+    overrideUid.set(join(projects, 'acme-app'), 999_999);
+    expect(place({}, st(), tmp, 999_999).p.kind).toBe('own');
+    overrideUid.set(parent, 888_888);
+    expect(place({}, st(), tmp, 999_999).p).toMatchObject({ kind: 'unknown', dir: null, reason: expect.stringContaining('owned by another user') });
   });
 });

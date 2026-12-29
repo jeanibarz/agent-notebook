@@ -274,7 +274,8 @@ export async function placeDefault(p: Place, value: string | undefined, extra: s
           shelvesStay = r.skipped === true;
           here = !shelvesStay;
           if (here) markSeen(p.projectsDir, st);
-        } catch {
+        } catch (e) {
+          if (e instanceof NbError && e.errorClass === 'bad_args') throw e;
           // The choice is recorded; the folder is made by the next chat that starts here.
         }
       }

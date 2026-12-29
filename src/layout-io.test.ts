@@ -1,9 +1,9 @@
 import { describe, test, expect, beforeEach, afterEach } from 'vitest';
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { ensureProjectsDir, layoutPath, readLayout, seenExists, writeLayout, writeSeen } from './layout-io.js';
+import { ensureProjectsDir, firstStartPath, layoutPath, readFirstStart, readLayout, seenExists, writeLayout, writeSeen } from './layout-io.js';
 
 // Issue #560, FR-PLACE-005, NFR-SAFE-001: the two files nb keeps in ~/.agent-notebook/projects/ are read and
 // written without following a link, waiting on a special file or trusting another user's folder.
@@ -251,5 +251,30 @@ describe('ensureProjectsDir', () => {
     mkdirSync(join(tmp, 'home', '.agent-notebook'), { recursive: true });
     writeFileSync(projects, 'not a folder');
     expect(() => ensureProjectsDir(projects)).toThrow(/could not make the folder/);
+  });
+
+  test('a symlinked or non-dir parent (.agent-notebook) is refused without writing through it (issue #647)', async () => {
+    if (isWin) return;
+    const target = join(tmp, 'target');
+    mkdirSync(join(target, 'projects'), { recursive: true });
+    writeFileSync(layoutPath(join(target, 'projects')), 'own\n');
+    writeFileSync(firstStartPath(join(target, 'projects')), 'done');
+    const parent = join(tmp, 'home', '.agent-notebook');
+    mkdirSync(join(tmp, 'home'), { recursive: true });
+    symlinkSync(target, parent);
+
+    expect(readLayout(projects)).toEqual({ state: 'none' });
+    expect(readFirstStart(projects)).toEqual({ state: 'unreadable' });
+    expect(() => ensureProjectsDir(projects)).toThrow(/not a plain folder of yours/);
+    await expect(writeLayout(projects, 'ask')).rejects.toThrow(/not a plain folder of yours/);
+    expect(writeSeen(projects, 'acme-app')).toBe(false);
+    expect(readFileSync(layoutPath(join(target, 'projects')), 'utf-8')).toBe('own\n');
+    expect(existsSync(join(target, 'projects', '.seen-acme-app'))).toBe(false);
+
+    unlinkSync(parent);
+    writeFileSync(parent, 'not a folder');
+    expect(readLayout(projects)).toEqual({ state: 'none' });
+    expect(readFirstStart(projects)).toEqual({ state: 'unreadable' });
+    expect(() => ensureProjectsDir(projects)).toThrow(/not a plain folder of yours/);
   });
 });

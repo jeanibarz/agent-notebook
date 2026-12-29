@@ -28,7 +28,7 @@
  */
 import { lstatSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { notebooksDir } from './notebook.js';
 import { cleanProjectName, resolveProject, type ProjectState } from './project.js';
 
@@ -97,6 +97,20 @@ function currentUid(): number | null {
   return typeof process.getuid === 'function' ? process.getuid() : null;
 }
 
+function checkOwnRealDir(p: string, uid: number | null): string | null {
+  let st;
+  try {
+    st = lstatSync(p);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : (code ?? 'error');
+  }
+  if (st.isSymbolicLink()) return 'a symbolic link';
+  if (!st.isDirectory()) return 'not a folder';
+  if (uid !== null && st.uid !== uid) return 'owned by another user';
+  return null;
+}
+
 /**
  * The project folders under `projectsDir` (rules 2 and 3), sorted, and the
  * entries that have a project name but fail the check (a symlink, another
@@ -106,16 +120,10 @@ function currentUid(): number | null {
 export function scanProjects(projectsDir: string, uid: number | null = currentUid()): { folders: string[]; rejected: Map<string, string>; error: string | null } {
   const folders: string[] = [];
   const rejected = new Map<string, string>();
-  let st;
-  try {
-    st = lstatSync(projectsDir);
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException).code;
-    return { folders, rejected, error: code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : (code ?? 'error') };
-  }
-  if (st.isSymbolicLink()) return { folders, rejected, error: 'a symbolic link' };
-  if (!st.isDirectory()) return { folders, rejected, error: 'not a folder' };
-  if (uid !== null && st.uid !== uid) return { folders, rejected, error: 'owned by another user' };
+  const parentErr = checkOwnRealDir(dirname(projectsDir), uid);
+  if (parentErr !== null) return { folders, rejected, error: parentErr };
+  const dirErr = checkOwnRealDir(projectsDir, uid);
+  if (dirErr !== null) return { folders, rejected, error: dirErr };
   let names: string[];
   try {
     names = readdirSync(projectsDir);

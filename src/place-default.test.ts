@@ -219,6 +219,17 @@ describe('nb place default <value>: records the answer (FR-PLACE-005)', { timeou
     expect(r.err).toContain('"default" cannot be the name of a project notebook');
     expect(existsSync(projects)).toBe(false);
   });
+
+  test('a symlinked ~/.agent-notebook is refused by nb place default own without writing through it (issue #647)', () => {
+    if (isWin) return;
+    const target = join(tmp, 'target');
+    mkdirSync(target, { recursive: true });
+    symlinkSync(target, join(home, '.agent-notebook'));
+    const r = nb(['place', 'default', 'own']);
+    expect(r.code).toBe(1);
+    expect(r.err).toMatch(/not a plain folder of yours/);
+    expect(existsSync(join(target, 'projects', '.layout'))).toBe(false);
+  });
 });
 
 describe('nb brief applies the answer (FR-SETUP-004)', { timeout: 60_000 }, () => {
