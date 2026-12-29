@@ -486,7 +486,7 @@ export function handleEnabled(call: SessionCall): CommandOutcome {
   } else {
     const why = flagArgs.slice(1).includes('--why');
     process.stdout.write(why ? `${stateWord(st)} (${describeSource(st)})\n` : `${stateWord(st)}\n`);
-    if (!why && st.warning !== null) process.stderr.write(`nb enabled: warning: ${st.warning}\n`);
+    if (!why && st.warning !== null) process.stderr.write(`nb enabled: warning: ${escapeDiskName(st.warning)}\n`);
   }
 }
 

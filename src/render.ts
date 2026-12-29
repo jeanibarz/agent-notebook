@@ -126,11 +126,12 @@ export function renderList(
     // A prefix the user explicitly scoped to may have matched ONLY a skipped
     // shelf (issue #332): report that it is unreadable, not "no notebooks
     // matching", so an error on a named shelf is never hidden (FR-LIST-006).
-    const onlySkipped = prefix && listing.skipped.length > 0;
+    const safePrefix = prefix ? stripLineControls(prefix) : undefined;
+    const onlySkipped = safePrefix && listing.skipped.length > 0;
     const err = onlySkipped
-      ? `no readable notebooks matching "${prefix}" — the matching shelf(s) were skipped (see above)\n`
-      : prefix
-        ? `no notebooks matching "${prefix}" — run \`nb list\` to see them all\n`
+      ? `no readable notebooks matching "${safePrefix}" — the matching shelf(s) were skipped (see above)\n`
+      : safePrefix
+        ? `no notebooks matching "${safePrefix}" — run \`nb list\` to see them all\n`
         : 'no notebooks yet — add one with `nb add <shelf> "<lesson>"`\n';
     return { out: '', err: skipErr + err };
   }
@@ -191,7 +192,7 @@ export function formatListing(
   // an explicit `--limit` is the caller's own choice and prints no footer.
   if (!opts.explicitLimit && shown < total) {
     const left = total - shown;
-    const scope = prefix ? ` ${prefix}` : '';
+    const scope = prefix ? ` ${clean(prefix)}` : '';
     lines.push(
       `# ${left} more notebook${left === 1 ? '' : 's'} not shown (the fewest lessons, usually the newest) — ` +
         `nb list${scope} --limit ${total}`,
@@ -229,14 +230,16 @@ export function renderSearch(
       ? ` — note: ${result.skipped.length} shelf${result.skipped.length === 1 ? '' : 's'} could not be read and ` +
         `weren't searched (see above)\n`
       : '';
-  const scope = prefix !== undefined ? ` in shelves starting with "${prefix}"` : '';
+  const safeQuery = stripLineControls(query);
+  const safePrefix = prefix !== undefined ? stripLineControls(prefix) : undefined;
+  const scope = safePrefix !== undefined ? ` in shelves starting with "${safePrefix}"` : '';
   if (result.groups.length === 0 && noShelf && result.terms.length > 0) {
     return {
       out: '',
       err:
         skipErr +
-        `nb search: no shelf name starts with "${prefix}", so nothing was searched (not a coverage gap). ` +
-        `To search every shelf for several words, quote them as one query: nb search "${query} ${prefix}"\n`,
+        `nb search: no shelf name starts with "${safePrefix}", so nothing was searched (not a coverage gap). ` +
+        `To search every shelf for several words, quote them as one query: nb search "${safeQuery} ${safePrefix}"\n`,
     };
   }
   if (result.groups.length === 0) {
@@ -247,13 +250,13 @@ export function renderSearch(
     // correctly recorded a `match` — telling the user the opposite of the truth.
     const err =
       result.terms.length === 0
-        ? `nb search: no searchable terms in "${query}"\n`
+        ? `nb search: no searchable terms in "${safeQuery}"\n`
         : result.total === 0
           ? skippedNote
-            ? `no lessons match "${query}" (${mode})${scope} in the readable shelves${skippedNote}`
-            : `no lessons match "${query}" (${mode})${scope} — search is the secondary path (lessons are surfaced to you, ` +
+            ? `no lessons match "${safeQuery}" (${mode})${scope} in the readable shelves${skippedNote}`
+            : `no lessons match "${safeQuery}" (${mode})${scope} — search is the secondary path (lessons are surfaced to you, ` +
               `not searched); this miss was recorded as a possible coverage gap\n`
-          : `${result.total} notebook${result.total === 1 ? '' : 's'} match "${query}" (${mode}) but --limit hid them all — ` +
+          : `${result.total} notebook${result.total === 1 ? '' : 's'} match "${safeQuery}" (${mode}) but --limit hid them all — ` +
             `raise --limit to see them (this was a match, not a coverage gap)\n`;
     return { out: '', err: skipErr + err };
   }
@@ -263,7 +266,7 @@ export function renderSearch(
   // caller can tell the result was capped (and widen `--limit` if they need more).
   const nbClause = nbCount < result.total ? `${nbCount} of ${result.total}` : `${nbCount}`;
   const lines = [
-    `agent-notebook search — "${query}" (${mode} over ${result.terms.length} term${result.terms.length === 1 ? '' : 's'}): ` +
+    `agent-notebook search — "${safeQuery}" (${mode} over ${result.terms.length} term${result.terms.length === 1 ? '' : 's'}): ` +
       `${hitCount} hit${hitCount === 1 ? '' : 's'} in ${nbClause} notebook${result.total === 1 ? '' : 's'} ` +
       `(secondary fallback — lessons are normally surfaced to you, not searched)`,
   ];

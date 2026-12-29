@@ -1011,4 +1011,36 @@ describe('nb-janitor correctness fixes (issue #661)', () => {
     expect(human).toContain('no upvotes recorded in the window');
     expect(human).not.toContain('downvotes are rare relative to upvotes');
   });
+
+  test('escapes ANSI/OSC/control chars from usage shelf column and NB_DIR in human output and warnings (#656)', () => {
+    const evilShelf = 'evil\x1b]0;PWNED\x07\x1b[31m';
+    const evilIso = 'iso\x1b]0;ISO\x07';
+    const evilDir = mkdtempSync(join(tmpdir(), 'nb-jan-\x1b[31m-'));
+    try {
+      writeFileSync(join(evilDir, 'good.md'), '# desc: ok\n1\tone\n', 'utf-8');
+      symlinkSync(join(evilDir, 'nope'), join(evilDir, '.nb-usage.log'));
+      const rWarn = spawnSync('node', [janitor], { env: { ...process.env, NB_DIR: evilDir }, encoding: 'utf-8' });
+      expect(rWarn.status).toBe(0);
+      expect(rWarn.stdout).not.toMatch(/[\x1b\x07]/);
+      expect(rWarn.stderr).not.toMatch(/[\x1b\x07]/);
+      expect(rWarn.stdout).toContain('\\u001b[31m');
+      expect(rWarn.stderr).toContain('\\u001b[31m');
+    } finally {
+      rmSync(evilDir, { recursive: true, force: true });
+    }
+
+    seed([
+      `${TS}\t${evilShelf}\tadd\tok\t2ms\ts1\te1\taccepted\t\te2:3,e3:4`,
+      `${TS}\t${evilIso}\tshow\tok\t2ms\ts2\t\t`,
+      `${TS}\tother\tshow\tok\t2ms\ts3\t\t`,
+      `${TS}\t${evilShelf}\tshow\tok\t2ms\ts4\t\t`,
+      `${TS}\tpair\tshow\tok\t2ms\ts4\t\t`,
+      `${TS}\t${evilShelf}\tshow\tok\t2ms\ts5\t\t`,
+      `${TS}\tpair\tshow\tok\t2ms\ts5\t\t`,
+    ]);
+    const human = runHuman();
+    expect(human).not.toMatch(/[\x1b\x07]/);
+    expect(human).toContain('evil\\u001b]0;PWNED\\u0007\\u001b[31m');
+    expect(human).toContain('iso\\u001b]0;ISO\\u0007');
+  });
 });

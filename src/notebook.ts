@@ -462,7 +462,7 @@ const O_NONBLOCK = fsConstants.O_NONBLOCK ?? 0;
  */
 export function readNbJson(dir: string): { maxChars?: number; warning?: string } {
   const path = join(dir, '.nb.json');
-  const warn = (problem: string) => ({ warning: `warning: ${path}: ${problem}; ignored` });
+  const warn = (problem: string) => ({ warning: `warning: ${escapeDiskName(path)}: ${problem}; ignored` });
   let text: string;
   let fd: number | undefined;
   try {
@@ -518,7 +518,7 @@ export function readNbJson(dir: string): { maxChars?: number; warning?: string }
   const obj = parsed as Record<string, unknown>;
   const problems: string[] = [];
   const unknown = Object.keys(obj).filter((k) => !recognisedNbJsonKeys.includes(k));
-  if (unknown.length > 0) problems.push(`unknown key${unknown.length > 1 ? 's' : ''} ${unknown.map((k) => JSON.stringify(k)).join(', ')}`);
+  if (unknown.length > 0) problems.push(`unknown key${unknown.length > 1 ? 's' : ''} ${unknown.map((k) => escapeDiskName(JSON.stringify(k))).join(', ')}`);
   let maxChars: number | undefined;
   if (Object.hasOwn(obj, 'maxChars')) {
     const v = obj.maxChars;

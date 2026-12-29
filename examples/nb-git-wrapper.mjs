@@ -624,7 +624,11 @@ async function sessionTrailerFor(entry, dir) {
   if (process.env.NB_GIT_SESSION_TRAILER !== '1') return '';
   try {
     const nbm = await import(pathToFileURL(join(dirname(entry), 'notebook.js')).href);
-    let session = nbm.stripControlChars(String(process.env.NB_SESSION ?? '').replace(/[\t\r\n]+/g, ' '));
+    const rawSession = String(process.env.NB_SESSION ?? '');
+    let session =
+      typeof nbm.stripLineControls === 'function'
+        ? nbm.stripLineControls(rawSession)
+        : nbm.stripControlChars(rawSession.replace(/[\t\r\n\v\f\u2028\u2029]+/g, ' '));
     let cap;
     nbm.setCallMaxChars?.(nbm.readNbJson?.(dir)?.maxChars);
     try {
