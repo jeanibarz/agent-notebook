@@ -486,7 +486,7 @@ export function handleEnabled(call: SessionCall): CommandOutcome {
   } else {
     const why = flagArgs.slice(1).includes('--why');
     process.stdout.write(why ? `${stateWord(st)} (${describeSource(st)})\n` : `${stateWord(st)}\n`);
-    if (!why && st.warning !== null) process.stderr.write(`nb enabled: warning: ${st.warning}\n`);
+    if (!why && st.warning !== null) process.stderr.write(`nb enabled: warning: ${escapeDiskName(st.warning)}\n`);
   }
 }
 
@@ -564,16 +564,34 @@ export async function handlePlace(call: SessionCall): Promise<CommandOutcome> {
     // (issue #551), so each refusal below means nothing changed.
     const r = await placeShared(p.shared, own, st!.name, { whenLocked: () => markSeen(p.projectsDir, st) });
     const b = r.blocked;
+    const prior = (() => {
+      const parts = [
+        r.moved.length > 0 ? `moved ${r.moved.map(escapeDiskName).join(', ')} (${plural(r.lessons, 'lesson')})` : '',
+        r.resumed.length > 0 ? `removed ${r.resumed.map(escapeDiskName).join(', ')}` : '',
+        r.kept.length > 0 ? `kept ${r.kept.map((k) => `${escapeDiskName(k.shelf)} (${escapeDiskName(k.why)})`).join(', ')}` : '',
+        r.left !== undefined ? `left ${escapeDiskName(r.left)} in place` : '',
+      ].filter(Boolean);
+      if (parts.length === 0) return ' Nothing changed.';
+      const status = r.left !== undefined || r.kept.length > 0 ? 'Partially resumed' : 'Finished';
+      return ` ${status} an earlier \`nb place shared\` first (${parts.join(' and ')}), then stopped; ${escapeDiskName(own)} was left in place.`;
+    })();
     if (b !== undefined && b.foreign.length > 0) {
       throw new NbError(
         'bad_args',
-        `${own} holds files that are not lessons (${b.foreign.map(escapeDiskName).join(', ')}); move or remove them first. Nothing changed.`,
+        `${escapeDiskName(own)} holds files that are not lessons (${b.foreign.map(escapeDiskName).join(', ')}); move or remove them first.${prior}`,
+      );
+    }
+    if (b !== undefined && b.invalid !== undefined && b.invalid.length > 0) {
+      const bad = [...new Set(b.invalid)].map((n) => `${escapeDiskName(n)} (${n.length} chars)`).join(', ');
+      throw new NbError(
+        'bad_args',
+        `${bad} would not be a valid shelf name in the shared notebook (max 128 chars after appending @${st!.name}); rename or shorten first (\`nb move\` within one notebook).${prior}`,
       );
     }
     if (b !== undefined && b.clashes.length > 0) {
       throw new NbError(
         'bad_args',
-        `${[...new Set(b.clashes)].join(', ')} would clash in the shared notebook (a shelf there already has the name, or two shelves of this project would arrive under it: a shelf without @<project> comes back as <x>@<project>); rename one first (\`nb move\` within one notebook). Nothing changed.`,
+        `${[...new Set(b.clashes)].map(escapeDiskName).join(', ')} would clash in the shared notebook (a shelf there already has the name, or two shelves of this project would arrive under it: a shelf without @<project> comes back as <x>@<project>); rename one first (\`nb move\` within one notebook).${prior}`,
       );
     }
     if (r.gone === true && r.moved.length === 0 && r.resumed.length === 0 && r.left === undefined) {

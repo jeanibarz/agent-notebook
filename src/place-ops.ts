@@ -26,7 +26,7 @@
 import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, renameSync, rmdirSync, unlinkSync, type BigIntStats } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
-import { acquireLock, NbError, readShelf, releaseLock, staleLockMs, type LockHandle } from './notebook.js';
+import { acquireLock, escapeDiskName, isValidShelfName, NbError, readShelf, releaseLock, staleLockMs, type LockHandle } from './notebook.js';
 
 /** Test-only hooks, called synchronously inside the locked section (issue #551). Never set outside tests. */
 export interface PlaceHooks {
@@ -379,10 +379,21 @@ export function linkAll(
   rename: (shelf: string) => string = (x) => x,
   linked: Map<string, BigIntStats> = new Map(),
 ): Map<string, BigIntStats> {
+  // Index existing destination entries case-insensitively so Linux cannot end up
+  // with both `Review@p.md` and `review@p.md` (issue #659).
+  const byLower = new Map<string, string[]>();
+  for (const name of readDirOrEmpty(to)) {
+    const low = name.toLowerCase();
+    const list = byLower.get(low);
+    if (list) list.push(name);
+    else byLower.set(low, [name]);
+  }
   // `linked` may be the caller's: if a link throws, it still holds the links made so far.
   for (const s of shelves) {
     const src = join(from, `${s}.md`);
-    const dst = join(to, `${rename(s)}.md`);
+    const dstName = `${rename(s)}.md`;
+    const dstLower = dstName.toLowerCase();
+    const dst = join(to, dstName);
     let st: BigIntStats;
     try {
       st = lstatSync(src, { bigint: true });
@@ -390,9 +401,31 @@ export function linkAll(
       if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') continue; // removed meanwhile: nothing to move
       throw e;
     }
+    let caseClash: string | null = null;
+    for (const ex of byLower.get(dstLower) ?? []) {
+      if (ex === dstName) continue;
+      let there: BigIntStats | null = null;
+      try {
+        there = lstatSync(join(to, ex), { bigint: true });
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+        throw e;
+      }
+      if (there.ino !== st.ino || there.dev !== st.dev) {
+        caseClash = ex;
+        break;
+      }
+    }
+    if (caseClash !== null) {
+      kept.push({ shelf: s, why: `a shelf differing only by case (${escapeDiskName(caseClash.slice(0, -3))}) is already there` });
+      continue;
+    }
     try {
       linkSync(src, dst);
       linked.set(s, st);
+      const list = byLower.get(dstLower);
+      if (list) list.push(dstName);
+      else byLower.set(dstLower, [dstName]);
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code;
       if (code !== 'EEXIST') throw e;
@@ -575,7 +608,11 @@ function sameFile(a: string, b: string): boolean {
  * shelves nor nb's own (a `.git`, a `.nb.json`, a subfolder), and shelves whose
  * name the shared notebook already has. Empty lists mean it may go ahead.
  */
-export function sharedBlockers(shared: string, own: string, project: string): { foreign: string[]; clashes: string[] } {
+export function sharedBlockers(
+  shared: string,
+  own: string,
+  project: string,
+): { foreign: string[]; clashes: string[]; invalid?: string[] } {
   const foreign: string[] = [];
   const names = readDirOrEmpty(own);
   for (const n of names) {
@@ -584,19 +621,33 @@ export function sharedBlockers(shared: string, own: string, project: string): { 
     if (n.endsWith('.md') && !n.startsWith('.') && isFile(join(own, n))) continue;
     foreign.push(n);
   }
-  // A clash is a name the shared notebook already has, or two shelves of the folder
-  // that would arrive under one name (`review` and `review@<project>`), compared in
-  // lower case, as the write guard and a case-insensitive disk compare them.
+  // A clash is a name the shared notebook already has (compared case-insensitively
+  // so Linux also catches `review@p.md` vs `Review@p.md`, issue #659), or two shelves
+  // of the folder that would arrive under one name (`review` and `review@<project>`).
   // A shared file that is the folder's shelf itself (same inode: a run that stopped
   // between link and unlink) is not a clash; the move counts it as linked.
+  const sharedByLower = new Map<string, string[]>();
+  for (const n of readDirOrEmpty(shared)) {
+    const low = n.toLowerCase();
+    const list = sharedByLower.get(low);
+    if (list) list.push(n);
+    else sharedByLower.set(low, [n]);
+  }
   const seen = new Map<string, number>();
   const shelves = allShelves(own);
   const names2 = shelves.map((s) => sharedName(s, project));
+  // Reject any valid shelf whose `@<project>` destination fails isValidShelfName
+  // (e.g. >128 chars, issue #659). Leave already-invalid on-disk filenames (e.g.
+  // 250-byte names) to linkAll so its ENAMETOOLONG rollback contract stays intact (#638).
+  const invalid = names2.filter((dest, i) => isValidShelfName(shelves[i]!) && !isValidShelfName(dest));
   for (const n of names2) seen.set(n.toLowerCase(), (seen.get(n.toLowerCase()) ?? 0) + 1);
-  const clashes = names2.filter(
-    (s, i) => (present(join(shared, `${s}.md`)) && !sameFile(join(shared, `${s}.md`), join(own, `${shelves[i]}.md`))) || (seen.get(s.toLowerCase()) ?? 0) > 1,
-  );
-  return { foreign: foreign.sort(), clashes };
+  const clashes = names2.filter((s, i) => {
+    if ((seen.get(s.toLowerCase()) ?? 0) > 1) return true;
+    const matches = sharedByLower.get(`${s}.md`.toLowerCase()) ?? [];
+    const ownFile = join(own, `${shelves[i]}.md`);
+    return matches.some((m) => !sameFile(join(shared, m), ownFile));
+  });
+  return { foreign: foreign.sort(), clashes, ...(invalid.length > 0 ? { invalid } : {}) };
 }
 
 /** What `nb place shared` did: a move, or why it did nothing. */
@@ -604,7 +655,7 @@ export type PlaceSharedResult = PlaceMove & {
   removed: boolean;
   renamed: { from: string; to: string }[];
   /** Set when the folder holds something that stops the move; nothing changed. */
-  blocked?: { foreign: string[]; clashes: string[] };
+  blocked?: { foreign: string[]; clashes: string[]; invalid?: string[] };
   /** Set when the folder was already gone once the locks were held (after finishing any unfinished move). */
   gone?: true;
   /** The renamed-away folder that still holds shelves (or could not be removed): nothing is lost there. */
@@ -714,7 +765,9 @@ export async function placeShared(shared: string, own: string, project: string, 
     if (l.own === null) return { ...base, moved, renamed: renamedOf(moved), gone: true, ...(left === undefined ? {} : { left }) };
     hooks.onLocked?.();
     const blocked = sharedBlockers(shared, own, project);
-    if (blocked.foreign.length > 0 || blocked.clashes.length > 0) return { ...base, moved, renamed: renamedOf(moved), blocked };
+    if (blocked.foreign.length > 0 || blocked.clashes.length > 0 || (blocked.invalid?.length ?? 0) > 0) {
+      return { ...base, moved, renamed: renamedOf(moved), blocked, ...(left === undefined ? {} : { left }) };
+    }
     assertHeld(l, 'shared');
     const away = join(projectsDir, oldName(project));
     try {

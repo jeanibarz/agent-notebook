@@ -462,7 +462,7 @@ const O_NONBLOCK = fsConstants.O_NONBLOCK ?? 0;
  */
 export function readNbJson(dir: string): { maxChars?: number; warning?: string } {
   const path = join(dir, '.nb.json');
-  const warn = (problem: string) => ({ warning: `warning: ${path}: ${problem}; ignored` });
+  const warn = (problem: string) => ({ warning: `warning: ${escapeDiskName(path)}: ${problem}; ignored` });
   let text: string;
   let fd: number | undefined;
   try {
@@ -518,7 +518,7 @@ export function readNbJson(dir: string): { maxChars?: number; warning?: string }
   const obj = parsed as Record<string, unknown>;
   const problems: string[] = [];
   const unknown = Object.keys(obj).filter((k) => !recognisedNbJsonKeys.includes(k));
-  if (unknown.length > 0) problems.push(`unknown key${unknown.length > 1 ? 's' : ''} ${unknown.map((k) => JSON.stringify(k)).join(', ')}`);
+  if (unknown.length > 0) problems.push(`unknown key${unknown.length > 1 ? 's' : ''} ${unknown.map((k) => escapeDiskName(JSON.stringify(k))).join(', ')}`);
   let maxChars: number | undefined;
   if (Object.hasOwn(obj, 'maxChars')) {
     const v = obj.maxChars;
@@ -1307,7 +1307,12 @@ const SHELF_TMP_RE = /\.md\.(?:\d+\.)?tmp$/;
 export function isLeftoverTemp(dir: string, name: string): boolean {
   const isShelfTemp = !name.startsWith('.') && SHELF_TMP_RE.test(name);
   const usageTmpPrefix = `${basename(usageFile(dir))}.`;
-  return isShelfTemp || (name.startsWith(usageTmpPrefix) && name.endsWith('.tmp'));
+  if (!isShelfTemp && !(name.startsWith(usageTmpPrefix) && name.endsWith('.tmp'))) return false;
+  try {
+    return lstatSync(join(dir, name)).isFile();
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -1440,7 +1445,7 @@ function errnoError(code: string, message: string): NodeJS.ErrnoException {
  *
  * Internal: exported for `doctor.ts`, not on the package root (`index.ts`).
  */
-export function readShelfFile(path: string, maxBytes = SHELF_MAX_BYTES): string {
+export function readShelfFile(path: string, maxBytes = SHELF_MAX_BYTES, opts?: { fatalUtf8?: boolean }): string {
   const st = lstatSync(path);
   if (st.isDirectory()) throw errnoError('EISDIR', `EISDIR: illegal operation on a directory, read '${path}'`);
   if (st.isSymbolicLink()) throw errnoError('ELOOP', `ELOOP: refusing to follow symlink '${path}'`);
@@ -1474,11 +1479,9 @@ export function readShelfFile(path: string, maxBytes = SHELF_MAX_BYTES): string 
     if (total > maxBytes) {
       throw errnoError('EFBIG', `EFBIG: file '${path}' exceeds maximum size of ${maxBytes} bytes`);
     }
-    return chunks.length === 0
-      ? ''
-      : chunks.length === 1
-        ? chunks[0].toString('utf8')
-        : Buffer.concat(chunks, total).toString('utf8');
+    const buf = chunks.length === 0 ? null : chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
+    if (opts?.fatalUtf8) return buf === null ? '' : new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buf);
+    return buf === null ? '' : buf.toString('utf8');
   } finally {
     if (fd !== undefined) {
       try {

@@ -137,6 +137,46 @@ describe('placeOwn and placeShared (FR-PLACE-003)', () => {
     expect(sharedBlockers(shared, own, 'acme-app')).toEqual({ foreign: [], clashes: ['review@acme-app', 'review@acme-app'] });
   });
 
+  test('sharedBlockers rejects shelves whose @<project> name exceeds MAX_SHELF_LEN and catches case-insensitive clashes (#659)', () => {
+    const longProj = 'p'.repeat(64);
+    const longShelf = 's'.repeat(65);
+    const longOwn = join(projects, longProj);
+    mkdirSync(longOwn, { recursive: true });
+    writeFileSync(join(longOwn, `${longShelf}.md`), '+1 too long once scoped\n');
+    expect(sharedBlockers(shared, longOwn, longProj)).toEqual({
+      foreign: [],
+      clashes: [],
+      invalid: [`${longShelf}@${longProj}`],
+    });
+
+    mkdirSync(own, { recursive: true });
+    writeFileSync(join(own, 'review.md'), '+1 own\n');
+    writeFileSync(join(shared, 'Review@acme-app.md'), '+1 shared variant\n');
+    const res = sharedBlockers(shared, own, 'acme-app');
+    if (process.platform !== 'win32') {
+      expect(res.clashes).toEqual(['review@acme-app']);
+    }
+
+    // Same-inode self-link is still allowed.
+    rmSync(join(shared, 'Review@acme-app.md'));
+    const kept: { shelf: string; why: string }[] = [];
+    const linked = linkAll(own, shared, ['review'], kept, (s) => sharedName(s, 'acme-app'));
+    expect(linked.size).toBe(1);
+    expect(sharedBlockers(shared, own, 'acme-app')).toEqual({ foreign: [], clashes: [] });
+  });
+
+  test('linkAll keeps case-insensitive destination collisions instead of creating both files (#659)', (ctx) => {
+    mkdirSync(own, { recursive: true });
+    writeFileSync(join(shared, 'Review@acme-app.md'), '+1 upper\n');
+    writeFileSync(join(shared, 'review@acme-app.md'), '+1 lower\n');
+    if (readdirSync(shared).filter((n) => n.endsWith('.md')).length < 2) ctx.skip();
+    const kept: { shelf: string; why: string }[] = [];
+    const linked = linkAll(shared, own, ['Review@acme-app', 'review@acme-app'], kept);
+    expect(linked.size).toBe(1);
+    expect(kept).toHaveLength(1);
+    expect(kept[0].why).toContain('differing only by case');
+  });
+
   test('a destination replaced after the link (a writer that bypasses the guard) keeps the source in place', () => {
     mkdirSync(own, { recursive: true });
     writeFileSync(join(own, 'x@acme-app.md'), '+1 the project lesson\n');
@@ -698,6 +738,45 @@ describe('nb place own / shared through the built CLI (FR-PLACE-003)', { timeout
     expect(existsSync(d)).toBe(false);
     expect(readFileSync(join(shared, 'build@acme-app.md'), 'utf-8')).toBe(SHELF);
     expect(nb(['place']).out).not.toContain('stopped halfway');
+  });
+
+  test('shared refuses >128-char destination and reports resumed .old-* work instead of "Nothing changed." (#659)', () => {
+    const longProj = 'p'.repeat(64);
+    const longShelf = 's'.repeat(65);
+    const longOwn = join(projects, longProj);
+    mkdirSync(longOwn, { recursive: true, mode: 0o700 });
+    writeFileSync(join(longOwn, `${longShelf}.md`), '+1 long\n');
+    const tooLong = nb(['place', 'shared'], repo, { NB_PROJECT_SLUG: longProj });
+    expect(tooLong.code).toBe(1);
+    expect(tooLong.err).toContain('130 chars');
+    expect(tooLong.err).toContain('Nothing changed.');
+    expect(existsSync(join(longOwn, `${longShelf}.md`))).toBe(true);
+
+    mkdirSync(own, { recursive: true, mode: 0o700 });
+    writeFileSync(join(own, '.nb.json'), '{}');
+    const oldDir = join(projects, '.old-acme-app-999999999-0123456789abcdef');
+    mkdirSync(oldDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(oldDir, 'rescued.md'), SHELF);
+    const r = nb(['place', 'shared']);
+    expect(r.code).toBe(1);
+    expect(r.err).not.toContain('Nothing changed.');
+    expect(r.err).toContain('rescued');
+    expect(r.err).toContain(oldDir);
+    expect(existsSync(oldDir)).toBe(false);
+    expect(existsSync(join(shared, 'rescued@acme-app.md'))).toBe(true);
+
+    // Partially resumed `.old-*` (one shelf kept due to clash) + blocked `own` reports kept/left too.
+    const partialOld = join(projects, '.old-acme-app-999999998-0123456789abcdef');
+    mkdirSync(partialOld, { recursive: true, mode: 0o700 });
+    writeFileSync(join(partialOld, 'rescued.md'), '+1 duplicate still in old\n');
+    writeFileSync(join(partialOld, 'moved2.md'), '+1 moved ok\n');
+    const r2 = nb(['place', 'shared']);
+    expect(r2.code).toBe(1);
+    expect(r2.err).toContain('Partially resumed');
+    expect(r2.err).toContain('kept rescued');
+    expect(r2.err).toContain(partialOld);
+    expect(existsSync(join(partialOld, 'rescued.md'))).toBe(true);
+    expect(existsSync(join(shared, 'moved2@acme-app.md'))).toBe(true);
   });
 
   test.skipIf(isWin)('a place shared killed while it waits for the folder lock is finished by the next one [timing]', async () => {

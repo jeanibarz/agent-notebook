@@ -103,31 +103,46 @@ let n = 0;
 beforeAll(async () => {
   dir = realpathSync(mkdtempSync(join(tmpdir(), 'nb-check-mkt-')));
   server = createServer((req, res) => {
+    req.resume();
+    res.setHeader('connection', 'close');
     const url = req.url ?? '';
     hits.push(`${req.method} ${url} ${req.headers.authorization === undefined ? 'no-auth' : 'AUTH'}`);
     let m = /^\/repos\/jeanibarz\/agent-notebook\/releases\/tags\/v(.+)$/.exec(url);
     if (m) {
       const r = releases.get(m[1]);
-      if (!r) return void ((res.statusCode = 404), res.end('{}'));
+      if (!r) {
+        res.statusCode = 404;
+        res.setHeader('content-length', '2');
+        return void res.end('{}');
+      }
+      const body = JSON.stringify({ draft: r.draft ?? false, prerelease: r.prerelease ?? m[1].includes('-') });
       res.statusCode = r.status ?? 200;
-      return void res.end(JSON.stringify({ draft: r.draft ?? false, prerelease: r.prerelease ?? m[1].includes('-') }));
+      res.setHeader('content-length', String(Buffer.byteLength(body)));
+      return void res.end(body);
     }
     m = /^\/jeanibarz\/agent-notebook\/releases\/download\/v(.+)\/agent-notebook-plugin-.+\.zip$/.exec(url);
     if (m) {
       // the real download answers a redirect to another host: follow it here too
       res.statusCode = 302;
       res.setHeader('location', `/cdn/${m[1]}.zip`);
+      res.setHeader('content-length', '0');
       return void res.end();
     }
     m = /^\/cdn\/(.+)\.zip$/.exec(url);
     const z = m && zips.get(m[1]);
-    if (!z) return void ((res.statusCode = 404), res.end('no'));
+    if (!z) {
+      res.statusCode = 404;
+      res.setHeader('content-length', '2');
+      return void res.end('no');
+    }
+    res.setHeader('content-length', String(z.length));
     res.end(z);
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
 afterAll(() => {
+  server.closeAllConnections?.();
   server.close();
   rmSync(dir, { recursive: true, force: true });
 });
@@ -500,7 +515,12 @@ describe('the marketplace check bounds zip headers, decompression, and fetch tim
   test('rejects a single deflated entry exceeding 64 MiB uncompressed', async () => {
     const z = rawZip([{ name: 'bomb.bin', data: Buffer.alloc(65 * 1024 * 1024), method: 8 }]);
     publish('7.0.5', z);
-    refused(await run(market('7.0.5', z)), 'exceeds uncompressed size limit of 67108864 bytes');
+    try {
+      refused(await run(market('7.0.5', z)), 'exceeds uncompressed size limit of 67108864 bytes');
+    } finally {
+      zips.delete('7.0.5');
+      releases.delete('7.0.5');
+    }
   }, 30_000);
 
   test('rejects multiple deflated entries whose cumulative size exceeds 64 MiB', async () => {
@@ -510,7 +530,12 @@ describe('the marketplace check bounds zip headers, decompression, and fetch tim
       { name: 'b.bin', data: chunk, method: 8 },
     ]);
     publish('7.0.6', z);
-    refused(await run(market('7.0.6', z)), 'exceeds uncompressed size limit of 67108864 bytes');
+    try {
+      refused(await run(market('7.0.6', z)), 'exceeds uncompressed size limit of 67108864 bytes');
+    } finally {
+      zips.delete('7.0.6');
+      releases.delete('7.0.6');
+    }
   }, 30_000);
 
   test('tracks stored (method 0) entries against the same 64 MiB cumulative cap', async () => {
@@ -520,7 +545,12 @@ describe('the marketplace check bounds zip headers, decompression, and fetch tim
     ]);
     expect(z.length).toBeLessThan(20 * 1024 * 1024);
     publish('7.0.7', z);
-    refused(await run(market('7.0.7', z)), 'exceeds uncompressed size limit of 67108864 bytes');
+    try {
+      refused(await run(market('7.0.7', z)), 'exceeds uncompressed size limit of 67108864 bytes');
+    } finally {
+      zips.delete('7.0.7');
+      releases.delete('7.0.7');
+    }
   }, 30_000);
 
   test('handles exact 64 MiB boundary followed by a 1-byte deflated entry cleanly', async () => {
@@ -531,7 +561,12 @@ describe('the marketplace check bounds zip headers, decompression, and fetch tim
       { name: 'c.bin', data: Buffer.from('x'), method: 8 },
     ]);
     publish('7.0.8', z);
-    refused(await run(market('7.0.8', z)), 'exceeds uncompressed size limit of 67108864 bytes');
+    try {
+      refused(await run(market('7.0.8', z)), 'exceeds uncompressed size limit of 67108864 bytes');
+    } finally {
+      zips.delete('7.0.8');
+      releases.delete('7.0.8');
+    }
   }, 30_000);
 
   test('passes AbortSignal.timeout(30_000) to both fetch calls', async () => {
@@ -581,6 +616,8 @@ describe('the marketplace check bounds zip headers, decompression, and fetch tim
   test('download rejects HTTP 204 (null body) cleanly as exit 2 instead of crashing on iteration (#663)', async () => {
     const z = pluginZip('7.2.0');
     const s204 = createServer((req, res) => {
+      req.resume();
+      res.setHeader('connection', 'close');
       if ((req.url ?? '').includes('/releases/tags/')) {
         res.statusCode = 200;
         res.end(JSON.stringify({ draft: false, prerelease: false }));

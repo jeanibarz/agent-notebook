@@ -122,6 +122,15 @@ const USAGE_RING = intEnv('NB_USAGE_RING', 5000, 100, 100000);
 // into a space the way the punctuation rule would, or a lesson holding one would
 // get a different key here than in nb.
 const CONTROL_CHARS_RE = /[\u0000-\u0008\u000E-\u001F\u007F-\u009F\u00AD\u200B\u202A-\u202E\u2060\u2066-\u2069\uFEFF\u{E0000}-\u{E007F}]/ug;
+// Mirror `escapeDiskName` from src/notebook.ts for standalone human output/warnings.
+const NAME_ESCAPE_RE = new RegExp(`${CONTROL_CHARS_RE.source}|[\\u0009-\\u000D\\u2028\\u2029]`, 'ug');
+function escapeDiskName(raw) {
+  return String(raw).replace(NAME_ESCAPE_RE, (c) => {
+    const cp = c.codePointAt(0);
+    const hex = cp.toString(16).padStart(4, '0');
+    return cp > 0xffff ? `\\u{${hex}}` : `\\u${hex}`;
+  });
+}
 // A git merge-conflict marker line (nb refuses to rewrite a shelf holding one): its text
 // ("<<<<<<< HEAD", "=======") is not a lesson, so it never counts as a duplicate.
 // nb's metadata-line shape (`# key: value`); only the leading run of these is metadata.
@@ -256,7 +265,7 @@ function readNotebooks(dir) {
   } catch (e) {
     const code = e?.code;
     if (code === 'ENOENT') return { notebooks: [], skipped: [] };
-    process.stderr.write(`nb-janitor: cannot read ${dir} (${code ?? 'error'})\n`);
+    process.stderr.write(`nb-janitor: cannot read ${escapeDiskName(dir)} (${code ?? 'error'})\n`);
     process.exit(1);
   }
   const notebooks = [];
@@ -374,11 +383,11 @@ function openUsageForRead(file) {
   const { fd, code, nonRegular } = openRegularForRead(file);
   if (fd !== null) return { fd, warning: null };
   if (code === 'ENOENT' || code === 'ENOTDIR') return { fd: null, warning: null };
-  if (nonRegular) return { fd: null, warning: `nb-janitor: skipped ${file} (not a regular file)` };
+  if (nonRegular) return { fd: null, warning: `nb-janitor: skipped ${escapeDiskName(file)} (not a regular file)` };
   if (code === 'ELOOP' || code === 'ENXIO' || code === 'EISDIR') {
-    return { fd: null, warning: `nb-janitor: skipped ${file} (${code})` };
+    return { fd: null, warning: `nb-janitor: skipped ${escapeDiskName(file)} (${code})` };
   }
-  return { fd: null, warning: `nb-janitor: cannot read ${file} (${code ?? 'error'})` };
+  return { fd: null, warning: `nb-janitor: cannot read ${escapeDiskName(file)} (${code ?? 'error'})` };
 }
 
 function readTail(fd, maxBytes) {
@@ -448,7 +457,7 @@ function readUsage(dir) {
         liveText = readTail(live, USAGE_BYTE_BUDGET);
         used = Buffer.byteLength(liveText);
       } catch (e) {
-        warnings.push(`nb-janitor: cannot read ${join(dir, '.nb-usage.log')} (${e?.code ?? 'error'})`);
+        warnings.push(`nb-janitor: cannot read ${escapeDiskName(join(dir, '.nb-usage.log'))} (${e?.code ?? 'error'})`);
       }
     }
     const liveRows = parseUsageLines(liveText);
@@ -461,7 +470,7 @@ function readUsage(dir) {
           prevRows = parseUsageLines(readTail(prev, USAGE_BYTE_BUDGET - used));
         }
       } catch (e) {
-        warnings.push(`nb-janitor: cannot read ${join(dir, '.nb-usage.log.1')} (${e?.code ?? 'error'})`);
+        warnings.push(`nb-janitor: cannot read ${escapeDiskName(join(dir, '.nb-usage.log.1'))} (${e?.code ?? 'error'})`);
       }
     }
     const rows = prevRows.length === 0 ? liveRows : prevRows.concat(liveRows);
@@ -512,7 +521,7 @@ function gitHistory(dir, days) {
 // ---------------------------------------------------------------------------
 const { notebooks, skipped: skippedShelves } = readNotebooks(NB_DIR);
 const { rows: usage, warnings: usageWarnings } = readUsage(NB_DIR);
-for (const s of skippedShelves) process.stderr.write(`nb-janitor: skipped unreadable shelf ${s.shelf} (${s.code})\n`);
+for (const s of skippedShelves) process.stderr.write(`nb-janitor: skipped unreadable shelf ${escapeDiskName(s.shelf)} (${s.code})\n`);
 for (const w of usageWarnings) process.stderr.write(`${w}\n`);
 const history = gitHistory(NB_DIR, DAYS);
 const now = Date.now();
@@ -968,11 +977,11 @@ if (JSON_OUT) {
 // ---- human report ---------------------------------------------------------
 const out = [];
 const H = (s) => out.push('', `── ${s} ` + '─'.repeat(Math.max(0, 60 - s.length)));
-out.push(`nb-janitor — ${report.notebooks} notebooks, ${report.totalLessons} lessons in ${NB_DIR}`);
+out.push(`nb-janitor — ${report.notebooks} notebooks, ${report.totalLessons} lessons in ${escapeDiskName(NB_DIR)}`);
 if (skippedShelves.length > 0)
   out.push(
     `  ⚠️  skipped ${skippedShelves.length} unreadable shelf(s): ` +
-      skippedShelves.map((s) => `${s.shelf} (${s.code})`).join(', ') +
+      skippedShelves.map((s) => `${escapeDiskName(s.shelf)} (${s.code})`).join(', ') +
       ' — excluded from counts and checks.',
   );
 if (usageWindowBlind)
@@ -989,8 +998,9 @@ out.push(
 if (lostLessons.length === 0) out.push('  ✅ no shelf repeatedly evicts lessons scored above +1 or relearns evicted ones.');
 else
   for (const l of lostLessons) {
-    out.push(`  ⚠️  ${l.shelf}: ${l.stillVoted} lesson(s) evicted with a score above +1, ${l.relearned} evicted lesson(s) added again.`);
-    out.push(`      → nb show ${l.shelf}: if its lessons serve two different situations, split it by situation;`);
+    const ls = escapeDiskName(l.shelf);
+    out.push(`  ⚠️  ${ls}: ${l.stillVoted} lesson(s) evicted with a score above +1, ${l.relearned} evicted lesson(s) added again.`);
+    out.push(`      → nb show ${ls}: if its lessons serve two different situations, split it by situation;`);
     out.push(`        otherwise nb merge near-duplicates to free lines, or raise NB_MAX_LINES.`);
   }
 
@@ -1067,11 +1077,13 @@ else {
     out.push('  ✅ no pair of shelves is almost always opened together.');
   else {
     for (const p of highPairs.slice(0, COACCESS_MAX_ROWS)) {
+      const pa = escapeDiskName(p.a);
+      const pb = escapeDiskName(p.b);
       out.push(
-        `  ⚠️  "${p.a}" + "${p.b}" — shown together in ${p.co}/${p.support} session(s) (co-access ${p.ratio}); almost always opened together.`,
+        `  ⚠️  "${pa}" + "${pb}" — shown together in ${p.co}/${p.support} session(s) (co-access ${p.ratio}); almost always opened together.`,
       );
       if (p.kind === 'fragment')
-        out.push(`      → likely one shelf split in two: nb merge their overlapping lessons, or namespace ("${p.a}.*"/"${p.b}.*").`);
+        out.push(`      → likely one shelf split in two: nb merge their overlapping lessons, or namespace ("${pa}.*"/"${pb}.*").`);
       else
         out.push(
           `      → distinct roles that co-fire (a review panel / per-project bundle) — expected; extract a shared umbrella shelf ONLY if they carry duplicated cross-cutting lessons, don't merge the roles.`,
@@ -1083,7 +1095,7 @@ else {
   if (isolated.length === 0) out.push('  ✅ no isolated shelf (every shown shelf shares a session with another).');
   else {
     for (const s of isolated.slice(0, COACCESS_MAX_ROWS))
-      out.push(`  🏝️  ${s.shelf}: shown in ${s.shows} session(s), never alongside another shelf — isolated.`);
+      out.push(`  🏝️  ${escapeDiskName(s.shelf)}: shown in ${s.shows} session(s), never alongside another shelf — isolated.`);
     if (isolated.length > COACCESS_MAX_ROWS)
       out.push(`  …(${isolated.length - COACCESS_MAX_ROWS} more isolated — run with --json)`);
   }

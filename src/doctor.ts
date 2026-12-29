@@ -14,13 +14,15 @@
 import { existsSync, lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import {
+  assertSafeShelf,
+  getMetaValue,
   isConflictMarker,
   isLeftoverTemp,
-  isValidShelfName,
   isMetaLine,
   listShelves,
   maxChars,
   maxLines,
+  NbError,
   readShelfFile,
   sanitizeLesson,
   staleLockMs,
@@ -67,6 +69,21 @@ const SCORED_LINE_RE = /^[+-]?\d+\t/;
 
 export function doctor(dir: string): DoctorReport {
   const findings: DoctorFinding[] = [];
+  let dirLstat: ReturnType<typeof lstatSync> | null = null;
+  try {
+    dirLstat = lstatSync(dir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+      if (typeof code !== 'string' || code === '') throw err;
+      findings.push({ code: 'unreadable', shelf: dir, message: `cannot stat notebooks directory (${code})` });
+      return { schemaVersion: DOCTOR_SCHEMA_VERSION, shelves: 0, findings };
+    }
+  }
+  if (dirLstat?.isSymbolicLink() && !existsSync(dir)) {
+    findings.push({ code: 'unreadable', shelf: dir, message: 'notebooks directory is a dangling symbolic link' });
+    return { schemaVersion: DOCTOR_SCHEMA_VERSION, shelves: 0, findings };
+  }
   let shelves: string[];
   try {
     shelves = listShelves(dir);
@@ -80,23 +97,28 @@ export function doctor(dir: string): DoctorReport {
   const maxLen = maxChars();
 
   for (const shelf of shelves) {
-    // A `*.md` whose stem is not a legal shelf name (`review copy.md`, issue #369):
-    // every scan skips it, so name it here instead of grading it as a shelf.
-    if (!isValidShelfName(shelf)) {
+    // A `*.md` whose stem is not a legal shelf name (`review copy.md`, `con.md`, >128 chars):
+    // every scan skips it, so report assertSafeShelf's exact reason here instead of grading it.
+    try {
+      assertSafeShelf(shelf);
+    } catch (err) {
+      if (!(err instanceof NbError)) throw err;
+      const detail = /\(([^)]+)\)$/.exec(err.message)?.[1] ?? 'invalid shelf name';
       findings.push({
         code: 'invalid-name',
         shelf,
-        message: `${JSON.stringify(`${shelf}.md`)} is not a valid shelf name (allowed: letters, digits, . _ @ -); rename or remove it`,
+        message: `${JSON.stringify(`${shelf}.md`)} is not a valid shelf name (${detail}); rename or remove it`,
       });
       continue;
     }
     let raw: string;
     try {
-      raw = readShelfFile(join(dir, `${shelf}.md`));
+      raw = readShelfFile(join(dir, `${shelf}.md`), undefined, { fatalUtf8: true });
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code ?? 'EIO';
       if (code === 'ENOENT') continue; // unlinked after the listing (a racing `nb rm`), as readShelf (#300)
-      findings.push({ code: 'unreadable', shelf, message: `cannot read ${shelf}.md (${code})` });
+      const message = code === 'ERR_ENCODING_INVALID_ENCODED_DATA' ? `${shelf}.md is not valid UTF-8` : `cannot read ${shelf}.md (${code})`;
+      findings.push({ code: 'unreadable', shelf, message });
       continue;
     }
     if (raw === '') {
@@ -121,7 +143,16 @@ export function doctor(dir: string): DoctorReport {
         inMeta = false;
         return;
       }
-      if (inMeta && isMetaLine(line)) return;
+      if (inMeta && isMetaLine(line)) {
+        const desc = getMetaValue([line], 'desc');
+        if (desc !== null) {
+          const cleanDesc = sanitizeLesson(desc);
+          if (cleanDesc.length > maxLen) {
+            findings.push({ code: 'lesson-too-long', shelf, line: n, message: `description is ${cleanDesc.length} chars; cap is ${maxLen}` });
+          }
+        }
+        return;
+      }
       inMeta = false;
       if (line.trim() === '') return;
       const tab = line.indexOf('\t');
@@ -179,7 +210,8 @@ export function doctor(dir: string): DoctorReport {
   // only one older than the stale-lock threshold is crash debris (same bound as the lock).
   const isStale = (name: string): boolean => {
     try {
-      return Date.now() - lstatSync(join(dir, name)).mtimeMs > staleLockMs();
+      const st = lstatSync(join(dir, name));
+      return st.isFile() && Date.now() - st.mtimeMs > staleLockMs();
     } catch {
       return false; // renamed or removed by its writer meanwhile
     }

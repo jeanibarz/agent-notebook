@@ -541,4 +541,15 @@ describe('nb-git-wrapper commit safety guards', () => {
     expect(runWrapper(['add', 'alpha', '--', '--help']).status).toBe(0);
     expect(commitCount(nbDir)).toBe(before + 2);
   });
+
+  test('sessionTrailerFor scrubs \\v, \\f, U+2028, and U+2029 in Nb-Session trailer (#656)', () => {
+    const r = runWrapper(['add', 'alpha', 'lesson with trailer'], {
+      NB_GIT_SESSION_TRAILER: '1',
+      NB_SESSION: 's1\v\f\u2028\u2029tail',
+    });
+    expect(r.status).toBe(0);
+    const body = execFileSync('git', ['-C', nbDir, 'log', '-1', '--format=%B'], { encoding: 'utf-8' });
+    expect(body).toContain('Nb-Session: s1 tail');
+    expect(body).not.toMatch(/[\v\f\u2028\u2029]/);
+  });
 });

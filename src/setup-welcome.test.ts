@@ -76,6 +76,7 @@ function facts(over: Record<string, unknown> = {}): SetupFacts {
   const v = {
     welcome: true,
     envSet: false,
+    layoutChosen: false,
     projectsUsed: false,
     messagesPresent: false,
     notebooksUsed: false,
@@ -87,12 +88,13 @@ function facts(over: Record<string, unknown> = {}): SetupFacts {
     fits: true,
     ...over,
   } as {
-    welcome: boolean; envSet: boolean; projectsUsed: boolean; messagesPresent: boolean; notebooksUsed: boolean;
+    welcome: boolean; envSet: boolean; layoutChosen: boolean; projectsUsed: boolean; messagesPresent: boolean; notebooksUsed: boolean;
     firstStart: FirstStartRead; nowMs: number; switchOn: boolean; placeKnown: boolean; sessionLength: number; fits: boolean;
   };
   return {
     welcome: v.welcome,
     envSet: () => v.envSet,
+    layoutChosen: () => v.layoutChosen,
     projectsUsed: () => v.projectsUsed,
     messagesPresent: () => v.messagesPresent,
     notebooksUsed: () => v.notebooksUsed,
@@ -114,6 +116,7 @@ describe('setupDue: the predicate, one row per kind of person (FR-SETUP-001)', (
   test.each([
     ['no --welcome (a person typing, Codex, a subagent, a resumed chat)', { welcome: false }],
     ['NB_DIR or NB_PROJECT_SLUG set', { envSet: true }],
+    ['a layout choice is already recorded', { layoutChosen: true }],
     ['an own folder (or any entry) in projects/', { projectsUsed: true }],
     ['a messages folder', { messagesPresent: true }],
     ['a notebook with a shelf, a .git or a .nb.json', { notebooksUsed: true }],
@@ -420,8 +423,19 @@ describe('prepareSessionStart: the one entry point (FR-SETUP-001, FR-SETUP-003)'
     expect(files()).toEqual(['.first-start', '.layout']);
   });
 
-  test('a blank NB_DIR or NB_PROJECT_SLUG counts as unset', () => {
+  test('a blank NB_DIR or empty NB_PROJECT_SLUG counts as unset, while whitespace-only NB_PROJECT_SLUG counts as set (#659)', () => {
+    expect(prepareSessionStart(deps({ env: { NB_PROJECT_SLUG: '   ' } })).note).toBeNull();
+    expect(existsSync(claimFile())).toBe(false);
     expect(prepareSessionStart(deps({ env: { NB_DIR: '  ', NB_PROJECT_SLUG: '' } })).note?.kind).toBe('first');
+  });
+
+  test('chosen .layout suppresses Note A even without non-dot entries in projects/ (#659)', () => {
+    mkdirSync(projects, { recursive: true, mode: 0o700 });
+    writeFileSync(join(projects, '.layout'), 'ask\n');
+    expect(prepareSessionStart(deps({ projectName: () => 'acme-app' })).note?.kind).toBe('project');
+    writeFileSync(join(projects, '.layout'), 'shared\n');
+    expect(prepareSessionStart(deps({ projectName: () => 'acme-app' })).note).toBeNull();
+    expect(existsSync(claimFile())).toBe(false);
   });
 
   test.each([

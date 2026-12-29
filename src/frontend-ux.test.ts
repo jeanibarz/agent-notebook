@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-import { formatListing, renderList, renderStats } from './render.js';
+import { formatListing, renderList, renderSearch, renderStats } from './render.js';
 import { search, showJson, stripLineControls, vote } from './notebook.js';
 import { logUsage, parseUsage } from './usage.js';
 import { stats } from './stats.js';
@@ -401,6 +401,14 @@ describe('terminal-spoofing control chars (issue #627)', () => {
     expect(lines[0]).toContain('\\u001b[31m\\u000d\\u000b\\u000c\\u000a\\u2028\\u2029dir');
     expect(lines[0]).not.toMatch(/[\x1b\r\v\f\n\u2028\u2029]/);
 
+    // Default-capped footer also cleans prefix.
+    const capped = formatListing([{ role: 'a', shelf: 'a', lessons: 1, desc: 'd', auto: null }], 2, {
+      dir: '/tmp/nb',
+      prefix: 'p\x1b[31m\u009b\u202e\r\n',
+      clean: stripLineControls,
+    });
+    expect(capped.at(-1)).not.toMatch(/[\x1b\u009b\u202e\r\n]/);
+
     // renderList also cleans row desc/auto and prefix while escaping dir.
     const specialDir = mkdtempSync(join(tmpdir(), 'nb-dir-\v\f-'));
     try {
@@ -409,8 +417,40 @@ describe('terminal-spoofing control chars (issue #627)', () => {
       expect(out).toContain('\\u000b\\u000c');
       expect(out).toContain('one two tri');
       expect(out).not.toMatch(SPOOF_RE);
+
+      const empty = renderList(specialDir, '\x1b[31m\u009b\u202e\r\nSPOOF', 50);
+      expect(empty.err).not.toMatch(/[\x1b\u009b\u202e\r]/);
+      expect(empty.err.trimEnd().split('\n')).toHaveLength(1);
     } finally {
       rmSync(specialDir, { recursive: true, force: true });
     }
+  });
+
+  test('renderSearch cleans ANSI/OSC, C1, bidi, and line-break controls in query and prefix (#656)', () => {
+    const q = '\x1b]0;TITLE\x07\u009b\u202e\r\nhello';
+    const p = '\u009b31m\u202e\r\npref';
+    const hitRes = renderSearch(q, true, {
+      terms: ['hello'],
+      total: 1,
+      groups: [{ role: 'a', shelf: 'a', desc: null, descMatched: false, hits: [{ id: 'abc123', score: 1, text: 'hello', matched: 1 }] }],
+      surfacedIds: ['abc123'],
+      skipped: [],
+      conflicts: [],
+    });
+    expect(hitRes.out).not.toMatch(/[\x1b\x07\u009b\u202e\r]/);
+    expect(hitRes.out.trimEnd().split('\n')).toHaveLength(3);
+
+    const noShelf = renderSearch(q, false, { terms: ['hello'], total: 0, groups: [], surfacedIds: [], skipped: [], conflicts: [] }, p, true);
+    expect(noShelf.err).not.toMatch(/[\x1b\x07\u009b\u202e\r]/);
+    expect(noShelf.err.trimEnd().split('\n')).toHaveLength(1);
+
+    const noTerms = renderSearch(q, false, { terms: [], total: 0, groups: [], surfacedIds: [], skipped: [], conflicts: [] }, p, false);
+    expect(noTerms.err).not.toMatch(/[\x1b\x07\u009b\u202e\r]/);
+
+    const miss = renderSearch(q, false, { terms: ['hello'], total: 0, groups: [], surfacedIds: [], skipped: [], conflicts: [] }, p, false);
+    expect(miss.err).not.toMatch(/[\x1b\x07\u009b\u202e\r]/);
+
+    const hidden = renderSearch(q, false, { terms: ['hello'], total: 2, groups: [], surfacedIds: [], skipped: [], conflicts: [] }, p, false);
+    expect(hidden.err).not.toMatch(/[\x1b\x07\u009b\u202e\r]/);
   });
 });

@@ -210,6 +210,36 @@ describe('nb config reports the on/off state (issue #514)', () => {
     git(r, 'config', 'nb.enabled', 'maybe');
     expect(nb(r, ['config']).out).toMatch(/enabled=on {2}\(default; git config nb\.enabled ignored: .*maybe/);
   });
+
+  test('describeSource and nb config escape ANSI/control/newline chars in NB_* values and names (#656)', () => {
+    const hostile = '\x1b[31mFAKE\x1b[0m\nSPOOF\u202e';
+    const desc = describeSource(resolveEnabled({ NB_ENABLED: hostile }, '/x', gitRun(1)));
+    expect(desc).not.toMatch(/[\x1b\n\u202e]/);
+    expect(desc).toContain('\\u001b[31mFAKE\\u001b[0m\\u000aSPOOF\\u202e');
+
+    const badOrigin = describeSource({ enabled: false, source: 'git', value: 'false', origin: 'file:\x1b[31mx\ny', warning: null });
+    expect(badOrigin).not.toMatch(/[\x1b\n]/);
+    const badWarn = describeSource({ enabled: true, source: 'default', value: null, origin: null, warning: 'bad\x1b[31m\nwarn' });
+    expect(badWarn).not.toMatch(/[\x1b\n]/);
+
+    const en = nb(tmp, ['enabled', '--why'], { NB_ENABLED: hostile });
+    expect(en.code).toBe(0);
+    expect(en.out).not.toMatch(/[\x1b\u202e]/);
+    expect(en.out.trimEnd().split('\n')).toHaveLength(1);
+
+    const cfg = nb(tmp, ['config'], {
+      NB_ENABLED: hostile,
+      NB_SESSION: 's\x1b[31m\nSPOOF',
+      NB_MAX_LINES: 'not\x1b[32mint\nX',
+      NB_NEAR_THRESHOLD: '9\x1b[33m',
+      ['NB_\x1b[33mX']: '1',
+    });
+    expect(cfg.code).toBe(0);
+    expect(cfg.out).not.toMatch(/[\x1b\u202e]/);
+    expect(cfg.out).toContain('NB_SESSION=s\\u001b[31m\\u000aSPOOF');
+    expect(cfg.out).toContain('NB_\\u001b[33mX');
+    expect(cfg.out).toContain('ignored "not\\u001b[32mint\\u000aX"');
+  });
 });
 
 /** A stub `nb` that exits `code` with no output, as an `nb` older than `nb brief` / `nb retro` does (2). */

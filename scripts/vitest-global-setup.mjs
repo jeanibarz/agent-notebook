@@ -84,7 +84,7 @@ export default function setup() {
   scrubInheritedEnv();
   isolateGitConfig();
   if (!isDistStale()) return;
-  console.log('dist/ is missing or older than src/; running `npm run build` first');
+  console.log('dist/ is missing, stale, or has orphaned outputs; running `npm run build` first');
   execFileSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['run', 'build'], {
     cwd: root,
     stdio: 'inherit',

@@ -125,12 +125,26 @@ export function stateWord(s: EnabledState): 'on' | 'off' {
 }
 
 /**
+ * Mirror of `escapeDiskName` in `notebook.ts` (kept local so `enabled.ts` keeps
+ * its pinned `['git']` import boundary). Escapes C0/C1/DEL controls, bidi marks,
+ * zero-width chars, U+00AD, Unicode Tags, and line/tab separators.
+ */
+const TERMINAL_ESCAPE_RE = /[\u0000-\u001F\u007F-\u009F\u00AD\u200B\u2028-\u202E\u2060\u2066-\u2069\uFEFF\u{E0000}-\u{E007F}]/ug;
+function escapeTerminal(raw: string): string {
+  return raw.replace(TERMINAL_ESCAPE_RE, (c) => {
+    const cp = c.codePointAt(0) as number;
+    const hex = cp.toString(16).padStart(4, '0');
+    return cp > 0xffff ? `\\u{${hex}}` : `\\u${hex}`;
+  });
+}
+
+/**
  * The one-line explanation `nb enabled --why` prints after the state word, and
  * `nb config` prints as the `enabled=` line's tag.
  */
 export function describeSource(s: EnabledState): string {
-  if (s.source === 'env') return `env NB_ENABLED=${s.value}`;
-  if (s.source === 'git') return `git config nb.enabled=${s.value}${s.origin ? `, ${s.origin}` : ''}`;
-  if (s.warning !== null) return `default; ${s.warning}`;
+  if (s.source === 'env') return `env NB_ENABLED=${escapeTerminal(s.value ?? '')}`;
+  if (s.source === 'git') return `git config nb.enabled=${escapeTerminal(s.value ?? '')}${s.origin ? `, ${escapeTerminal(s.origin)}` : ''}`;
+  if (s.warning !== null) return `default; ${escapeTerminal(s.warning)}`;
   return 'default: neither NB_ENABLED nor git config nb.enabled is set';
 }

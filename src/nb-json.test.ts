@@ -109,6 +109,12 @@ describe('.nb.json maxChars (RFC 0530)', () => {
     expect(r.status).toBe(0);
     expect(r.err).toContain('invalid JSON');
     expect(r.err).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f]/); // no escape codes reach the terminal
+
+    settings(JSON.stringify({ maxChars: 400, ['k\u202e\u2028\u200b\u{E0001}end']: 1 }));
+    r = nb(['list']);
+    expect(r.status).toBe(0);
+    expect(r.err).toContain('unknown key "k\\u202e\\u2028\\u200b\\u{e0001}end"');
+    expect(r.err).not.toMatch(/[\u202e\u2028\u200b\u{E0001}]/u);
   });
 
   test('nb.json that is unreadable (a directory) warns and continues; a missing file is silent', () => {

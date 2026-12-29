@@ -192,8 +192,10 @@ export function pendingExpired(at: number, nowMs: number): boolean {
 export interface SetupFacts {
   /** `--welcome` was given (the plugin's adapter adds it on a fresh start only). */
   welcome: boolean;
-  /** `NB_DIR` or `NB_PROJECT_SLUG` is set and not blank. */
+  /** `NB_DIR` is set and not blank, or `NB_PROJECT_SLUG` is set and not empty (`''`). */
   envSet: () => boolean;
+  /** `.layout` already holds a chosen setting (`layout.state === 'chosen'`). */
+  layoutChosen?: () => boolean;
   /** `projects/` holds an entry whose name does not start with a dot. */
   projectsUsed: () => boolean;
   /** `~/.agent-notebook/messages` exists. */
@@ -223,6 +225,7 @@ export type SetupVerdict = { due: true; takeover: boolean; raw: string | null } 
 export function setupDue(f: SetupFacts): SetupVerdict {
   if (!f.welcome) return { due: false, why: 'no --welcome' };
   if (f.envSet()) return { due: false, why: 'NB_DIR or NB_PROJECT_SLUG is set' };
+  if (f.layoutChosen?.()) return { due: false, why: 'a layout choice is already recorded' };
   if (f.projectsUsed()) return { due: false, why: 'projects/ already holds an entry' };
   if (f.messagesPresent()) return { due: false, why: 'the messages folder exists' };
   if (f.notebooksUsed()) return { due: false, why: 'the notebook already holds notes, a git folder or a .nb.json' };

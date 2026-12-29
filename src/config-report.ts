@@ -307,9 +307,10 @@ export function configSource(env: string | null): ConfigSource {
  * Rates vs ints only differ in the wording ("not a number" vs "not an integer").
  */
 function statusNote(row: ConfigRow, kind: 'int' | 'rate'): string {
-  if (row.status === 'clamped') return `: clamped to ${row.value} from ${row.rawValue}`;
+  const raw = escapeDiskName(row.rawValue ?? '');
+  if (row.status === 'clamped') return `: clamped to ${row.value} from ${raw}`;
   if (row.status === 'ignored') {
-    return `: ignored "${row.rawValue}", not ${kind === 'rate' ? 'a number' : 'an integer'}; using default`;
+    return `: ignored "${raw}", not ${kind === 'rate' ? 'a number' : 'an integer'}; using default`;
   }
   return '';
 }
@@ -342,7 +343,7 @@ export function renderConfig(
   const lines = rows.map((r) => {
     if (r.source === '.nb.json') {
       // The folder's `.nb.json` set this value (RFC 0530); a clamp is noted like an env clamp.
-      const note = r.status === 'clamped' ? `: clamped to ${r.value} from ${r.rawValue}` : '';
+      const note = r.status === 'clamped' ? `: clamped to ${r.value} from ${escapeDiskName(r.rawValue ?? '')}` : '';
       return `${`${r.name}=${r.value}`.padEnd(pairW)}  (.nb.json${note})`;
     }
     const src = configSource(r.env);
@@ -354,10 +355,11 @@ export function renderConfig(
     const tag = note === '' ? base : `(env ${r.env}${note})`;
     return `${`${r.name}=${r.value}`.padEnd(pairW)}  ${tag}`;
   });
-  const envPairW = envRows.reduce((w, r) => Math.max(w, `${r.name}=${r.value}`.length), 0);
-  const envLines = envRows.map((r) => {
+  const envPairs = envRows.map((r) => `${r.name}=${escapeDiskName(r.value)}`);
+  const envPairW = envPairs.reduce((w, s) => Math.max(w, s.length), 0);
+  const envLines = envRows.map((r, i) => {
     const tag = configSource(r.name) === 'env' ? '(env)' : '(default)';
-    return `${`${r.name}=${r.value}`.padEnd(envPairW)}  ${tag}`;
+    return `${envPairs[i]!.padEnd(envPairW)}  ${tag}`;
   });
   let out = lines.join('\n') + '\n\n' + envLines.join('\n') + '\n';
   if (enabled !== undefined) {
@@ -374,7 +376,7 @@ export function renderConfig(
       const tag = u.suggestion === undefined
         ? '(not read by nb)'
         : `(not read by nb — did you mean ${u.suggestion}?)`;
-      return `${u.name}  ${tag.padEnd(UNKNOWN_TAG_HISTORY_WIDTH)}`;
+      return `${escapeDiskName(u.name)}  ${tag.padEnd(UNKNOWN_TAG_HISTORY_WIDTH)}`;
     });
     out += '\n' + unknownLines.join('\n') + '\n';
   }
