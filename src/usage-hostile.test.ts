@@ -717,4 +717,72 @@ describe('the one-line notice (issue #576)', () => {
       else process.env.NB_USAGE_RING = prevRing;
     }
   });
+
+  // Issue #657: deleting or truncating the log leaves .nb-usage.log.count holding
+  // the old retryAt; gating retryAt on trusted clears it so rotation resumes.
+  test('stale retryAt in .nb-usage.log.count is ignored after the log is deleted or shrunk', () => {
+    const prevRing = process.env.NB_USAGE_RING;
+    process.env.NB_USAGE_RING = '100';
+    try {
+      const d = join(tmp, 'stale-retry');
+      mkdirSync(d);
+      writeFileSync(join(d, '.nb-usage.log.count'), '100\t2097152\t2098000\n', 'utf-8');
+      for (let i = 0; i < 120; i++) {
+        expect(appendUsage(d, 'p', `c${i}`, true, 1)).toBe('written');
+      }
+      expect(existsSync(join(d, '.nb-usage.log.1'))).toBe(true);
+    } finally {
+      if (prevRing === undefined) delete process.env.NB_USAGE_RING;
+      else process.env.NB_USAGE_RING = prevRing;
+    }
+  });
+
+  // Issue #657: recovery counts must not be drained when openLive refuses the log or size >= tooLarge.
+  test('drainPendingRecovery is preserved when the log is refused or too large', () => {
+    drainPendingRecovery();
+    const refusedDir = join(tmp, 'refused-rec');
+    mkdirSync(refusedDir);
+    mkdirSync(LOG(refusedDir));
+    noteRecovery('lock-steal', 2);
+    expect(appendUsage(refusedDir, 'p', 'mine', true, 1)).toEqual({ refused: 'folder', path: LOG(refusedDir) });
+    expect(drainPendingRecovery()).toEqual({ lockSteals: 2, tempReaps: 0 });
+
+    const prevRing = process.env.NB_USAGE_RING;
+    process.env.NB_USAGE_RING = '100';
+    try {
+      const bigDir = join(tmp, 'big-rec');
+      mkdirSync(bigDir);
+      mkdirSync(`${LOG(bigDir)}.1`);
+      writeFileSync(LOG(bigDir), Buffer.alloc(2 * 1024 * 1024, 0x61));
+      noteRecovery('temp-reap', 3);
+      expect(appendUsage(bigDir, 'p', 'mine', true, 1)).toEqual({ refused: 'folder', path: `${LOG(bigDir)}.1` });
+      expect(drainPendingRecovery()).toEqual({ lockSteals: 0, tempReaps: 3 });
+    } finally {
+      if (prevRing === undefined) delete process.env.NB_USAGE_RING;
+      else process.env.NB_USAGE_RING = prevRing;
+    }
+  });
+
+  // Issue #657: capNote and usageNotice must not split UTF-16 surrogate pairs.
+  test('capNote and usageNotice do not split emoji surrogate pairs', () => {
+    const prevMax = process.env.NB_MAX_CHARS;
+    process.env.NB_MAX_CHARS = '20';
+    try {
+      const d = join(tmp, 'emoji-cap');
+      mkdirSync(d);
+      expect(appendUsage(d, 'p', 'add', true, 1, { note: 'a'.repeat(18) + '😀' + 'b' })).toBe('written');
+      const raw = readFileSync(LOG(d), 'utf-8');
+      expect(raw).not.toContain('\uFFFD');
+      const row = parseUsage(d)[0]!;
+      expect(row.note.length).toBeLessThanOrEqual(20);
+      expect(row.note).toBe('a'.repeat(18) + '…');
+      const longEmojiPath = '/' + 'a'.repeat(511) + '😀' + 'z';
+      const notice = usageNotice({ refused: 'folder', path: longEmojiPath }, '');
+      expect(notice).not.toBeNull();
+      expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(notice!)).toBe(false);
+    } finally {
+      if (prevMax === undefined) delete process.env.NB_MAX_CHARS;
+      else process.env.NB_MAX_CHARS = prevMax;
+    }
+  });
 });

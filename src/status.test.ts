@@ -138,12 +138,12 @@ describe('every verdict and every line variant, as text (golden, FR-STATUS-002)'
 
   test('broken, live: the usage log is not a plain file, or too large to rotate, in plain words (issue #576)', () => {
     const cases = [
-      [{ log: 'not-file', logKind: 'link' }, 'a shortcut (symbolic link) instead of a normal file'],
-      [{ log: 'not-file', logKind: 'folder' }, 'a folder instead of a normal file'],
-      [{ log: 'not-file', logKind: 'special' }, 'a special system file instead of a normal file'],
-      [{ log: 'too-large' }, 'too large, and a folder named .nb-usage.log.1 keeps it from starting a new one'],
+      [{ log: 'not-file', logKind: 'link' }, 'a shortcut (symbolic link) instead of a normal file', 'delete it (a link itself, not what it points to)'],
+      [{ log: 'not-file', logKind: 'folder' }, 'a folder instead of a normal file', 'look inside it before you delete it'],
+      [{ log: 'not-file', logKind: 'special' }, 'a special system file instead of a normal file', 'delete it'],
+      [{ log: 'too-large' }, 'too large, and a folder named .nb-usage.log.1 keeps it from starting a new one', ''],
     ] as const;
-    for (const [live, words] of cases) {
+    for (const [live, words, fix] of cases) {
       const f = facts({ live: { folder: 'ok', ...live } });
       const d = decideStatus(f, NOW);
       expect(d).toMatchObject({ verdict: 'broken', scope: 'project', problem: null });
@@ -153,7 +153,7 @@ describe('every verdict and every line variant, as text (golden, FR-STATUS-002)'
       expect(d.next).toBe('Ask your assistant to look at the details below.');
       expect(renderStatus(f, d, NOW)).toContain(
         live.log === 'not-file'
-          ? `\nUsage log: ${words}; nb does not write it or read it. The lessons are not in it; delete it (a link itself, not what it points to) and nb starts a new log.\n`
+          ? `\nUsage log: ${words}; nb does not write it or read it. The lessons are not in it; ${fix} and nb starts a new log.\n`
           : `\nUsage log: ${words}; nb does not write it. The lessons are not in either; remove .nb-usage.log.1 and nb starts a new log.\n`,
       );
       expect(statusJson(f, d, NOW)).not.toHaveProperty('live'); // the JSON shape is unchanged
@@ -315,6 +315,21 @@ describe('every verdict and every line variant, as text (golden, FR-STATUS-002)'
     expect(decideStatus(f, NOW).verdict).toBe('running');
     const g = withRows([row(-86400, { outcome: 'off' }), row(120)]);
     expect(decideStatus(g, NOW).verdict).toBe('running');
+  });
+
+  test('out-of-order past rows pick lastStart, lastEnd, and noticedBroken by timestamp (issue #657)', () => {
+    const startOrder = withRows([row(60, { outcome: 'index' }), row(3600, { outcome: 'off' })]);
+    expect(decideStatus(startOrder, NOW).verdict).toBe('running');
+    expect(decideStatus(startOrder, NOW).lastStart?.at).toBe(iso(60));
+
+    const endOrder = withRows([
+      row(120, { command: 'retro', outcome: 'nudge', label: 'newer.stop' }),
+      row(7200, { command: 'retro', outcome: 'nudge', label: 'older.stop' }),
+    ]);
+    expect(decideStatus(endOrder, NOW).lastEnd?.label).toBe('newer.stop');
+
+    const brokenOrder = withRows([row(120, { project: KEY, outcome: 'index' }), row(3600, { project: '?', outcome: 'broken' })]);
+    expect(decideStatus(brokenOrder, NOW).verdict).toBe('running');
   });
 
   test('line 1 and line 2 never use the words hook, shelf or PATH, or a variable name', () => {
@@ -676,6 +691,13 @@ describe('the facts are read from two logs, merged by timestamp, and never throw
     expect(f.rows).toEqual([]);
     expect(f.rowsRead).toBe(4);
     expect(f.since).toBe(iso(900));
+
+    // Issue #657: out-of-order accepted adds still pick the newest timestamp.
+    const outOfOrder = [
+      usageRow({ ts: iso(300), command: 'add', outcome: 'accepted', note: '', version: '', project: '' }),
+      usageRow({ ts: iso(3600), command: 'add', outcome: 'accepted', note: '', version: '', project: '' }),
+    ];
+    expect(gatherFacts(input(), okDeps({ '/nb/shared': outOfOrder })).notebook.lastAddAt).toBe(iso(300));
   });
 
   test('the live checks: a missing folder is fine, an unreadable one and a file are not, an unwritable log is not', () => {
@@ -785,6 +807,25 @@ describe('the facts are read from two logs, merged by timestamp, and never throw
     ]);
   });
 
+  test('messageFacts uses deps.platform when tildifying message paths (issue #657)', () => {
+    const deps = okDeps({});
+    const f = gatherFacts(input(), {
+      ...deps,
+      platform: 'win32',
+      homedir: () => 'C:\\Users\\Jean',
+      realpath: (p) => p,
+      listMessages: () => ({ ...deps!.listMessages!('', ''), state: 'present' }),
+      readMessages: (_l, kind) => ({
+        global: { file: `c:\\users\\jean\\.agent-notebook\\messages\\${kind}.txt`, status: 'used', text: '', chars: 0, mtimeMs: 0 },
+        project: null,
+      }),
+    });
+    expect(f.messages.files.map((m) => m.file)).toEqual([
+      '~\\.agent-notebook\\messages\\brief.txt',
+      '~\\.agent-notebook\\messages\\retro.txt',
+    ]);
+  });
+
   test('the program paths show argv[1] too when it differs from the real path of cli.js', () => {
     const f = gatherFacts(input({ argv1: '/usr/local/bin/nb-wrapper.mjs' }), okDeps({}));
     expect(f.shown.programPaths).toEqual(['/pkg/dist/cli.js', '/usr/local/bin/nb-wrapper.mjs']);
@@ -860,5 +901,11 @@ describe('the release date comes from the heading of the version in CHANGELOG.md
 
   test('a version is matched literally, not as a pattern', () => {
     expect(releaseDateIn('## [0x12x0] - 2026-11-23\n', '0.12.0')).toBeNull();
+  });
+
+  test('impossible calendar dates are rejected while valid leap days pass (issue #657)', () => {
+    expect(releaseDateIn('## [1.0.0] - 2026-02-31\n', '1.0.0')).toBeNull();
+    expect(releaseDateIn('## [1.0.0] - 2026-02-29\n', '1.0.0')).toBeNull();
+    expect(releaseDateIn('## [1.0.0] - 2024-02-29\n', '1.0.0')).toBe('2024-02-29');
   });
 });
