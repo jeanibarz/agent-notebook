@@ -333,7 +333,8 @@ _nb_complete() {
 
   # Reconstruct logical words split on \`@\` when COMP_WORDBREAKS contains \`@\`,
   # so \`shelf@project\` stays a single word at the right operand index.
-  if [[ "\${COMP_WORDBREAKS:-@}" == *@* ]]; then
+  cur=""
+  if [[ "\${COMP_WORDBREAKS-@}" == *@* ]]; then
     cword=-1
     prev_was_at=0
     i=0
@@ -342,15 +343,20 @@ _nb_complete() {
       if [ "$w" = "@" ] && [ "\${#words[@]}" -gt 2 ]; then
         words[\${#words[@]}-1]="\${words[\${#words[@]}-1]}@"
         prev_was_at=1
-      elif [ "$prev_was_at" -eq 1 ]; then
+      elif [ "$prev_was_at" -eq 1 ] && [ -n "$w" ]; then
         words[\${#words[@]}-1]="\${words[\${#words[@]}-1]}$w"
         prev_was_at=0
       else
         words+=( "$w" )
-        [ "$w" = "@" ] && [ "\${#words[@]}" -eq 3 ] && prev_was_at=1
+        if [ "$w" = "@" ] && [ "\${#words[@]}" -eq 3 ]; then
+          prev_was_at=1
+        else
+          prev_was_at=0
+        fi
       fi
       if [ "$i" -eq "$orig_cword" ]; then
         cword=$(( \${#words[@]} - 1 ))
+        cur="\${words[cword]-}"
       fi
       i=$(( i + 1 ))
     done
@@ -358,11 +364,11 @@ _nb_complete() {
   else
     words=( "\${COMP_WORDS[@]}" )
     cword=$orig_cword
+    cur="\${words[cword]-}"
   fi
 
-  cur="\${words[cword]-}"
   trim=""
-  if [ "$raw_cur" = "@" ] && [[ "\${COMP_WORDBREAKS:-@}" == *@* ]]; then
+  if [ "$raw_cur" = "@" ] && [[ "\${COMP_WORDBREAKS-@}" == *@* ]]; then
     trim="$cur"
   elif [ "$cur" != "$raw_cur" ] && [[ "$cur" == *"$raw_cur" ]]; then
     trim="\${cur%"$raw_cur"}"
@@ -399,17 +405,14 @@ _nb_complete() {
   # rather than an error.
   # NB_ENABLED=1 keeps the index on in a repository where the notebook is switched
   # off (\`nb enabled\`), so shelf names still complete there.
-  local shelves
-  shelves="$(NB_ENABLED=1 nb list --limit ${COMPLETION_LIST_LIMIT} 2>/dev/null | awk '/^[[:space:]]/ {print $1}')" || return 0
-  COMPREPLY=( $(compgen -W "$shelves" -- "$cur") )
-  if [ -n "$trim" ] && [ "\${#COMPREPLY[@]}" -gt 0 ]; then
-    local -a trimmed=()
-    local cand
-    for cand in "\${COMPREPLY[@]}"; do
-      trimmed+=( "\${cand#"$trim"}" )
-    done
-    COMPREPLY=( "\${trimmed[@]}" )
-  fi
+  local shelves cand
+  shelves="$({ NB_ENABLED=1 nb list --limit ${COMPLETION_LIST_LIMIT} 2>/dev/null | awk '/^[[:space:]]/ {print $1}'; } 2>/dev/null)" || return 0
+  while IFS= read -r cand; do
+    [ -n "$cand" ] || continue
+    case "$cand" in
+      "$cur"*) COMPREPLY+=( "\${cand#"$trim"}" ) ;;
+    esac
+  done <<< "$shelves"
   return 0
 }
 complete -F _nb_complete nb
@@ -462,7 +465,7 @@ _nb() {
     # NB_ENABLED=1 keeps the index on in a repository where the notebook is switched
     # off (\`nb enabled\`), so shelf names still complete there.
     local _nb_list
-    _nb_list="$(NB_ENABLED=1 nb list --limit ${COMPLETION_LIST_LIMIT} 2>/dev/null | awk '/^[[:space:]]/ {print $1}')"
+    _nb_list="$({ NB_ENABLED=1 nb list --limit ${COMPLETION_LIST_LIMIT} 2>/dev/null | awk '/^[[:space:]]/ {print $1}'; } 2>/dev/null)"
     if [[ -n $_nb_list ]]; then
       local -a _nb_shelves
       _nb_shelves=(\${(f)_nb_list})

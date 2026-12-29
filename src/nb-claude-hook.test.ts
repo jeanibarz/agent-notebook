@@ -321,11 +321,24 @@ describe('the adapter (FR-HOOKS-001)', () => {
     expect(JSON.parse(small.out).hookSpecificOutput.additionalContext.length).toBeLessThanOrEqual(3000);
   });
 
-  test('an unknown event prints nothing and exits 0', () => {
-    const r = adapter('PreToolUse');
+  test('an unknown event prints nothing, sanitizes control chars on stderr, and exits 0 (#688)', () => {
+    const r = adapter('bad\x1b[31m\nevent');
     expect(r.code).toBe(0);
     expect(r.out).toBe('');
-    expect(r.err).toContain('unknown event');
+    expect(r.err).toContain('unknown event "bad?[31m?event"');
+    expect(r.err).not.toContain('\x1b');
+    expect(r.err.trimEnd().split('\n')).toHaveLength(1);
+  });
+
+  test('subagent-start and stop strip trailing CRLF without leaving CR (#688)', () => {
+    const crlf = join(tmp, 'crlf-nb.mjs');
+    writeFileSync(crlf, 'process.stdout.write("line1\\r\\n");\n');
+    const sub = adapter('subagent-start', {}, { NB_BIN: crlf });
+    expect(sub.code).toBe(0);
+    expect(JSON.parse(sub.out).hookSpecificOutput.additionalContext).toBe('line1');
+    const stop = adapter('stop', { session_id: 's' }, { NB_BIN: crlf });
+    expect(stop.code).toBe(0);
+    expect(JSON.parse(stop.out).reason).toBe('line1');
   });
 
   test('print-settings prints a hooks block that runs node on this file for the three events', () => {
@@ -623,6 +636,17 @@ describe('bounded stdin reader and Windows .cmd/.bat shim resolution (#629)', ()
     const r2 = resolveNb({ platform: 'win32', env: { PATH: 'C:\\tools\\bin' }, here: 'C:\\copied', cwd: 'C:\\proj', execPath: NODE, ...unrelated });
     expect(r2.cmd).toBeNull();
     expect(r2.error).toContain('point NB_BIN at dist/cli.js');
+
+    // Windows empty PATH falls back to Path (#688).
+    const winFallback = fakeFs({
+      'C:\\npm\\nb.cmd': '',
+      'C:\\npm\\node_modules\\agent-notebook\\package.json': PKG_OK,
+      'C:\\npm\\node_modules\\agent-notebook\\dist\\cli.js': '',
+    });
+    expect(resolveNb({ platform: 'win32', env: { PATH: '', Path: 'C:\\npm', NB_BIN: 'nb' }, here: 'C:\\copied', cwd: 'C:\\proj', execPath: NODE, ...winFallback })).toEqual({
+      cmd: [NODE, 'C:\\npm\\node_modules\\agent-notebook\\dist\\cli.js'],
+      error: null,
+    });
 
     // Relative PATH entries are never searched on Windows either.
     const good = fakeFs({

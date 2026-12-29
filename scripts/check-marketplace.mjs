@@ -46,7 +46,7 @@ const usage = (message) => {
 function compareVersions(a, b) {
   const split = (v) => {
     const [core, pre] = v.split(/-(.*)/s);
-    return { nums: core.split('.').map(Number), pre: pre === undefined ? null : pre.split('.') };
+    return { nums: core.split('.').map(BigInt), pre: pre === undefined ? null : pre.split('.') };
   };
   const x = split(a);
   const y = split(b);
@@ -60,7 +60,7 @@ function compareVersions(a, b) {
     if (p === q) continue;
     const pn = /^[0-9]+$/.test(p);
     const qn = /^[0-9]+$/.test(q);
-    if (pn && qn) return Number(p) < Number(q) ? -1 : 1;
+    if (pn && qn) return BigInt(p) < BigInt(q) ? -1 : BigInt(p) > BigInt(q) ? 1 : 0;
     if (pn !== qn) return pn ? -1 : 1;
     return p < q ? -1 : 1;
   }

@@ -131,6 +131,28 @@ describe('check-main-rule.mjs lets a release through when main requires a pull r
     const loop = await check(FAST);
     expect(loop.code).toBe(2);
     expect(loop.stdout).toContain('pagination loop');
+
+    // RFC 8288 quoting: commas in quoted params or URLs and multi-value rel tokens (#689).
+    for (const link of [
+      `<${api}/repos/o/r/rules/branches/main?per_page=100&page=2>; title="a, b"; rel="next"`,
+      `<${api}/repos/o/r/rules/branches/main?per_page=100&page=2>; rel="next last"`,
+      `<${api}/repos/o/r/rules/branches/main?per_page=100&a=1,2&page=2>; rel="next"`,
+    ]) {
+      withReplies({ body: JSON.stringify([rule('deletion')]), headers: { link } }, { body: JSON.stringify([rule('pull_request')]) });
+      const r = await check(FAST);
+      expect(r.code, link).toBe(0);
+      expect(r.stdout, link).toContain('check-main-rule: ok');
+    }
+
+    // Spoofed rel inside a quoted title and non-token substring rel values must not match (#689).
+    for (const link of [
+      `<${api}/repos/o/r/rules/branches/main?per_page=100&page=2>; title="a; rel=\\"next\\""; rel="last"`,
+      `<${api}/repos/o/r/rules/branches/main?per_page=100&page=2>; rel="nextprev"`,
+    ]) {
+      withReplies({ body: JSON.stringify([rule('deletion')]), headers: { link } });
+      const r = await check(FAST);
+      expect(r.code, link).toBe(1);
+    }
   });
 });
 
@@ -241,6 +263,9 @@ describe('check-main-rule.mjs: an answer it could not read is neither ok nor a r
     expectCannotTell(await check(['--repo', 'o/r', '--branch', 'a//b']), '--branch must be one branch name');
     expectCannotTell(await check(['--repo', '../r']), '--repo must be OWNER/NAME');
     expectCannotTell(await check(['--repo', 'o/r', '--retry-ms', 'soon']), '--retry-ms must be a whole number');
+    const huge = await check(['--repo', 'o/r', '--retry-ms', '99999999999999']);
+    expectCannotTell(huge, '--retry-ms must be a whole number');
+    expect(huge.stderr).not.toContain('TimeoutOverflowWarning');
     expectCannotTell(await check(['--repo']), '--repo needs a value');
     expectCannotTell(await check(['--repo', 'o/r', '--force']), 'unknown argument "--force"');
     expect(seen).toHaveLength(0);

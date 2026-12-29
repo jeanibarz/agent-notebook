@@ -115,6 +115,14 @@ describe('bin/nb never runs a program from the working directory (FR-PLUGIN-004,
     const rRel = spawnSync(relLink, ['--version'], { cwd, env: { PATH: GOOD, NB_DIR: join(tmp, 'nbdir') }, encoding: 'utf-8' });
     expect(rRel.status, rRel.stderr).toBe(0);
     expect(rRel.stdout).toBe(`nb (agent-notebook) ${pkg.version}\n`);
+
+    // Minimal PATH containing only node (no readlink) still resolves via /usr/bin/readlink or /bin/readlink (#688).
+    const onlyNodeDir = join(tmp, 'only-node');
+    mkdirSync(onlyNodeDir);
+    symlinkSync(process.execPath, join(onlyNodeDir, 'node'));
+    const rMin = spawnSync(absLink, ['--version'], { cwd, env: { PATH: onlyNodeDir, NB_DIR: join(tmp, 'nbdir') }, encoding: 'utf-8' });
+    expect(rMin.status, rMin.stderr).toBe(0);
+    expect(rMin.stdout).toBe(`nb (agent-notebook) ${pkg.version}\n`);
   });
 });
 

@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, mkdirSync, writeFileSync, utimesSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, utimesSync, rmSync, readFileSync, symlinkSync } from 'node:fs';
 import { devNull, tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -78,6 +78,30 @@ describe('isDistStale', () => {
     touch('src/cli.ts', 200);
     touch('dist/cli.js', 100);
     touch('src/cli.test.ts', 1);
+    expect(isDistStale(root)).toBe(false);
+  });
+
+  test.skipIf(process.platform === 'win32')('handles symlinked directories and cycles under src/ (#689)', () => {
+    touch('src/cli.ts', 200);
+    touch('dist/cli.js', 100);
+    const emptyTarget = join(root, 'ext-empty');
+    mkdirSync(emptyTarget);
+    symlinkSync(emptyTarget, join(root, 'src', 'sub'));
+    expect(isDistStale(root)).toBe(false);
+
+    const extSrc = join(root, 'ext-src');
+    mkdirSync(extSrc);
+    const extFile = join(extSrc, 'extra.ts');
+    writeFileSync(extFile, '');
+    const old = new Date(Date.now() - 200_000);
+    utimesSync(extFile, old, old);
+    symlinkSync(extSrc, join(root, 'src', 'linked'));
+    expect(isDistStale(root)).toBe(true); // missing dist/linked/extra.js
+    touch('dist/linked/extra.js', 100);
+    expect(isDistStale(root)).toBe(false);
+
+    // Cycle back to src/ must terminate without ELOOP or infinite recursion.
+    symlinkSync(join(root, 'src'), join(root, 'src', 'loop'));
     expect(isDistStale(root)).toBe(false);
   });
 });

@@ -25,6 +25,7 @@
 
 const USAGE = 'usage: node scripts/check-main-rule.mjs --repo OWNER/NAME [--branch main] [--retry-ms 5000]';
 const ATTEMPTS = 4;
+const MAX_RETRY_MS = 2_147_483_647;
 
 /** Could not tell: exit 2, with an annotation so the run's summary shows why it stopped. */
 function cannotTell(message) {
@@ -47,7 +48,9 @@ function parseArgs(argv) {
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(opts.repo) || opts.repo.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')) cannotTell(`--repo must be OWNER/NAME, got ${JSON.stringify(opts.repo)}. ${USAGE}`);
   // A wildcard or traversal segment would not be an error for GitHub: it answers another path or "no rule".
   if (!/^[A-Za-z0-9_./-]+$/.test(opts.branch) || opts.branch.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')) cannotTell(`--branch must be one branch name, got ${JSON.stringify(opts.branch)}. ${USAGE}`);
-  if (!Number.isFinite(opts.retryMs)) cannotTell(`--retry-ms must be a whole number of milliseconds. ${USAGE}`);
+  if (!Number.isInteger(opts.retryMs) || opts.retryMs < 0 || opts.retryMs > MAX_RETRY_MS) {
+    cannotTell(`--retry-ms must be a whole number of milliseconds between 0 and ${MAX_RETRY_MS}. ${USAGE}`);
+  }
   return opts;
 }
 
@@ -55,14 +58,87 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const MAX_PAGES = 20;
 
+/** Split an RFC 8288 Link header on commas outside `<...>` URI references and `"..."` quotes. */
+function splitLinkHeader(header) {
+  const parts = [];
+  let start = 0;
+  let inAngles = false;
+  let inQuotes = false;
+  for (let i = 0; i < header.length; i++) {
+    const ch = header[i];
+    if (inAngles) {
+      if (ch === '>') inAngles = false;
+    } else if (inQuotes) {
+      if (ch === '\\') i++;
+      else if (ch === '"') inQuotes = false;
+    } else if (ch === '<') {
+      inAngles = true;
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      parts.push(header.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(header.slice(start));
+  return parts;
+}
+
+/** True when the first `rel` parameter contains `next` as a whitespace-separated token. */
+function hasRelNext(params) {
+  let i = 0;
+  while (i < params.length) {
+    while (i < params.length && /[\s;]/.test(params[i])) i++;
+    if (i >= params.length) break;
+    const eq = params.indexOf('=', i);
+    const semi = params.indexOf(';', i);
+    if (semi !== -1 && (eq === -1 || semi < eq)) {
+      i = semi + 1;
+      continue;
+    }
+    if (eq === -1) break;
+    const name = params.slice(i, eq).trim().toLowerCase();
+    i = eq + 1;
+    while (i < params.length && /\s/.test(params[i])) i++;
+    let value = '';
+    if (params[i] === '"') {
+      i++;
+      let closed = false;
+      while (i < params.length) {
+        if (params[i] === '\\' && i + 1 < params.length) {
+          value += params[++i];
+        } else if (params[i] === '"') {
+          closed = true;
+          i++;
+          break;
+        } else {
+          value += params[i];
+        }
+        i++;
+      }
+      if (!closed) return false;
+      while (i < params.length && /\s/.test(params[i])) i++;
+      if (i < params.length && params[i] !== ';') return false;
+    } else {
+      const end = params.indexOf(';', i);
+      value = (end === -1 ? params.slice(i) : params.slice(i, end)).trim();
+      i = end === -1 ? params.length : end;
+    }
+    if (name === 'rel') {
+      return value.toLowerCase().split(/\s+/).filter(Boolean).includes('next');
+    }
+  }
+  return false;
+}
+
 function nextLink(header, currentUrl, initialUrl) {
   if (!header) return null;
   const init = new URL(initialUrl);
-  for (const part of header.split(',')) {
+  for (const part of splitLinkHeader(header)) {
     const m = /^\s*<([^>]+)>\s*;/.exec(part);
     if (!m) continue;
     const params = part.slice(m[0].length);
-    if (!/(?:^|;)\s*rel\s*=\s*(?:"next"|next)(?:\s*;|\s*$)/i.test(params)) continue;
+    if (!hasRelNext(params)) continue;
     let next;
     try {
       next = new URL(m[1], currentUrl);
