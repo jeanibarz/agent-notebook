@@ -853,8 +853,7 @@ findings, a 1-based `line`. `--json` emits `{schemaVersion, shelves, findings:[{
 `--exit-code` exits `3` when any finding exists, otherwise the exit is `0` — including for a
 nonexistent or shelf-less directory, whose human line says so explicitly ("0 shelves checked
 (the notebooks directory does not exist | holds no shelf)"). The summary pluralizes ("1 shelf").
-The detectors are the ones the guards use (conflict markers, control characters, the temp
-predicate), so definitions cannot drift.
+The detectors are the ones the guards use (conflict markers, control characters, `assertSafeShelf`'s rejection reason for `invalid-name`, the regular-file-only temp predicate), so definitions cannot drift. `doctor` SHALL also report a dangling-symlink notebooks directory as `unreadable`, decode shelf files with fatal UTF-8 (reporting invalid bytes as `unreadable`), and flag an over-`maxChars()` `# desc:` line as `lesson-too-long` (issue #659).
 *Proven by:* `cli.test.ts` → `describe('nb doctor (issue #338)')`.
 
 <a id="fr-config-001"></a>
@@ -2262,9 +2261,9 @@ project SHALL finish a move whose process is dead or whose lock is stale (one st
 reported, nothing changed), while `nb place own` refuses until then. Staging and renamed-away folders
 SHALL be touched only when they are real folders of the user, never through a link.
 it SHALL refuse (nothing changed), deciding it once both locks are held and before anything moves,
-when a shelf name is already in the shared notebook as a different file (the same file, left by a run
+when a shelf name is already in the shared notebook as a different file (compared ignoring letter case; the same file, left by a run
 that stopped between link and unlink, counts as moved), when two shelves of the folder would arrive
-under one name (letter case ignored), or the folder holds anything else (`.git`, `.nb.json`, a subfolder). Run where no own notebook is in use, or once the folder is already gone
+under one name (letter case ignored), when a valid shelf's `@<project>` destination fails `isValidShelfName` (e.g. over 128 chars), or the folder holds anything else (`.git`, `.nb.json`, a subfolder). `placeOwn`/`linkAll` SHALL likewise refuse destination names differing only by letter case from a different file already there. If `nb place shared` finishes an earlier unfinished `.old-*` move and then stops on a blocker in the project folder, its error message SHALL report what was moved/removed instead of saying `"Nothing changed."` (issue #659). Run where no own notebook is in use, or once the folder is already gone
 when the locks are held, it SHALL say so and exit `0`. Both commands SHALL check, before they unlink
 anything, that their locks still carry their owner token; if a stalled run's lock was taken over, every
 source stays where it is, reported, and a re-run finishes the move. `default` SHALL be refused as a project name for `nb place own`
@@ -2734,7 +2733,7 @@ published and reviewed; `docs/releasing.md` says what a compromised step could s
 <a id="fr-setup-001"></a>
 **FR-SETUP-001 (Should).** `nb brief --welcome` SHALL print a set-up note only for a person who is not set up yet, decided by the pure function
 `setupDue` (`src/layout.ts`), which reads its conditions in this order and stops at the first that fails: (1) `--welcome` is given;
-(2) `NB_DIR` and `NB_PROJECT_SLUG` are unset or blank; (3) `~/.agent-notebook/projects/` is missing or holds no entry whose name does not start with a dot;
+(2) `NB_DIR` is unset or blank, and `NB_PROJECT_SLUG` is unset or empty (`''`, matching [FR-PROJECT-001](#fr-project-001); a whitespace-only slug counts as set, issue #659), and `.layout` does not already hold a recorded choice (`state === 'chosen'`, issue #659); (3) `~/.agent-notebook/projects/` is missing or holds no entry whose name does not start with a dot;
 (4) `~/.agent-notebook/messages/` is missing; (5) the notebook folder holds no `*.md` file (not a dot-file), no `.git` and no `.nb.json`;
 (6) `.first-start` is absent, or is `pending` and expired ([FR-SETUP-002](#fr-setup-002)); (7) the per-repository switch is on, the place is not
 `unknown`, the cleaned session id has at least 8 characters, and the whole note fits `--max-chars`; (8) the claim succeeds. Nothing is claimed
@@ -2746,7 +2745,8 @@ nobody with notes already kept. Note A or A' is printed for the first start; not
 |---|---|
 | a person who is new, in a project named from the git remote | A, once |
 | a person who is new, in a folder with no such name | A', once |
-| `NB_DIR` or `NB_PROJECT_SLUG` set (also blank counts as unset) | never |
+| `NB_DIR` set (blank counts as unset), or `NB_PROJECT_SLUG` set (empty `''` counts as unset; whitespace-only counts as set) | never |
+| `.layout` already holds a chosen setting (`shared`, `own` or `ask`) | never (Note B still runs when `ask`) |
 | a shelf, a `.git` folder or a `.nb.json` in the notebook; a messages folder; any entry in `projects/` | never |
 | the switch off, an unknown place, a session id under 8 characters, a note over `--max-chars` | not now, and nothing is claimed |
 | `.first-start` that is `done`, a fresh `pending`, or unreadable (a link, a folder, a FIFO, over 128 bytes, a NUL, garbage) | never |
