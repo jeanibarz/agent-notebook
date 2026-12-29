@@ -1242,3 +1242,93 @@ exec "${realStat}" "$@"
     }
   });
 });
+
+describe('nb-backup.sh lock staleness exceeds worst-case git op timeouts (issue #680)', () => {
+  test('a 35s-old live backup lock is NOT stolen by concurrent nb-git-wrapper (no cross-commit bundling)', () => {
+    const wrapper = join(root, 'examples', 'nb-git-wrapper.mjs');
+    const bin = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-680-'));
+    const wrapperRan = join(bin, 'wrapper-ran');
+    try {
+      const realGit = execFileSync('bash', ['-c', 'command -v git'], { encoding: 'utf-8' }).trim();
+      writeFileSync(
+        join(bin, 'git'),
+        `#!/bin/sh
+if [ "$1" = "add" ] && [ "$2" = "-A" ] && [ -f "$PWD/.nb-git.lock/owner" ]; then
+  node -e "const fs=require('node:fs'),t=new Date(Date.now()-35000);fs.utimesSync(process.argv[1],t,t);" "$PWD/.nb-git.lock/owner"
+fi
+if [ "$1" = "commit" ] && [ ! -e "${wrapperRan}" ]; then
+  : > "${wrapperRan}"
+  # Launch wrapper concurrently while backup still holds the 35s-old lock; wait
+  # until concurrent.md lands (CLI finished, wrapper now spinning on .nb-git.lock)
+  # plus a brief beat so stale-steal would fire if GIT_LOCK_STALE_MS were 30s.
+  (PATH="${process.env.PATH ?? ''}" NB_DIR="$PWD" node "${wrapper}" add concurrent "during backup" >/dev/null 2>&1) &
+  echo $! > "${bin}/wrapper.pid"
+  i=0; while [ ! -e "$PWD/concurrent.md" ] && [ "$i" -lt 100 ]; do sleep 0.02; i=$((i + 1)); done
+  sleep 0.2
+fi
+exec "${realGit}" "$@"
+`,
+        { mode: 0o755 },
+      );
+      writeFileSync(join(dir, 's.md'), '+1\tbackup lesson\n');
+      const env: NodeJS.ProcessEnv = { ...process.env, NB_DIR: dir, PATH: `${bin}:${process.env.PATH ?? ''}` };
+      delete env.XDG_RUNTIME_DIR;
+      const r = spawnSync('bash', [script], { env, encoding: 'utf-8', timeout: 30_000 });
+      expect(r.status).toBe(0);
+      expect(existsSync(wrapperRan)).toBe(true);
+      // Wait for the concurrent wrapper process to acquire the released lock and exit cleanly.
+      const wpid = readFileSync(join(bin, 'wrapper.pid'), 'utf-8').trim();
+      if (wpid) {
+        for (let i = 0; i < 200; i++) {
+          try {
+            process.kill(Number(wpid), 0);
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+          } catch {
+            break;
+          }
+        }
+      }
+      const backupSha = execFileSync('git', ['-C', dir, 'log', '--format=%H', '--grep', '^nb-backup ', '-1'], { encoding: 'utf-8' }).trim();
+      expect(backupSha).not.toBe('');
+      const backupFiles = execFileSync('git', ['-C', dir, 'show', '--name-only', '--format=', backupSha], { encoding: 'utf-8' })
+        .trim()
+        .split('\n')
+        .sort();
+      expect(backupFiles).toEqual(['.gitignore', 's.md']);
+      const concSha = execFileSync('git', ['-C', dir, 'log', '--format=%H', '--grep', '^nb add concurrent$', '-1'], { encoding: 'utf-8' }).trim();
+      expect(concSha).not.toBe('');
+      const concFiles = execFileSync('git', ['-C', dir, 'show', '--name-only', '--format=', concSha], { encoding: 'utf-8' })
+        .trim()
+        .split('\n');
+      expect(concFiles).toEqual(['concurrent.md']);
+    } finally {
+      rmSync(bin, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(!hasTimeout)('timeout (exit 124) during in_progress_reason aborts safely and releases lock', () => {
+    const bin = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-inp-'));
+    try {
+      const realTimeout = execFileSync('bash', ['-c', 'command -v timeout'], { encoding: 'utf-8' }).trim();
+      writeFileSync(
+        join(bin, 'timeout'),
+        `#!/bin/sh
+case "$*" in
+  *"ls-files -u"*) exit 124 ;;
+esac
+exec "${realTimeout}" "$@"
+`,
+        { mode: 0o755 },
+      );
+      writeFileSync(join(dir, 's.md'), '+1\tlesson\n');
+      const env: NodeJS.ProcessEnv = { ...process.env, NB_DIR: dir, PATH: `${bin}:${process.env.PATH ?? ''}` };
+      delete env.XDG_RUNTIME_DIR;
+      const r = spawnSync('bash', [script], { env, encoding: 'utf-8' });
+      expect(r.status).toBe(1);
+      expect(readFileSync(join(dir, '.nb-backup.log'), 'utf-8')).toContain('IN-PROGRESS CHECK TIMED OUT');
+      expect(existsSync(join(dir, '.nb-git.lock'))).toBe(false);
+    } finally {
+      rmSync(bin, { recursive: true, force: true });
+    }
+  });
+});

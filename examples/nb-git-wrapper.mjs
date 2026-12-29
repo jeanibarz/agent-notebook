@@ -202,11 +202,11 @@ function ensureGitignore(dir) {
 // serialization (fail-open — the lesson is already safe, written before the lock).
 const GIT_LOCK_WAIT_MS = 12_000;
 // Reclaim a lock this old: its holder has crashed. Set safely ABOVE the git-only
-// critical section this lock guards — at most a few `git` calls, each capped at
-// 5s by autoCommit's timeout, so ~20s worst case — so a live holder is never
-// stolen. (The CLI write and its nested `.nb.lock` wait are OUTSIDE this lock, so
-// they can't stretch the section, whatever NB_STALE_LOCK_MS is set to.)
-const GIT_LOCK_STALE_MS = 30_000;
+// critical section this lock guards (worst-case sum of timed git calls in both
+// this wrapper and nb-backup.sh, issue #680) so a live holder is never stolen.
+// (The CLI write and its nested `.nb.lock` wait are OUTSIDE this lock, so they
+// can't stretch the section, whatever NB_STALE_LOCK_MS is set to.)
+const GIT_LOCK_STALE_MS = 95_000;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -556,7 +556,8 @@ function isGitInProgress(dir, env) {
     let gpath = '';
     try {
       gpath = read(['rev-parse', '--git-path', gp]);
-    } catch {
+    } catch (e) {
+      if (e && e.code === 'ETIMEDOUT') throw e;
       continue;
     }
     if (gpath !== '' && existsSync(resolve(dir, gpath))) return true;

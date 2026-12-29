@@ -45,7 +45,7 @@
 #   The straggler `git add`/`git commit` runs under $NB_DIR/.nb-git.lock — the
 #   same mkdir-dir lock nb-git-wrapper.mjs (withGitLock) takes around its commit
 #   — so a backup commit can't collide with a live wrapper commit on
-#   .git/index.lock. Waits up to 12 s; reclaims a lock older than 30 s (crashed
+#   .git/index.lock. Waits up to 12 s; reclaims a lock older than 95 s (crashed
 #   holder), mirroring the wrapper. If the lock stays held, the commit is skipped
 #   this run (stragglers are picked up next run); the push still happens.
 # LOCK
@@ -188,16 +188,18 @@ cd "$NB_DIR" || { log "cd failed: $NB_DIR"; exit 1; }
 # add/commit never runs concurrently with a wrapper commit — the two otherwise
 # share one repo but only each other's private locks, and could collide on
 # .git/index.lock (issue #305). Constants and stale-reclaim mirror withGitLock in
-# nb-git-wrapper.mjs: wait ~12 s; a lock older than 30 s is a crashed holder's.
+# nb-git-wrapper.mjs: wait ~12 s; a lock older than 95 s is a crashed holder's
+# (strictly above the worst-case sum of all timed git calls inside the lock).
 GIT_LOCK="${NB_DIR}/.nb-git.lock"
 GIT_LOCK_WAIT_S="${NB_BACKUP_GIT_LOCK_WAIT:-12}"
 case "$GIT_LOCK_WAIT_S" in ''|*[!0-9]*) GIT_LOCK_WAIT_S=12 ;; esac
-GIT_LOCK_STALE_S=30
+GIT_LOCK_STALE_S=95
 GIT_LOCK_HELD=0
 GIT_LOCK_OWNER=""
 GIT_LOCK_FAIL=""       # why acquire_git_lock gave up: "busy" | "unwritable"
 GIT_LOCK_ELAPSED=0     # seconds actually spent waiting, for the "busy" message
-GIT_OP_TIMEOUT=20      # per-op timeout (< GIT_LOCK_STALE_S) for git add/diff/commit
+GIT_OP_TIMEOUT=15      # per-op timeout for git add/diff/commit (3×15s = 45s)
+GIT_META_TIMEOUT=5     # per-op timeout for metadata git reads (ls-files/rev-parse/config/reset)
 
 HAS_TIMEOUT=0
 if command -v timeout >/dev/null 2>&1 && timeout 1 true >/dev/null 2>&1; then
@@ -207,6 +209,14 @@ fi
 run_git_timed() {
     if [ "$HAS_TIMEOUT" -eq 1 ]; then
         timeout "$GIT_OP_TIMEOUT" git "$@"
+    else
+        git "$@"
+    fi
+}
+
+run_git_meta() {
+    if [ "$HAS_TIMEOUT" -eq 1 ]; then
+        timeout "$GIT_META_TIMEOUT" git "$@"
     else
         git "$@"
     fi
@@ -479,13 +489,22 @@ acquire_git_lock() {
 # commit would conclude the merge, and the push would publish conflict
 # markers to every other clone (issue #399). Leave everything for a human.
 in_progress_reason() {
-    if [ -n "$(git ls-files -u 2>/dev/null)" ]; then
+    local unmerged="" lsrc=0 gp gpath="" grc=0
+    unmerged="$(run_git_meta ls-files -u 2>/dev/null)" || lsrc=$?
+    if [ "$lsrc" -eq 124 ]; then
+        return 2
+    fi
+    if [ -n "$unmerged" ]; then
         printf '%s\n' "unmerged paths"
         return 0
     fi
-    local gp gpath
     for gp in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
-        gpath="$(git rev-parse --git-path "$gp" 2>/dev/null)" || continue
+        grc=0
+        gpath="$(run_git_meta rev-parse --git-path "$gp" 2>/dev/null)" || grc=$?
+        if [ "$grc" -eq 124 ]; then
+            return 2
+        fi
+        [ "$grc" -eq 0 ] || continue
         if [ -n "$gpath" ] && [ -e "$gpath" ]; then
             printf '%s\n' "$gp present"
             return 0
@@ -495,8 +514,13 @@ in_progress_reason() {
 }
 
 # Check before locking too, so a busy/unwritable lock cannot fall through to push.
-if INPROGRESS="$(in_progress_reason)"; then
+INP_RC=0
+INPROGRESS="$(in_progress_reason)" || INP_RC=$?
+if [ "$INP_RC" -eq 0 ]; then
     log "MERGE IN PROGRESS (${INPROGRESS}) — resolve it, then rerun; commit and push skipped"
+    exit 1
+elif [ "$INP_RC" -eq 2 ]; then
+    log "IN-PROGRESS CHECK TIMED OUT after ${GIT_META_TIMEOUT}s — commit and push skipped"
     exit 1
 fi
 
@@ -505,8 +529,14 @@ fi
 #    locked ensureGitignore (issue #624), and so `git add -A` can't sweep the
 #    backup log back into history (issue #274).
 if acquire_git_lock; then
-    if INPROGRESS="$(in_progress_reason)"; then
+    INP_RC=0
+    INPROGRESS="$(in_progress_reason)" || INP_RC=$?
+    if [ "$INP_RC" -eq 0 ]; then
         log "MERGE IN PROGRESS (${INPROGRESS}) — resolve it, then rerun; commit and push skipped"
+        release_git_lock
+        exit 1
+    elif [ "$INP_RC" -eq 2 ]; then
+        log "IN-PROGRESS CHECK TIMED OUT after ${GIT_META_TIMEOUT}s — commit and push skipped"
         release_git_lock
         exit 1
     fi
@@ -541,7 +571,7 @@ if acquire_git_lock; then
             log "COMMIT TIMED OUT after ${GIT_OP_TIMEOUT}s — push skipped"
             release_git_lock
             exit 1
-        elif [ -z "$(git config user.email 2>/dev/null)" ] || [ -z "$(git config user.name 2>/dev/null)" ]; then
+        elif [ -z "$(run_git_meta config user.email 2>/dev/null)" ] || [ -z "$(run_git_meta config user.name 2>/dev/null)" ]; then
             # The quick-start versioning setup is `git init` only
             # (docs/harness-setup.md#git-versioning) and never sets a commit
             # identity. On a host with no global user.email/user.name — common in
