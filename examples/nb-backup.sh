@@ -138,8 +138,6 @@ fi
 
 cd "$NB_DIR" || { log "cd failed: $NB_DIR"; exit 1; }
 
-BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)"
-
 # Take the git-wrapper's `.nb-git.lock` (an atomic mkdir-dir lock) so our
 # add/commit never runs concurrently with a wrapper commit — the two otherwise
 # share one repo but only each other's private locks, and could collide on
@@ -493,6 +491,13 @@ fi
 if [ -z "$(git remote 2>/dev/null)" ]; then
     log "no git remote configured — commits retained locally, nothing pushed"
     exit 0
+fi
+# Resolve BRANCH after Step 1 commits using symbolic-ref so an unborn branch
+# (fresh git init) yields its real branch name instead of $'HEAD\nmain' (#650).
+if BRANCH="$(git symbolic-ref --quiet --short HEAD 2>/dev/null)" && [ -n "$BRANCH" ]; then
+    :
+else
+    BRANCH="HEAD"
 fi
 if [ "$BRANCH" = "HEAD" ]; then
     log "DETACHED HEAD — refusing to push HEAD; check out a branch and rerun"
