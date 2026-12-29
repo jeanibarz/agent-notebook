@@ -2500,7 +2500,7 @@ describe('lock ownership (issue #331)', () => {
       throw Object.assign(new Error('ENOSPC: injected'), { code: 'ENOSPC' });
     };
     const hNull = await acquireLock(dir);
-    expect(hNull.token).toBeNull();
+    expect((hNull as { token?: string | null }).token).toBeNull();
     rmSync(lock(), { recursive: true, force: true });
     symlinkSync(victim, lock(), 'dir');
     releaseLock(hNull);
@@ -2511,7 +2511,7 @@ describe('lock ownership (issue #331)', () => {
 
     // token !== null: releaseOwned must not mkdir/rmdir victim/reap or mutate victim mtime.
     const hTok = await acquireLock(dir);
-    expect(hTok.token).not.toBeNull();
+    expect((hTok as { token?: string | null }).token).not.toBeNull();
     rmSync(lock(), { recursive: true, force: true });
     symlinkSync(victim, lock(), 'dir');
     const beforeMtime = lstatSync(victim).mtimeMs;
