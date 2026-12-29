@@ -322,12 +322,49 @@ function bashCompletion(commands: string, shelfCase: string): string {
 # never hang or error your shell: \`nb list\` is a local, offline, read-only call,
 # its stderr is discarded, and any failure degrades quietly to no suggestions.
 _nb_complete() {
-  local cur cword
+  local IFS=$' \\t\\n'
+  local cur raw_cur trim cword orig_cword i w prev_was_at
+  local -a words=()
   # Reset first: a path that offers nothing (e.g. a free-text operand) must clear
   # the reply, never leak stale candidates from the previous completion.
   COMPREPLY=()
-  cur="\${COMP_WORDS[COMP_CWORD]}"
-  cword=$COMP_CWORD
+  orig_cword=$COMP_CWORD
+  raw_cur="\${COMP_WORDS[orig_cword]-}"
+
+  # Reconstruct logical words split on \`@\` when COMP_WORDBREAKS contains \`@\`,
+  # so \`shelf@project\` stays a single word at the right operand index.
+  if [[ "\${COMP_WORDBREAKS:-@}" == *@* ]]; then
+    cword=-1
+    prev_was_at=0
+    i=0
+    while [ "$i" -lt "\${#COMP_WORDS[@]}" ]; do
+      w="\${COMP_WORDS[i]}"
+      if [ "$w" = "@" ] && [ "\${#words[@]}" -gt 2 ]; then
+        words[\${#words[@]}-1]="\${words[\${#words[@]}-1]}@"
+        prev_was_at=1
+      elif [ "$prev_was_at" -eq 1 ]; then
+        words[\${#words[@]}-1]="\${words[\${#words[@]}-1]}$w"
+        prev_was_at=0
+      else
+        words+=( "$w" )
+        [ "$w" = "@" ] && [ "\${#words[@]}" -eq 3 ] && prev_was_at=1
+      fi
+      if [ "$i" -eq "$orig_cword" ]; then
+        cword=$(( \${#words[@]} - 1 ))
+      fi
+      i=$(( i + 1 ))
+    done
+    [ "$cword" -ge 0 ] || cword=\${#words[@]}
+  else
+    words=( "\${COMP_WORDS[@]}" )
+    cword=$orig_cword
+  fi
+
+  cur="\${words[cword]-}"
+  trim=""
+  if [ "$cur" != "$raw_cur" ] && [[ "$cur" == *"$raw_cur" ]]; then
+    trim="\${cur%"$raw_cur"}"
+  fi
 
   # Position 1: the subcommand itself.
   if [ "$cword" -eq 1 ]; then
@@ -336,7 +373,7 @@ _nb_complete() {
   fi
 
   # Later positions: offer shelf names only where an operand is a shelf.
-  local cmd="\${COMP_WORDS[1]}"
+  local cmd="\${words[1]-}"
   case "$cmd" in
     ${shelfCase})
       [ "$cword" -eq 2 ] || return 0 ;;
@@ -346,7 +383,7 @@ _nb_complete() {
       # \`nb place own|shared|default\`, then the choices of \`nb place default\`.
       if [ "$cword" -eq 2 ]; then
         COMPREPLY=( $(compgen -W "own shared default" -- "$cur") )
-      elif [ "$cword" -eq 3 ] && [ "\${COMP_WORDS[2]}" = default ]; then
+      elif [ "$cword" -eq 3 ] && [ "\${words[2]-}" = default ]; then
         COMPREPLY=( $(compgen -W "shared own ask" -- "$cur") )
       fi
       return 0 ;;
@@ -363,6 +400,14 @@ _nb_complete() {
   local shelves
   shelves="$(NB_ENABLED=1 nb list --limit ${COMPLETION_LIST_LIMIT} 2>/dev/null | awk '/^[[:space:]]/ {print $1}')" || return 0
   COMPREPLY=( $(compgen -W "$shelves" -- "$cur") )
+  if [ -n "$trim" ] && [ "\${#COMPREPLY[@]}" -gt 0 ]; then
+    local -a trimmed=()
+    local cand
+    for cand in "\${COMPREPLY[@]}"; do
+      trimmed+=( "\${cand#"$trim"}" )
+    done
+    COMPREPLY=( "\${trimmed[@]}" )
+  fi
   return 0
 }
 complete -F _nb_complete nb

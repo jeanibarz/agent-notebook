@@ -22,7 +22,7 @@
 // a Stop hook that exits 2 blocks the stop and feeds its stderr to the model.
 // Node only, no shell, so it runs the same on Linux, macOS and Windows.
 import { spawnSync } from 'node:child_process';
-import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -115,7 +115,12 @@ function main() {
   // The tool's name for the label. An explicit valid `--harness` wins. Without one,
   // Claude Code is recognised by its own session id in the environment equalling the
   // payload's (the raw values, before the cleaning above); any other tool gets `hook`.
-  const flag = (name) => (extra.includes(name) ? extra[extra.indexOf(name) + 1] : undefined);
+  const flag = (name) => {
+    const i = extra.indexOf(name);
+    if (i === -1) return undefined;
+    const v = extra[i + 1];
+    return typeof v === 'string' && v !== '' && !v.startsWith('-') ? v : undefined;
+  };
   const named = flag('--harness');
   const harness = typeof named === 'string' && /^[a-z0-9][a-z0-9-]{0,23}$/.test(named) ? named : null;
   const sid = process.env.CLAUDE_CODE_SESSION_ID;
@@ -140,7 +145,7 @@ function main() {
 
   const resolved = resolveNbCommand({ here: HERE });
   const nb = resolved.cmd;
-  const r = nb ? spawnSync(nb[0], [...nb.slice(1), ...args], { cwd: projectDir, env, encoding: 'utf-8', timeout: 15000, input: '' }) : null;
+  const r = nb ? spawnSync(nb[0], [...nb.slice(1), ...args], { cwd: projectDir, env, encoding: 'utf-8', timeout: 15000, maxBuffer: 16 * 1024 * 1024, input: '' }) : null;
   // `nb`'s own warnings (a bad NB_RETRO_EXTRA_PROMPT, a skipped shelf) go to the hook log.
   if (r && r.stderr) process.stderr.write(r.stderr);
   let text = r && !r.error && r.status === 0 ? r.stdout : '';
@@ -151,7 +156,9 @@ function main() {
         ? `nb could not run (${r.error.code ?? r.error.message})`
         : r.status === 2
           ? `this nb is older than the hooks (it has no "${args[0]}" command)`
-          : `nb exited ${r.status}`;
+          : r.signal
+            ? `nb killed by ${r.signal}`
+            : `nb exited ${r.status}`;
     process.stderr.write(`nb-claude-hook: ${why}\n`);
     // A start hook says so to the model, which can tell the user; a Stop hook stays quiet.
     const off = /^(0|false|no|off)$/i.test((process.env.NB_ENABLED ?? '').trim());
@@ -177,6 +184,15 @@ function main() {
 function defaultIsFile(file) {
   try {
     return statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function defaultIsExecutable(file) {
+  try {
+    accessSync(file, fsConstants.X_OK);
+    return true;
   } catch {
     return false;
   }
@@ -233,7 +249,6 @@ function readStdinBounded(maxBytes = 1024 * 1024, read = readSync, fd = 0) {
         break;
       }
       if (n === 0) break;
-      eagainRetries = 0;
       total += n;
       if (total > maxBytes) {
         truncated = true;
@@ -262,6 +277,7 @@ function resolveNbCommand({
   cwd = process.cwd(),
   execPath = process.execPath,
   isFile = defaultIsFile,
+  isExecutable = defaultIsExecutable,
   readJson = defaultReadJson,
 } = {}) {
   const isWin = platform === 'win32';
@@ -298,7 +314,8 @@ function resolveNbCommand({
 
   const bin = (env.NB_BIN ?? '').trim();
   if (bin !== '') {
-    if (/[\\/]/.test(bin)) {
+    const hasPathSep = isWin ? /[\\/]|^[A-Za-z]:/.test(bin) : bin.includes('/');
+    if (hasPathSep) {
       const full = p.resolve(cwd, bin);
       if (isWin && isCmdShim(full)) {
         if (!isFile(full)) return { cmd: null, error: 'nb could not run (ENOENT)' };
@@ -307,7 +324,15 @@ function resolveNbCommand({
       }
       return { cmd: asCommand(full), error: null };
     }
-    if (!isWin) return { cmd: asCommand(bin), error: null };
+    if (!isWin) {
+      // Bare NB_BIN on POSIX: search only absolute PATH entries with X_OK, never a relative dir.
+      for (const d of pathDirs) {
+        const candidate = p.join(d, bin);
+        if (!isFile(candidate) || !isExecutable(candidate)) continue;
+        return { cmd: asCommand(candidate), error: null };
+      }
+      return { cmd: null, error: null };
+    }
     // Bare NB_BIN on Windows: search only absolute PATH entries, never a shell or relative dir.
     const names = isCmdShim(bin) || /\.(exe|com|[cm]?js)$/i.test(bin) ? [bin] : [`${bin}.exe`, `${bin}.cmd`, `${bin}.bat`];
     let unmapped = null;
@@ -345,6 +370,7 @@ function resolveNbCommand({
     for (const name of names) {
       const candidate = p.join(d, name);
       if (!isFile(candidate)) continue;
+      if (!isWin && !isExecutable(candidate)) continue;
       if (isWin && isCmdShim(candidate)) {
         const cliJs = resolveWinCmdShim(candidate);
         if (cliJs) return { cmd: [execPath, cliJs], error: null };

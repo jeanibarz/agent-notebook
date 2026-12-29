@@ -521,6 +521,19 @@ describe('bounded stdin reader and Windows .cmd/.bat shim resolution (#629)', ()
     expect(stuck.truncated).toBe(false);
     expect(stuck.text).toBe('');
     expect(stuck.readErr?.code).toBe('EAGAIN');
+
+    // Alternating 1-byte reads and EAGAIN must still exhaust the total retry budget (no slow-drip bypass).
+    let dripStep = 0;
+    const drip = readStdinBounded(1024, (_fd, buf) => {
+      if (dripStep++ % 2 === 0) {
+        buf[0] = 0x61;
+        return 1;
+      }
+      throw Object.assign(new Error('try again'), { code: 'EAGAIN' });
+    });
+    expect(drip.truncated).toBe(false);
+    expect(drip.readErr?.code).toBe('EAGAIN');
+    expect(dripStep).toBeLessThanOrEqual(205);
   });
 
   function makeResolver() {
@@ -532,15 +545,18 @@ describe('bounded stdin reader and Windows .cmd/.bat shim resolution (#629)', ()
       cwd: string;
       execPath: string;
       isFile: (p: string) => boolean;
+      isExecutable: (p: string) => boolean;
       readJson: (p: string) => unknown;
     }) => { cmd: string[] | null; error: string | null };
   }
 
-  function fakeFs(files: Record<string, string>) {
+  function fakeFs(files: Record<string, string>, nonExec: string[] = []) {
     const norm = (p: string) => p.toLowerCase();
     const map = new Map(Object.entries(files).map(([k, v]) => [norm(k), v]));
+    const blocked = new Set(nonExec.map(norm));
     return {
       isFile: (p: string) => map.has(norm(p)),
+      isExecutable: (p: string) => map.has(norm(p)) && !blocked.has(norm(p)),
       readJson: (p: string) => {
         const v = map.get(norm(p));
         if (v === undefined) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
@@ -650,14 +666,158 @@ describe('bounded stdin reader and Windows .cmd/.bat shim resolution (#629)', ()
       error: null,
     });
 
-    const posixFs = fakeFs({ '/usr/local/bin/nb': '' });
+    const posixFs = fakeFs({ '/usr/local/bin/nb': '', '/usr/local/bin/mynb': '' });
     expect(resolveNb({ platform: 'linux', env: { PATH: '/usr/local/bin' }, here: '/copied', cwd: '/proj', execPath: '/usr/bin/node', ...posixFs })).toEqual({
       cmd: ['/usr/local/bin/nb'],
       error: null,
     });
     expect(resolveNb({ platform: 'linux', env: { NB_BIN: 'mynb', PATH: '/usr/local/bin' }, here: '/copied', cwd: '/proj', execPath: '/usr/bin/node', ...posixFs })).toEqual({
-      cmd: ['mynb'],
+      cmd: ['/usr/local/bin/mynb'],
       error: null,
     });
+    // Missing bare NB_BIN on POSIX never returns a raw name for exec/cwd lookup.
+    expect(resolveNb({ platform: 'linux', env: { NB_BIN: 'missing', PATH: '/usr/local/bin' }, here: '/copied', cwd: '/proj', execPath: '/usr/bin/node', ...posixFs })).toEqual({
+      cmd: null,
+      error: null,
+    });
+    // Relative/empty PATH entries and bare *.js names are never resolved from cwd on POSIX.
+    const jsFs = fakeFs({ '/proj/mynb.js': '', '/usr/local/bin/mynb.js': '' });
+    expect(resolveNb({ platform: 'linux', env: { NB_BIN: 'mynb.js', PATH: ':/usr/bin:/bin' }, here: '/copied', cwd: '/proj', execPath: '/usr/bin/node', ...jsFs })).toEqual({
+      cmd: null,
+      error: null,
+    });
+    expect(resolveNb({ platform: 'linux', env: { NB_BIN: 'mynb.js', PATH: '/usr/local/bin' }, here: '/copied', cwd: '/proj', execPath: '/usr/bin/node', ...jsFs })).toEqual({
+      cmd: ['/usr/bin/node', '/usr/local/bin/mynb.js'],
+      error: null,
+    });
+    // Non-executable nb/NB_BIN earlier on POSIX PATH does not shadow an executable entry later.
+    const shadowFs = fakeFs({ '/d1/nb': '', '/d2/nb': '', '/d1/mynb': '', '/d2/mynb': '' }, ['/d1/nb', '/d1/mynb']);
+    expect(resolveNb({ platform: 'linux', env: { PATH: '/d1:/d2' }, here: '/copied', cwd: '/proj', execPath: '/usr/bin/node', ...shadowFs })).toEqual({
+      cmd: ['/d2/nb'],
+      error: null,
+    });
+    expect(resolveNb({ platform: 'linux', env: { NB_BIN: 'mynb', PATH: '/d1:/d2' }, here: '/copied', cwd: '/proj', execPath: '/usr/bin/node', ...shadowFs })).toEqual({
+      cmd: ['/d2/mynb'],
+      error: null,
+    });
+    // Windows drive-relative NB_BIN is resolved as a path, not concatenated onto a PATH dir.
+    const driveRel = fakeFs({
+      'C:\\npm\\nb.cmd': '',
+      'C:\\npm\\node_modules\\agent-notebook\\package.json': PKG_OK,
+      'C:\\npm\\node_modules\\agent-notebook\\dist\\cli.js': '',
+    });
+    expect(resolveNb({ platform: 'win32', env: { NB_BIN: 'C:nb.cmd', PATH: 'C:\\npm' }, here: 'C:\\copied', cwd: 'C:\\npm', execPath: NODE, ...driveRel })).toEqual({
+      cmd: [NODE, 'C:\\npm\\node_modules\\agent-notebook\\dist\\cli.js'],
+      error: null,
+    });
+  });
+
+  testSh('end-to-end #662 regressions: bare NB_BIN, non-exec shadow, flags, signal, noisy stderr, trampolines', () => {
+    shelf('build', 1);
+    const proj = join(tmp, 'proj662');
+    const copy = join(tmp, 'hooks662');
+    const d1 = join(tmp, 'd1');
+    const d2 = join(tmp, 'd2');
+    mkdirSync(proj);
+    mkdirSync(copy);
+    mkdirSync(d1);
+    mkdirSync(d2);
+    copyFileSync(ADAPTER, join(copy, 'nb-claude-hook.mjs'));
+
+    // Bare NB_BIN=mynb and mynb.js never execute from cwd with relative/empty PATH.
+    const planted = join(proj, 'mynb');
+    const plantedJs = join(proj, 'mynb.js');
+    writeFileSync(planted, '#!/bin/sh\necho PLANTED\n', { mode: 0o755 });
+    writeFileSync(plantedJs, 'console.log("PLANTED_JS");\n', { mode: 0o755 });
+    for (const [nbBinVal, pathVal] of [['mynb', ':/usr/bin:/bin'], ['mynb.js', '/usr/bin:/bin']] as const) {
+      const r = done(spawnSync(process.execPath, [join(copy, 'nb-claude-hook.mjs'), 'session-start'], {
+        cwd: proj,
+        env: childEnv({ NB_BIN: nbBinVal, PATH: pathVal, CLAUDE_PROJECT_DIR: proj }),
+        input: '{}',
+        encoding: 'utf-8',
+      }));
+      expect(r.out).not.toContain('PLANTED');
+      expect(r.out).toContain('nb was not found');
+    }
+
+    // Non-executable nb earlier on PATH does not shadow executable nb later.
+    writeFileSync(join(d1, 'nb'), '#!/bin/sh\necho BAD\n', { mode: 0o644 });
+    writeFileSync(join(d2, 'nb'), `#!/bin/sh\nexec "${process.execPath}" "${CLI}" "$@"\n`, { mode: 0o755 });
+    const shadow = done(spawnSync(process.execPath, [join(copy, 'nb-claude-hook.mjs'), 'session-start'], {
+      cwd: proj,
+      env: childEnv({ PATH: `${d1}${delimiter}${d2}` }),
+      input: '{}',
+      encoding: 'utf-8',
+    }));
+    expect(shadow.out).toContain('  build  1  ');
+
+    // --max-chars followed by another flag does not pass the flag as --max-chars value.
+    const flagRes = done(spawnSync(process.execPath, [ADAPTER, 'session-start', '--max-chars', '--json'], {
+      cwd: tmp,
+      env: childEnv(),
+      input: '{}',
+      encoding: 'utf-8',
+    }));
+    expect(flagRes.code).toBe(0);
+    expect(flagRes.err).not.toContain('--max-chars needs a value');
+    expect(flagRes.out).toContain('  build  1  ');
+
+    // Signal kill reports signal name instead of "nb exited null".
+    const killed = join(tmp, 'sig-nb.mjs');
+    writeFileSync(killed, 'process.kill(process.pid, "SIGTERM");\n');
+    const sigRes = adapter('session-start', {}, { NB_BIN: killed });
+    expect(sigRes.err).toContain('nb killed by SIGTERM');
+    expect(sigRes.err).not.toContain('nb exited null');
+
+    // Noisy stderr (> 1 MiB) does not cause ENOBUFS dropping stdout.
+    const noisy = join(tmp, 'noisy-nb.mjs');
+    writeFileSync(noisy, 'process.stderr.write("w".repeat(1200000));\nprocess.stdout.write("INDEX_OK\\n");\n');
+    const noisyRes = adapter('session-start', {}, { NB_BIN: noisy });
+    expect(noisyRes.out).toBe('INDEX_OK\n');
+    expect(noisyRes.err).not.toContain('ENOBUFS');
+
+    // .sh trampolines sanitize PATH (ignore planted ./dirname and ./node), handle leading-'-' dirs,
+    // and suppress stdout notice when NB_ENABLED=0.
+    const hijack = join(tmp, 'hijack');
+    mkdirSync(hijack);
+    writeFileSync(join(hijack, 'dirname'), '#!/bin/sh\necho HIJACK_DIRNAME\n', { mode: 0o755 });
+    writeFileSync(join(hijack, 'node'), '#!/bin/sh\necho HIJACK_NODE\n', { mode: 0o755 });
+    for (const shName of ['nb-session-start.sh', 'nb-retrospective.sh', 'nb-subagent-start.sh']) {
+      const r = done(spawnSync('/bin/sh', [join(HOOKS, shName)], {
+        cwd: hijack,
+        env: childEnv({ PATH: '.:/usr/bin:/bin' }),
+        input: '{}',
+        encoding: 'utf-8',
+      }));
+      expect(r.out + r.err, shName).not.toContain('HIJACK_DIRNAME');
+      expect(r.out + r.err, shName).not.toContain('HIJACK_NODE');
+    }
+
+    const dashDir = join(tmp, '-dashdir');
+    mkdirSync(dashDir);
+    for (const f of ['nb-session-start.sh', 'nb-claude-hook.mjs']) copyFileSync(join(HOOKS, f), join(dashDir, f));
+    const dashRun = done(spawnSync('/bin/sh', ['--', '-dashdir/nb-session-start.sh'], {
+      cwd: tmp,
+      env: childEnv({ PATH: `${d2}${delimiter}${dirname(process.execPath)}:/usr/bin:/bin` }),
+      input: '{}',
+      encoding: 'utf-8',
+    }));
+    expect(dashRun.code).toBe(0);
+    expect(dashRun.err).not.toContain('Illegal option');
+    expect(dashRun.out).toContain('  build  1  ');
+
+    // NB_ENABLED=0 suppresses the stdout notice when node is missing or adapter is missing.
+    const lone = join(tmp, 'lone-sh');
+    mkdirSync(lone);
+    copyFileSync(join(HOOKS, 'nb-session-start.sh'), join(lone, 'nb-session-start.sh'));
+    const offMissingAdapter = done(spawnSync('/bin/sh', [join(lone, 'nb-session-start.sh')], {
+      cwd: tmp,
+      env: childEnv({ NB_ENABLED: '0', PATH: '/usr/bin:/bin' }),
+      input: '{}',
+      encoding: 'utf-8',
+    }));
+    expect(offMissingAdapter.code).toBe(0);
+    expect(offMissingAdapter.out).toBe('');
+    expect(offMissingAdapter.err).toContain('nb-claude-hook.mjs is missing');
   });
 });

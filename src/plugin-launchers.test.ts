@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeAll, afterAll } from 'vitest';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -99,6 +99,22 @@ describe('bin/nb never runs a program from the working directory (FR-PLUGIN-004,
     expect(lines.filter((l) => !l.startsWith('#') && l.trim() !== '')[0]).toBe('set -f');
     // Not even dirname: with a planted one first on a relative PATH it would run before the PATH is cleaned.
     expect(lines.filter((l) => !l.startsWith('#')).join('\n')).not.toMatch(/\bdirname\b/);
+  });
+
+  test('it works when invoked through a symlink (absolute or relative)', () => {
+    const linkDir = join(tmp, 'link bin');
+    mkdirSync(linkDir);
+    const absLink = join(linkDir, 'nb-abs');
+    symlinkSync(join(stage, 'bin', 'nb'), absLink);
+    const rAbs = spawnSync(absLink, ['--version'], { cwd, env: { PATH: GOOD, NB_DIR: join(tmp, 'nbdir') }, encoding: 'utf-8' });
+    expect(rAbs.status, rAbs.stderr).toBe(0);
+    expect(rAbs.stdout).toBe(`nb (agent-notebook) ${pkg.version}\n`);
+
+    const relLink = join(linkDir, 'nb-rel');
+    symlinkSync(`../out dir/agent-notebook-plugin-${pkg.version}/bin/nb`, relLink);
+    const rRel = spawnSync(relLink, ['--version'], { cwd, env: { PATH: GOOD, NB_DIR: join(tmp, 'nbdir') }, encoding: 'utf-8' });
+    expect(rRel.status, rRel.stderr).toBe(0);
+    expect(rRel.stdout).toBe(`nb (agent-notebook) ${pkg.version}\n`);
   });
 });
 
