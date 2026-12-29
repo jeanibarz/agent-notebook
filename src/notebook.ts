@@ -19,7 +19,7 @@
 // Everything here is plain fs over one small file under a mkdir spinlock, so
 // a call is a millisecond and offline.
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, readSync, writeFileSync, renameSync, rmdirSync, unlinkSync, statSync, lstatSync, openSync, fstatSync, fsyncSync, closeSync, fchmodSync, chmodSync, constants as fsConstants } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readSync, writeFileSync, renameSync, rmdirSync, unlinkSync, lstatSync, openSync, fstatSync, fsyncSync, closeSync, fchmodSync, chmodSync, constants as fsConstants } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -759,18 +759,45 @@ const held: { lock: string; token: string | null }[] = [];
 
 const OWNER_FILE = 'owner';
 const REAP_DIR = 'reap';
+const OWNER_MAX_BYTES = 128;
 
-/** The owner token recorded in a lock dir, or null if none (legacy/crash-before-write/vanished). */
+/**
+ * The owner token recorded in a lock dir, or null if none (legacy/crash-before-write/vanished).
+ * Never follows symlinks, never blocks on a FIFO, and bounds reads to OWNER_MAX_BYTES.
+ */
 function readOwner(lock: string): string | null {
+  const file = join(lock, OWNER_FILE);
+  let fd: number | undefined;
   try {
-    return readFileSync(join(lock, OWNER_FILE), 'utf-8').trim() || null;
+    const st = lstatSync(file);
+    if (!st.isFile() || st.size > OWNER_MAX_BYTES) return null;
+    fd = openSync(file, fsConstants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    const fst = fstatSync(fd);
+    if (!fst.isFile() || fst.size > OWNER_MAX_BYTES) return null;
+    if (O_NOFOLLOW === 0) {
+      const again = lstatSync(file);
+      if (again.isSymbolicLink() || !again.isFile()) return null;
+    }
+    const buf = Buffer.alloc(OWNER_MAX_BYTES + 1);
+    const n = readSync(fd, buf, 0, buf.length, 0);
+    if (n > OWNER_MAX_BYTES) return null;
+    return buf.toString('utf8', 0, n).trim() || null;
   } catch {
     return null;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* best-effort close on read-only fd */ }
+    }
   }
 }
 
-/** Empty and remove a lock dir. Throws if the dir is already gone. */
+/** Empty and remove a lock dir. Throws if already gone or if unexpected entries exist (before unlinking owner). */
 function removeLockDir(lock: string): void {
+  for (const name of readdirSync(lock)) {
+    if (name !== OWNER_FILE && name !== REAP_DIR) {
+      throw errnoError('ENOTEMPTY', `ENOTEMPTY: unexpected entry '${name}' in lock directory '${lock}'`);
+    }
+  }
   try { unlinkSync(join(lock, OWNER_FILE)); } catch { /* legacy lock has none */ }
   try { rmdirSync(join(lock, REAP_DIR)); } catch { /* no stealer mid-flight */ }
   rmdirSync(lock);
@@ -792,22 +819,31 @@ function releaseOwned(lock: string, token: string | null): void {
   }
   const reap = join(lock, REAP_DIR);
   let haveMutex = false;
+  let reapBusy = false;
   // A stealer holds `reap` only for microseconds, so retry briefly rather than
   // leak a live lock when it backs off (it leaves the lock for us to release).
   for (let i = 0; i < 20 && !haveMutex; i++) {
     try {
       mkdirSync(reap);
       haveMutex = true;
+      reapBusy = false;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       // ENOENT: lock already gone. Anything but EEXIST (ENOSPC/EDQUOT/EACCES…)
       // means `reap` cannot be created at all: release without the mutex rather
       // than strand the lock (as the pre-#331 unconditional rmdir would not).
       if (code === 'ENOENT') return;
-      if (code !== 'EEXIST') break;
+      if (code !== 'EEXIST') {
+        reapBusy = false;
+        break;
+      }
+      reapBusy = true;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
     }
   }
+  // If `reap` stayed EEXIST across every retry, a stealer is still active: do not
+  // delete `reap` or `lock` out from under it (stale `reap` recovery handles crashes).
+  if (!haveMutex && reapBusy) return;
   try {
     if (readOwner(lock) !== token) {
       if (haveMutex) { try { rmdirSync(reap); } catch { /* gone */ } }
@@ -1003,9 +1039,17 @@ export async function acquireLock(
 function ownLock(dir: string, lock: string, token: string): Held | null {
   const entry = { lock, token: token as string | null };
   held.push(entry); // we now own this lock (the signal handler may reap it)
+  let fd: number | undefined;
   try {
-    writeFileSync(join(lock, OWNER_FILE), token, 'utf-8');
+    fd = openSync(join(lock, OWNER_FILE), fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW, 0o600);
+    writeFileSync(fd, token, 'utf-8');
+    const toClose = fd;
+    fd = undefined;
+    closeSync(toClose);
   } catch (werr) {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* do not mask */ }
+    }
     if ((werr as NodeJS.ErrnoException)?.code === 'ENOENT') {
       held.splice(held.indexOf(entry), 1);
       return null;
@@ -1148,7 +1192,8 @@ export function stealStale(
     // Another stealer/releaser is mid-flight — unless it died holding `reap`,
     // which would wedge the lock forever. An aged `reap` is crash debris: clear it.
     try {
-      if (Date.now() - statSync(reap).mtimeMs > staleMs) rmdirSync(reap);
+      const rst = lstatSync(reap);
+      if (rst.isDirectory() && Date.now() - rst.mtimeMs > staleMs) rmdirSync(reap);
     } catch { /* gone or raced — retry */ }
     return false;
   }
@@ -1172,7 +1217,8 @@ export function stealStale(
     let stale: boolean;
     if (observed !== null) {
       try {
-        stale = Date.now() - statSync(join(lock, OWNER_FILE)).mtimeMs > staleMs;
+        const ost = lstatSync(join(lock, OWNER_FILE));
+        stale = ost.isFile() && Date.now() - ost.mtimeMs > staleMs;
       } catch {
         stale = false;
       }
