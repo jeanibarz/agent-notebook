@@ -7360,6 +7360,9 @@ describe('writeEntries byte cap, CRLFCRLF conflict markers, and listNotebooks de
   });
 
   test('readShelf detects bare conflict markers ending in CRLFCRLF and refuses mutations', async () => {
+    expect(isConflictMarker('<<<<<<<\r')).toBe(true);
+    expect(isConflictMarker('=======\r')).toBe(true);
+    expect(isConflictMarker('>>>>>>>\r')).toBe(true);
     const file = join(dir, 'conf.md');
     const raw = '<<<<<<<\r\r\n+1\tA\r\r\n=======\r\r\n+1\tB\r\r\n>>>>>>>\r\r\n';
     writeFileSync(file, raw, 'utf-8');

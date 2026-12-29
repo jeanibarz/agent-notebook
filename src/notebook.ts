@@ -656,9 +656,9 @@ export function sanitizeLesson(raw: string): string {
  */
 const CONFLICT_MARKER_RE = /^(?:<<<<<<<|>>>>>>>)(?: |$)|^=======$/;
 
-/** True when `line` is a git merge-conflict marker (see {@link CONFLICT_MARKER_RE}). */
+/** True when `line` is a git merge-conflict marker (see {@link CONFLICT_MARKER_RE}). Strips trailing `\r` (e.g. `\r\r\n` lines) so every caller agrees (issue #681). */
 export function isConflictMarker(line: string): boolean {
-  return CONFLICT_MARKER_RE.test(line);
+  return CONFLICT_MARKER_RE.test(line.replace(/\r+$/, ''));
 }
 
 function parseLine(line: string): Entry | null {
