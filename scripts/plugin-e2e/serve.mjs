@@ -34,7 +34,22 @@ if (!readyFile) {
   process.exit(2);
 }
 const server = createServer({ cert: readFileSync(certFile), key: readFileSync(keyFile) }, (req, res) => {
-  const name = basename(decodeURIComponent((req.url ?? '').split('?')[0]));
+  let decoded;
+  try {
+    decoded = decodeURIComponent((req.url ?? '').split('?')[0]);
+  } catch {
+    console.log(`${new Date().toISOString()} ${req.method} ${req.url} 400`);
+    res.statusCode = 400;
+    res.end('bad request');
+    return;
+  }
+  if (decoded.includes('\0')) {
+    console.log(`${new Date().toISOString()} ${req.method} ${req.url} 400`);
+    res.statusCode = 400;
+    res.end('bad request');
+    return;
+  }
+  const name = basename(decoded);
   const file = join(dir, name);
   const found = name !== '' && existsSync(file) && statSync(file).isFile();
   console.log(`${new Date().toISOString()} ${req.method} ${req.url} ${found ? 200 : 404}`);

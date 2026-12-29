@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
-import { deflateRawSync } from 'node:zlib';
+import * as zlib from 'node:zlib';
 
 // Issue #559: scripts/check-marketplace.mjs checks the marketplace file that a person is about to
 // merge. Each rule gets a case that breaks only that rule and asserts the message the script prints
@@ -19,7 +19,19 @@ const script = join(root, 'scripts', 'check-marketplace.mjs');
 const sha = (b: Buffer): string => createHash('sha256').update(b).digest('hex');
 const REL = 'https://github.com/jeanibarz/agent-notebook/releases/download';
 
-/** A STORE zip from a Map (the script reads names and bytes only, so CRC and dates stay 0). */
+const deflateRawSync = zlib.deflateRawSync;
+const crc32 = (b: Buffer): number => {
+  const f = (zlib as unknown as { crc32?: (d: Buffer) => number }).crc32;
+  if (typeof f === 'function') return f(b);
+  let c = 0xffffffff;
+  for (const byte of b) {
+    c ^= byte;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  }
+  return (c ^ 0xffffffff) >>> 0;
+};
+
+/** A STORE zip from a Map with valid CRC-32 values. */
 function zipOf(files: Record<string, string | Buffer>): Buffer {
   const parts: Buffer[] = [];
   const central: Buffer[] = [];
@@ -27,13 +39,16 @@ function zipOf(files: Record<string, string | Buffer>): Buffer {
   for (const [name, content] of Object.entries(files)) {
     const data = Buffer.from(content);
     const n = Buffer.from(name);
+    const crc = crc32(data);
     const lh = Buffer.alloc(30);
     lh.writeUInt32LE(0x04034b50, 0);
+    lh.writeUInt32LE(crc, 14);
     lh.writeUInt32LE(data.length, 18);
     lh.writeUInt32LE(data.length, 22);
     lh.writeUInt16LE(n.length, 26);
     const ch = Buffer.alloc(46);
     ch.writeUInt32LE(0x02014b50, 0);
+    ch.writeUInt32LE(crc, 16);
     ch.writeUInt32LE(data.length, 20);
     ch.writeUInt32LE(data.length, 24);
     ch.writeUInt16LE(n.length, 28);
@@ -237,6 +252,8 @@ describe('the marketplace check refuses a file of the wrong shape (FR-PLUGIN-006
     ['a version with no v', `${REL}/2.0.0/agent-notebook-plugin-2.0.0.zip`],
     ['a path inside the tag', `${REL}/v2.0.0/../v1.0.0/agent-notebook-plugin-2.0.0.zip`],
     ['a prerelease shape the release job refuses', `${REL}/v2.0.0-Beta/agent-notebook-plugin-2.0.0-Beta.zip`],
+    ['leading zeroes in core version', `${REL}/v0.013.0/agent-notebook-plugin-0.013.0.zip`],
+    ['leading zeroes in prerelease number', `${REL}/v0.13.0-beta.01/agent-notebook-plugin-0.13.0-beta.01.zip`],
   ])('an archive url with %s', async (_what, url) => refused(await run(market('2.0.0', z, {}, { url })), 'is not https://github.com/jeanibarz/agent-notebook/releases/download/v<V>/agent-notebook-plugin-<V>.zip'));
   test.each([
     ['upper-case hex', sha(z).toUpperCase()],
@@ -397,7 +414,10 @@ describe('the marketplace check refuses a wrong call (FR-PLUGIN-006, issue #559)
 });
 
 describe('the marketplace check bounds zip headers, decompression, and fetch timeouts (issue #630)', () => {
-  const rawZip = (entries: Array<{ name: string; data: Buffer; method?: 0 | 8 }>): Buffer => {
+  const rawZip = (
+    entries: Array<{ name: string; localName?: string; data: Buffer; method?: 0 | 8; crc?: number; usize?: number; mode?: number }>,
+    eocdOver: { diskNumber?: number; cdDisk?: number; entriesOnDisk?: number; commentLen?: number; pad?: Buffer } = {},
+  ): Buffer => {
     const parts: Buffer[] = [];
     const central: Buffer[] = [];
     let offset = 0;
@@ -405,31 +425,40 @@ describe('the marketplace check bounds zip headers, decompression, and fetch tim
       const method = e.method ?? 0;
       const body = method === 8 ? deflateRawSync(e.data, { level: 1 }) : e.data;
       const name = Buffer.from(e.name);
+      const localName = Buffer.from(e.localName ?? e.name);
+      const crc = e.crc ?? crc32(e.data);
+      const usize = e.usize ?? e.data.length;
       const lh = Buffer.alloc(30);
       lh.writeUInt32LE(0x04034b50, 0);
       lh.writeUInt16LE(method, 8);
+      lh.writeUInt32LE(crc, 14);
       lh.writeUInt32LE(body.length, 18);
-      lh.writeUInt32LE(e.data.length, 22);
-      lh.writeUInt16LE(name.length, 26);
+      lh.writeUInt32LE(usize, 22);
+      lh.writeUInt16LE(localName.length, 26);
       const ch = Buffer.alloc(46);
       ch.writeUInt32LE(0x02014b50, 0);
       ch.writeUInt16LE(method, 10);
+      ch.writeUInt32LE(crc, 16);
       ch.writeUInt32LE(body.length, 20);
-      ch.writeUInt32LE(e.data.length, 24);
+      ch.writeUInt32LE(usize, 24);
       ch.writeUInt16LE(name.length, 28);
+      if (e.mode !== undefined) ch.writeUInt32LE((e.mode << 16) >>> 0, 38);
       ch.writeUInt32LE(offset, 42);
-      parts.push(lh, name, body);
+      parts.push(lh, localName, body);
       central.push(ch, name);
-      offset += 30 + name.length + body.length;
+      offset += 30 + localName.length + body.length;
     }
     const cd = Buffer.concat(central);
     const end = Buffer.alloc(22);
     end.writeUInt32LE(0x06054b50, 0);
-    end.writeUInt16LE(entries.length, 8);
+    end.writeUInt16LE(eocdOver.diskNumber ?? 0, 4);
+    end.writeUInt16LE(eocdOver.cdDisk ?? 0, 6);
+    end.writeUInt16LE(eocdOver.entriesOnDisk ?? entries.length, 8);
     end.writeUInt16LE(entries.length, 10);
     end.writeUInt32LE(cd.length, 12);
     end.writeUInt32LE(offset, 16);
-    return Buffer.concat([...parts, cd, end]);
+    end.writeUInt16LE(eocdOver.commentLen ?? 0, 20);
+    return Buffer.concat([...parts, cd, end, ...(eocdOver.pad ? [eocdOver.pad] : [])]);
   };
   const cdOffsetOf = (zip: Buffer): number => zip.readUInt32LE(zip.length - 22 + 16);
 
@@ -526,5 +555,48 @@ describe('the marketplace check bounds zip headers, decompression, and fetch tim
     expect(seen[0].url).toContain('/releases/tags/v7.0.9');
     expect(seen[1].url).toContain('/agent-notebook-plugin-7.0.9.zip');
     expect(seen.every((s) => s.timeoutMs === 30_000)).toBe(true);
+  });
+
+  test('rejects duplicate entries, CRC/size/header mismatches, multi-disk EOCD, unsafe names, symlinks, bad commentLen (#663)', async () => {
+    const manifest = (v: string) => Buffer.from(JSON.stringify({ name: 'agent-notebook', version: v }));
+    const cases: Array<[string, Buffer, string]> = [
+      ['7.1.0', rawZip([{ name: '.claude-plugin/plugin.json', data: manifest('9.9.9') }, { name: '.claude-plugin/plugin.json', data: manifest('7.1.0') }, { name: 'package.json', data: manifest('7.1.0') }]), 'duplicate zip entry'],
+      ['7.1.1', rawZip([{ name: '.claude-plugin/plugin.json', data: manifest('7.1.1'), crc: 0xdeadbeef }, { name: 'package.json', data: manifest('7.1.1') }]), 'CRC-32 mismatch'],
+      ['7.1.2', rawZip([{ name: '.claude-plugin/plugin.json', data: manifest('7.1.2'), usize: 99999 }, { name: 'package.json', data: manifest('7.1.2') }]), 'size mismatch'],
+      ['7.1.3', rawZip([{ name: '.claude-plugin/plugin.json', localName: 'EVIL_LOCAL', data: manifest('7.1.3') }, { name: 'package.json', data: manifest('7.1.3') }]), 'name mismatch'],
+      ['7.1.4', rawZip([{ name: '.claude-plugin/plugin.json', data: manifest('7.1.4') }, { name: 'package.json', data: manifest('7.1.4') }], { diskNumber: 5, cdDisk: 3, entriesOnDisk: 1 }), 'multi-disk'],
+      ['7.1.5', rawZip([{ name: '../escaped.txt', data: Buffer.from('x') }]), 'refusing zip entry'],
+      ['7.1.6', rawZip([{ name: 'a\\..\\..\\evil.txt', data: Buffer.from('x') }]), 'backslash'],
+      ['7.1.7', rawZip([{ name: '.', data: Buffer.from('x') }]), 'refusing zip entry'],
+      ['7.1.8', rawZip([{ name: 'evil-link', data: Buffer.from('/etc/passwd'), mode: 0o120777 }]), 'symlink zip entry'],
+      ['7.1.9', rawZip([{ name: '.claude-plugin/plugin.json', data: manifest('7.1.9') }, { name: 'package.json', data: manifest('7.1.9') }], { commentLen: 1 }), 'no end-of-central-directory'],
+      ['7.1.10', rawZip([{ name: '.claude-plugin/plugin.json', data: manifest('7.1.10') }, { name: 'package.json', data: manifest('7.1.10') }], { pad: Buffer.alloc(65536) }), 'no end-of-central-directory'],
+    ];
+    for (const [v, z, msg] of cases) {
+      publish(v, z);
+      refused(await run(market(v, z)), msg);
+    }
+  });
+
+  test('download rejects HTTP 204 (null body) cleanly as exit 2 instead of crashing on iteration (#663)', async () => {
+    const z = pluginZip('7.2.0');
+    const s204 = createServer((req, res) => {
+      if ((req.url ?? '').includes('/releases/tags/')) {
+        res.statusCode = 200;
+        res.end(JSON.stringify({ draft: false, prerelease: false }));
+      } else {
+        res.statusCode = 204;
+        res.end();
+      }
+    });
+    await new Promise<void>((res) => s204.listen(0, '127.0.0.1', res));
+    try {
+      const b204 = `http://127.0.0.1:${(s204.address() as AddressInfo).port}`;
+      const r2 = await run(market('7.2.0', z), { args: ['--api', b204, '--download-base', b204] });
+      expect(r2.code).toBe(2);
+      expect(r2.err).toContain('HTTP 204');
+    } finally {
+      await new Promise<void>((res) => s204.close(() => res()));
+    }
   });
 });

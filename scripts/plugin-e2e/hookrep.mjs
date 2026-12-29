@@ -96,8 +96,12 @@ if (opt.expect === 'none') {
 }
 
 if (!plugin) fail('Claude Code did not load the agent-notebook plugin');
-if (opt['plugin-version'] && (plugin.version !== opt['plugin-version'] || !plugin.path.replace(/[\\/]+$/, '').endsWith(opt['plugin-version']))) {
+const lastSeg = (p) => String(p ?? '').replace(/[\\/]+$/, '').split(/[\\/]/).pop();
+if (opt['plugin-version'] && (plugin.version !== opt['plugin-version'] || lastSeg(plugin.path) !== opt['plugin-version'])) {
   fail(`the session loads the plugin ${plugin.version} from ${plugin.path}, expected the ${opt['plugin-version']} folder`);
+}
+if (opt['plugin-root-contains'] && !String(plugin.path ?? '').includes(opt['plugin-root-contains'])) {
+  fail(`the session loads the plugin from ${plugin.path}, expected path containing ${opt['plugin-root-contains']}`);
 }
 if (responses.length !== 3) fail(`${responses.length} SessionStart hook responses, expected the plugin's 3`);
 
@@ -113,7 +117,7 @@ const missing = failed.map(isMissing).sort();
 if (failed.length !== unstartable.length || missing.join() !== [...unstartable].sort().join()) {
   fail(`the hooks that failed were [${failed.map((e) => isMissing(e) ?? `exit ${e.exit_code}: ${clip(e.stderr)}`)}], expected exactly the missing [${unstartable}]`);
 }
-if (failed.some((e) => e.stdout !== '')) fail('a hook that failed printed on stdout');
+if (failed.some((e) => String(e.stdout ?? '') !== '')) fail('a hook that failed printed on stdout');
 
 // The hooks that ran: the entry's output and the twin's exit code 0.
 const ran = responses.filter((e) => e.exit_code === 0);
@@ -128,29 +132,29 @@ const noticeReport = holdsNotice.map((e) => {
   const counted = isEarlyCopy(e) ? ' (early copy, not counted)' : '';
   return `  event ${e.type ?? 'with no type'}/${e.subtype ?? 'no subtype'}${hook}${counted}, in [${fields}]: ${clip(json.slice(Math.max(0, json.indexOf(notice) - 40)))}`;
 });
-const noticeLines = ran.filter((e) => e.stdout.split(/\r?\n/).includes(notice));
+const noticeLines = ran.filter((e) => String(e.stdout ?? '').split(/\r?\n/).includes(notice));
 const INDEX = '## Your agent-notebook index';
 const NOTE = '## Set-up note from the agent-notebook program';
-const index = ran.filter((e) => e.stdout.startsWith(INDEX));
+const index = ran.filter((e) => String(e.stdout ?? '').startsWith(INDEX));
 // The first chat of a new home: the set-up note comes first, then the index, in the same output.
-const first = ran.filter((e) => e.stdout.startsWith(NOTE + '\n') && e.stdout.includes('\n' + INDEX));
+const first = ran.filter((e) => String(e.stdout ?? '').startsWith(NOTE + '\n') && String(e.stdout ?? '').includes('\n' + INDEX));
 
 if (opt.expect === 'newnode' || opt.expect === 'newnode-first') {
   if (noticeEvents.length) fail('a Node.js notice appeared in a session that has Node.js 22 or later', noticeReport);
   if (opt.expect === 'newnode-first') {
-    if (first.length !== 1 || ran.some((e) => e.stdout.split(NOTE).length - 1 > 1) || index.length) fail(`${first.length} output(s) with the set-up note before the index, expected exactly 1`);
+    if (first.length !== 1 || ran.some((e) => String(e.stdout ?? '').split(NOTE).length - 1 > 1) || index.length) fail(`${first.length} output(s) with the set-up note before the index, expected exactly 1`);
   } else {
     if (index.length !== 1) fail(`${index.length} notebook index outputs, expected 1`);
-    if (ran.some((e) => e.stdout.includes(NOTE))) fail('the set-up note appeared again after the first chat');
+    if (ran.some((e) => String(e.stdout ?? '').includes(NOTE))) fail('the set-up note appeared again after the first chat');
   }
-  if (ran.length !== 2 || ran.filter((e) => e.stdout === '').length !== 1) fail('expected the index plus one silent twin that exited 0');
+  if (ran.length !== 2 || ran.filter((e) => String(e.stdout ?? '') === '').length !== 1) fail('expected the index plus one silent twin that exited 0');
 } else {
   if (noticeEvents.length !== 1 || noticeLines.length !== 1) {
     fail(`${noticeEvents.length} event(s) hold the notice and ${noticeLines.length} hook(s) printed it as a line, expected exactly one of each`, noticeReport);
   }
   if (noticeLines[0].stdout !== `${notice}\n` && noticeLines[0].stdout !== `${notice}\r\n`) fail('the notice line is not the whole output of its hook');
   if (index.length) fail('the notebook index appeared although Node.js is missing or too old');
-  const silent = ran.filter((e) => e.stdout === '').length;
+  const silent = ran.filter((e) => String(e.stdout ?? '') === '').length;
   if (opt.expect === 'nonode' && (ran.length !== 1 || silent !== 0)) fail('with no node the twin of this system should be the only hook that ran, printing the notice');
   if (opt.expect === 'oldnode' && (ran.length !== 2 || silent !== 1)) fail('with Node.js 16 the entry prints the notice and the twin of this system stays silent with exit 0');
 }

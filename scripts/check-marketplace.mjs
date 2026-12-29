@@ -30,71 +30,17 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
-import { inflateRawSync } from 'node:zlib';
+import { readZip, validateEntryName } from './build-plugin.mjs';
 
 const REPO = 'jeanibarz/agent-notebook';
 const MAX_ZIP = 20 * 1024 * 1024;
-const MAX_UNCOMPRESSED = 64 * 1024 * 1024;
-const URL_RE = /^https:\/\/github\.com\/jeanibarz\/agent-notebook\/releases\/download\/v([0-9]+\.[0-9]+\.[0-9]+(?:-[a-z]+\.[0-9]+)?)\/agent-notebook-plugin-\1\.zip$/;
+const URL_RE = /^https:\/\/github\.com\/jeanibarz\/agent-notebook\/releases\/download\/v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[a-z]+\.(?:0|[1-9][0-9]*))?)\/agent-notebook-plugin-\1\.zip$/;
 const SHA_RE = /^[0-9a-f]{64}$/;
 
 class Usage extends Error {}
 const usage = (message) => {
   throw new Usage(`${message}\nusage: node scripts/check-marketplace.mjs [--file F] [--main-file F] [--event F] [--api URL] [--download-base URL] [--work DIR] [--stage DIR]`);
 };
-
-/** The files of a zip as a Map of entry name to Buffer (stored and deflated entries). */
-function readZip(buf) {
-  let eocd = buf.length - 22;
-  while (eocd >= 0 && buf.readUInt32LE(eocd) !== 0x06054b50) eocd--;
-  if (eocd < 0) throw new Error('not a zip file (no end-of-central-directory record)');
-  const count = buf.readUInt16LE(eocd + 10);
-  let p = buf.readUInt32LE(eocd + 16);
-  const files = new Map();
-  let total = 0;
-  for (let i = 0; i < count; i++) {
-    if (p < 0 || p + 46 > buf.length) throw new Error('truncated zip central directory header');
-    if (buf.readUInt32LE(p) !== 0x02014b50) throw new Error('corrupt zip central directory');
-    const method = buf.readUInt16LE(p + 10);
-    const csize = buf.readUInt32LE(p + 20);
-    const nameLen = buf.readUInt16LE(p + 28);
-    const extraLen = buf.readUInt16LE(p + 30);
-    const commentLen = buf.readUInt16LE(p + 32);
-    const local = buf.readUInt32LE(p + 42);
-    const nameEnd = p + 46 + nameLen;
-    const next = nameEnd + extraLen + commentLen;
-    if (nameEnd > buf.length || next > buf.length) throw new Error('truncated zip central directory entry');
-    const name = buf.subarray(p + 46, nameEnd).toString('utf-8');
-    if (local < 0 || local + 30 > buf.length) throw new Error(`truncated zip local header for ${name}`);
-    if (buf.readUInt32LE(local) !== 0x04034b50) throw new Error(`corrupt zip local header for ${name}`);
-    const lNameLen = buf.readUInt16LE(local + 26);
-    const lExtraLen = buf.readUInt16LE(local + 28);
-    const start = local + 30 + lNameLen + lExtraLen;
-    if (start < 0 || start > buf.length || start + csize > buf.length) throw new Error(`truncated zip entry ${name}`);
-    const raw = buf.subarray(start, start + csize);
-    if (method !== 0 && method !== 8) throw new Error(`zip entry ${name} uses compression method ${method}`);
-    const remaining = MAX_UNCOMPRESSED - total;
-    let data;
-    if (method === 0) {
-      if (raw.length > remaining) throw new Error(`zip entry ${name} exceeds uncompressed size limit of ${MAX_UNCOMPRESSED} bytes`);
-      data = raw;
-    } else {
-      try {
-        data = inflateRawSync(raw, { maxOutputLength: Math.max(1, remaining) });
-      } catch (err) {
-        if (err && typeof err === 'object' && err.code === 'ERR_BUFFER_TOO_LARGE') {
-          throw new Error(`zip entry ${name} exceeds uncompressed size limit of ${MAX_UNCOMPRESSED} bytes`);
-        }
-        throw err;
-      }
-      if (data.length > remaining) throw new Error(`zip entry ${name} exceeds uncompressed size limit of ${MAX_UNCOMPRESSED} bytes`);
-    }
-    total += data.length;
-    files.set(name, data);
-    p = next;
-  }
-  return files;
-}
 
 /** -1, 0 or 1: semantic-version order, where a prerelease is lower than its release. */
 function compareVersions(a, b) {
@@ -154,7 +100,8 @@ function checkShape(text, label) {
 async function download(url) {
   const res = await fetch(url, { redirect: 'follow', headers: { 'user-agent': 'agent-notebook-check-marketplace' }, signal: AbortSignal.timeout(30_000) });
   if (res.status === 404) return { missing: true };
-  if (!res.ok) throw new Error(`download of ${url} answered HTTP ${res.status}`);
+  if (res.status !== 200) throw new Error(`download of ${url} answered HTTP ${res.status}`);
+  if (!res.body) throw new Error(`download of ${url} returned an empty body`);
   const declared = Number(res.headers.get('content-length') ?? 0);
   if (declared > MAX_ZIP) return { tooBig: true };
   const chunks = [];
@@ -180,9 +127,12 @@ const parseJson = (buf) => {
 function unpack(files, dir) {
   const root = resolve(dir);
   for (const [name, data] of files) {
-    if (name.endsWith('/')) continue;
+    const isDir = name.endsWith('/');
+    const nameErr = validateEntryName(isDir ? name.slice(0, -1) : name);
+    if (nameErr !== null) throw new Error(`the zip has an unsafe entry ${JSON.stringify(name)}: ${nameErr}`);
+    if (isDir) continue;
     const target = resolve(root, name);
-    if (target !== root && !target.startsWith(root + sep)) throw new Error(`the zip has an entry outside its folder: ${name}`);
+    if (!target.startsWith(root + sep)) throw new Error(`the zip has an entry outside its folder: ${name}`);
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, data);
   }

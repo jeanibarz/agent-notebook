@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { deflateRawSync } from 'node:zlib';
+import * as zlib from 'node:zlib';
 
 // Issue #559: scripts/check-release.mjs refuses a release whose version is not the same
 // everywhere it is written. Every case runs the real script on fixture zips (built by
@@ -31,20 +31,35 @@ function readZip(buf: Buffer): Map<string, Buffer> {
   }
   return out;
 }
-/** A STORE zip from a Map; the checks read names and bytes only, so CRC and dates stay 0. */
+const deflateRawSync = zlib.deflateRawSync;
+const crc32 = (b: Buffer): number => {
+  const f = (zlib as unknown as { crc32?: (d: Buffer) => number }).crc32;
+  if (typeof f === 'function') return f(b);
+  let c = 0xffffffff;
+  for (const byte of b) {
+    c ^= byte;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  }
+  return (c ^ 0xffffffff) >>> 0;
+};
+
+/** A STORE zip from a Map with valid CRC-32 values. */
 function writeZip(files: Map<string, Buffer>): Buffer {
   const parts: Buffer[] = [];
   const central: Buffer[] = [];
   let offset = 0;
   for (const [name, data] of files) {
     const n = Buffer.from(name);
+    const crc = crc32(data);
     const lh = Buffer.alloc(30);
     lh.writeUInt32LE(0x04034b50, 0);
+    lh.writeUInt32LE(crc, 14);
     lh.writeUInt32LE(data.length, 18);
     lh.writeUInt32LE(data.length, 22);
     lh.writeUInt16LE(n.length, 26);
     const ch = Buffer.alloc(46);
     ch.writeUInt32LE(0x02014b50, 0);
+    ch.writeUInt32LE(crc, 16);
     ch.writeUInt32LE(data.length, 20);
     ch.writeUInt32LE(data.length, 24);
     ch.writeUInt16LE(n.length, 28);
@@ -73,6 +88,7 @@ function fixtureRoot(change: (r: string) => void = () => {}): string {
   mkdirSync(join(r, 'scripts'), { recursive: true });
   mkdirSync(join(r, 'examples', 'hooks', 'claude-code'), { recursive: true });
   cpSync(join(root, 'scripts', 'check-release.mjs'), join(r, 'scripts', 'check-release.mjs'));
+  cpSync(join(root, 'scripts', 'build-plugin.mjs'), join(r, 'scripts', 'build-plugin.mjs'));
   for (const f of ['package.json', 'package-lock.json', 'examples/hooks/claude-code/nb-hook-entry.cjs']) cpSync(join(root, f), join(r, f));
   change(r);
   return r;
@@ -146,6 +162,9 @@ describe('check-release.mjs refuses each disagreement with its own marker (issue
   test('a tag of a shape the release job refuses is refused before npm is published', () => {
     const r = check(['--tag', 'v1.2', '--zip', goodPath]);
     expectRefusal(r, 'tag shape: "v1.2"');
+    for (const badTag of ['v0.013.0', 'v0.13.0-beta.01']) {
+      expectRefusal(check(['--tag', badTag, '--zip', goodPath]), `tag shape: "${badTag}"`);
+    }
   });
 
   test('package-lock.json version', () => {
@@ -227,7 +246,10 @@ describe('check-release.mjs: a crash or a usage error is never a refusal (issue 
 });
 
 describe('check-release.mjs bounds zip headers and decompression (issue #630)', () => {
-  const rawZip = (entries: Array<{ name: string; data: Buffer; method?: 0 | 8 }>): Buffer => {
+  const rawZip = (
+    entries: Array<{ name: string; localName?: string; data: Buffer; method?: 0 | 8; crc?: number; usize?: number; mode?: number }>,
+    eocdOver: { diskNumber?: number; cdDisk?: number; entriesOnDisk?: number; commentLen?: number } = {},
+  ): Buffer => {
     const parts: Buffer[] = [];
     const central: Buffer[] = [];
     let offset = 0;
@@ -235,30 +257,39 @@ describe('check-release.mjs bounds zip headers and decompression (issue #630)', 
       const method = e.method ?? 0;
       const body = method === 8 ? deflateRawSync(e.data, { level: 1 }) : e.data;
       const name = Buffer.from(e.name);
+      const localName = Buffer.from(e.localName ?? e.name);
+      const crc = e.crc ?? crc32(e.data);
+      const usize = e.usize ?? e.data.length;
       const lh = Buffer.alloc(30);
       lh.writeUInt32LE(0x04034b50, 0);
       lh.writeUInt16LE(method, 8);
+      lh.writeUInt32LE(crc, 14);
       lh.writeUInt32LE(body.length, 18);
-      lh.writeUInt32LE(e.data.length, 22);
-      lh.writeUInt16LE(name.length, 26);
+      lh.writeUInt32LE(usize, 22);
+      lh.writeUInt16LE(localName.length, 26);
       const ch = Buffer.alloc(46);
       ch.writeUInt32LE(0x02014b50, 0);
       ch.writeUInt16LE(method, 10);
+      ch.writeUInt32LE(crc, 16);
       ch.writeUInt32LE(body.length, 20);
-      ch.writeUInt32LE(e.data.length, 24);
+      ch.writeUInt32LE(usize, 24);
       ch.writeUInt16LE(name.length, 28);
+      if (e.mode !== undefined) ch.writeUInt32LE((e.mode << 16) >>> 0, 38);
       ch.writeUInt32LE(offset, 42);
-      parts.push(lh, name, body);
+      parts.push(lh, localName, body);
       central.push(ch, name);
-      offset += 30 + name.length + body.length;
+      offset += 30 + localName.length + body.length;
     }
     const cd = Buffer.concat(central);
     const end = Buffer.alloc(22);
     end.writeUInt32LE(0x06054b50, 0);
-    end.writeUInt16LE(entries.length, 8);
+    end.writeUInt16LE(eocdOver.diskNumber ?? 0, 4);
+    end.writeUInt16LE(eocdOver.cdDisk ?? 0, 6);
+    end.writeUInt16LE(eocdOver.entriesOnDisk ?? entries.length, 8);
     end.writeUInt16LE(entries.length, 10);
     end.writeUInt32LE(cd.length, 12);
     end.writeUInt32LE(offset, 16);
+    end.writeUInt16LE(eocdOver.commentLen ?? 0, 20);
     return Buffer.concat([...parts, cd, end]);
   };
   const writeTmp = (buf: Buffer): string => {
@@ -328,4 +359,16 @@ describe('check-release.mjs bounds zip headers and decompression (issue #630)', 
     ]);
     expectZipCrash(z, 'exceeds uncompressed size limit of 67108864 bytes');
   }, 30_000);
+
+  test('rejects duplicate entries, CRC/usize/header mismatch, multi-disk EOCD, traversal, symlinks, bad commentLen (#663)', () => {
+    const manifest = Buffer.from(JSON.stringify({ name: 'agent-notebook', version: V }));
+    expectZipCrash(rawZip([{ name: '.claude-plugin/plugin.json', data: Buffer.from('{"version":"9.9.9"}') }, { name: '.claude-plugin/plugin.json', data: manifest }]), 'duplicate zip entry');
+    expectZipCrash(rawZip([{ name: '.claude-plugin/plugin.json', data: manifest, crc: 0xdeadbeef }]), 'CRC-32 mismatch');
+    expectZipCrash(rawZip([{ name: '.claude-plugin/plugin.json', data: manifest, usize: 99999 }]), 'size mismatch');
+    expectZipCrash(rawZip([{ name: '.claude-plugin/plugin.json', localName: 'EVIL_LOCAL', data: manifest }]), 'name mismatch');
+    expectZipCrash(rawZip([{ name: '.claude-plugin/plugin.json', data: manifest }], { diskNumber: 5, cdDisk: 3, entriesOnDisk: 1 }), 'multi-disk');
+    expectZipCrash(rawZip([{ name: '../escaped.txt', data: Buffer.from('x') }]), 'refusing zip entry');
+    expectZipCrash(rawZip([{ name: 'evil-link', data: Buffer.from('/etc/passwd'), mode: 0o120777 }]), 'symlink zip entry');
+    expectZipCrash(rawZip([{ name: '.claude-plugin/plugin.json', data: manifest }], { commentLen: 1 }), 'no end-of-central-directory');
+  });
 });

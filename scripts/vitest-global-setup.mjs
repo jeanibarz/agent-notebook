@@ -10,27 +10,51 @@ import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 
-// Newest mtime (ms) of any compiled source under `dir`. `*.test.ts` files are
-// skipped: tsconfig.json excludes them, so editing one changes nothing in dist/.
-function newestSourceMtime(dir) {
-  let newest = 0;
+// Collect relative POSIX paths -> mtimeMs for matching files under `dir`.
+function collectFiles(dir, include, prefix = '', out = new Map()) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
     const path = join(dir, entry.name);
-    if (entry.isDirectory()) newest = Math.max(newest, newestSourceMtime(path));
-    else if (!entry.name.endsWith('.test.ts')) newest = Math.max(newest, statSync(path).mtimeMs);
+    if (entry.isDirectory()) collectFiles(path, include, rel, out);
+    else if (include(entry.name)) out.set(rel, statSync(path).mtimeMs);
   }
-  return newest;
+  return out;
 }
 
-// True when `dist/cli.js` is absent or older than any non-test file under `src/`.
+// True when `dist/` is missing outputs, contains outputs for deleted sources, or has any
+// compiled file older than or equal in mtime to its corresponding source under `src/`.
 export function isDistStale(rootDir = root) {
-  let distMtime;
+  const srcDir = join(rootDir, 'src');
+  const distDir = join(rootDir, 'dist');
+  let distCliMtime;
   try {
-    distMtime = statSync(join(rootDir, 'dist', 'cli.js')).mtimeMs;
+    distCliMtime = statSync(join(distDir, 'cli.js')).mtimeMs;
   } catch {
     return true;
   }
-  return newestSourceMtime(join(rootDir, 'src')) > distMtime;
+  let srcFiles;
+  let distJs;
+  try {
+    srcFiles = collectFiles(srcDir, (name) => !name.endsWith('.test.ts') && !name.endsWith('.d.ts'));
+    distJs = collectFiles(distDir, (name) => name.endsWith('.js'));
+  } catch {
+    return true;
+  }
+  const expectedJs = new Set();
+  for (const [rel, srcMtime] of srcFiles) {
+    if (rel.endsWith('.ts')) {
+      const jsRel = rel.slice(0, -3) + '.js';
+      expectedJs.add(jsRel);
+      const outMtime = distJs.get(jsRel);
+      if (outMtime === undefined || srcMtime >= outMtime) return true;
+    } else if (srcMtime >= distCliMtime) {
+      return true;
+    }
+  }
+  for (const jsRel of distJs.keys()) {
+    if (!expectedJs.has(jsRel)) return true;
+  }
+  return false;
 }
 
 // Issue #481: delete every inherited `GIT_*` and `NB_*` variable from `env`.
