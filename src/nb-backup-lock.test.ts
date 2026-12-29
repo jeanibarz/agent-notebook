@@ -515,7 +515,9 @@ exec "${real}" "$@"
   test('a stale lock (crashed holder) is reclaimed so the backup is never wedged', () => {
     writeFileSync(join(dir, 'shelf.md'), 'lesson\n', 'utf-8');
     mkdirSync(gitLock());
+    writeFileSync(join(gitLock(), 'owner'), '99999.0000000000000000');
     const old = new Date(Date.now() - 120_000);
+    utimesSync(join(gitLock(), 'owner'), old, old);
     utimesSync(gitLock(), old, old);
     const r = spawnSync('bash', [script], { env: envWith({ NB_BACKUP_GIT_LOCK_WAIT: '2' }), encoding: 'utf-8' });
     expect(r.status).toBe(0);
@@ -526,7 +528,9 @@ exec "${real}" "$@"
   test.skipIf(process.getuid?.() === 0)('an undeletable stale lock cannot spin the backup forever (bounded by the wait)', () => {
     writeFileSync(join(dir, 'shelf.md'), 'lesson\n', 'utf-8');
     mkdirSync(gitLock());
+    writeFileSync(join(gitLock(), 'owner'), '99999.0000000000000000');
     const old = new Date(Date.now() - 120_000);
+    utimesSync(join(gitLock(), 'owner'), old, old);
     utimesSync(gitLock(), old, old);
     chmodSync(dir, 0o555); // mv/rm of the lock fails
     try {
@@ -991,5 +995,202 @@ describe('nb-backup.sh git-identity diagnostic (issue #308)', () => {
     expect(log).toContain('committed straggler changes');
     expect(log).not.toContain('COMMIT FAILED');
     expect(log).not.toMatch(/no git identity/i);
+  });
+});
+
+describe('nb-backup.sh relative NB_DIR canonicalization (issue #651)', () => {
+  test('relative NB_DIR commits, logs, releases lock, and pushes without <NB_DIR>/<NB_DIR> errors', () => {
+    const base = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-rel-'));
+    const nb = join(base, 'nb');
+    const rem = join(base, 'rem.git');
+    try {
+      mkdirSync(nb);
+      execFileSync('git', ['init', '-q', '-b', 'main', '--bare', rem]);
+      execFileSync('git', ['init', '-q', '-b', 'main', nb]);
+      execFileSync('git', ['-C', nb, 'config', 'user.email', 't@t']);
+      execFileSync('git', ['-C', nb, 'config', 'user.name', 't']);
+      execFileSync('git', ['-C', nb, 'remote', 'add', 'origin', rem]);
+      writeFileSync(join(nb, 'init.md'), '+1\tinit\n');
+      execFileSync('git', ['-C', nb, 'add', '.']);
+      execFileSync('git', ['-C', nb, 'commit', '-qm', 'init']);
+      writeFileSync(join(nb, 'a.md'), '+1\tnew\n');
+
+      const r = spawnSync('bash', [script], {
+        cwd: base,
+        env: { ...process.env, NB_DIR: 'nb' },
+        encoding: 'utf-8',
+      });
+      expect(r.status).toBe(0);
+      expect(r.stderr).toBe('');
+      expect(existsSync(join(nb, 'nb'))).toBe(false);
+      expect(existsSync(join(nb, '.nb-git.lock'))).toBe(false);
+      const log = readFileSync(join(nb, '.nb-backup.log'), 'utf-8');
+      expect(log).toContain('committed straggler changes');
+      expect(log).toContain('pushed main OK');
+      expect(execFileSync('git', ['-C', rem, 'show', 'main:a.md'], { encoding: 'utf-8' })).toBe('+1\tnew\n');
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('nb-backup.sh scrubs inherited GIT_* env vars (issue #652)', () => {
+  test('ignores inherited GIT_DIR, GIT_WORK_TREE, and GIT_INDEX_FILE pointing at another repo', () => {
+    const base = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-gitenv-'));
+    const nb = join(base, 'nb');
+    const decoy = join(base, 'decoy');
+    try {
+      for (const r of [nb, decoy]) {
+        mkdirSync(r);
+        execFileSync('git', ['init', '-q', '-b', 'main', r]);
+        execFileSync('git', ['-C', r, 'config', 'user.email', 't@t']);
+        execFileSync('git', ['-C', r, 'config', 'user.name', 't']);
+        writeFileSync(join(r, 'init.md'), 'x\n');
+        execFileSync('git', ['-C', r, 'add', '.']);
+        execFileSync('git', ['-C', r, 'commit', '-qm', 'init']);
+      }
+      writeFileSync(join(nb, 'a.md'), '+1\tnb\n');
+      writeFileSync(join(decoy, 'secret.txt'), 'decoy\n');
+
+      const r = spawnSync('bash', [script], {
+        env: {
+          ...process.env,
+          NB_DIR: nb,
+          GIT_DIR: join(decoy, '.git'),
+          GIT_WORK_TREE: decoy,
+          GIT_INDEX_FILE: join(decoy, '.git', 'index'),
+        },
+        encoding: 'utf-8',
+      });
+      expect(r.status).toBe(0);
+      expect(execFileSync('git', ['-C', nb, 'rev-list', '--count', 'HEAD'], { encoding: 'utf-8' }).trim()).toBe('2');
+      expect(execFileSync('git', ['-C', nb, 'show', '--name-only', '--format=', 'HEAD'], { encoding: 'utf-8' })).toContain('a.md');
+      expect(execFileSync('git', ['-C', decoy, 'rev-list', '--count', 'HEAD'], { encoding: 'utf-8' }).trim()).toBe('1');
+      expect(execFileSync('git', ['-C', decoy, 'status', '--porcelain'], { encoding: 'utf-8' }).trim()).toBe('?? secret.txt');
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('nb-backup.sh security and portability edge cases (issue #660)', () => {
+  test('ownerless lock with fresh or zero birthtime is NOT stolen', () => {
+    const lock = join(dir, '.nb-git.lock');
+    writeFileSync(join(dir, 'shelf.md'), 'lesson\n', 'utf-8');
+    mkdirSync(lock);
+    const old = new Date(Date.now() - 120_000);
+    utimesSync(lock, old, old);
+
+    // On Linux (where utimesSync leaves birthtime fresh), verify the unmocked path refuses to steal.
+    if (lstatSync(lock).birthtimeMs > 0 && Date.now() - lstatSync(lock).birthtimeMs < 10_000) {
+      const r0 = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: dir, NB_BACKUP_GIT_LOCK_WAIT: '0' }, encoding: 'utf-8' });
+      expect(r0.status).toBe(0);
+      expect(existsSync(lock)).toBe(true);
+      expect(existsSync(join(lock, 'reap'))).toBe(false);
+    }
+
+    // Shim stat so both Linux and macOS (APFS utimes back-dates st_birthtime) deterministically
+    // exercise fresh birthtime (now) and zero/unsupported birthtime (0).
+    const bin = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-stat-'));
+    const gnuFMarker = join(bin, 'gnu-f-called');
+    const birthCalls = join(bin, 'birth-calls');
+    try {
+      const realStat = execFileSync('bash', ['-c', 'command -v stat'], { encoding: 'utf-8' }).trim();
+      const isGnuStat = spawnSync(realStat, ['--version'], { stdio: 'ignore' }).status === 0;
+      const nowSec = Math.floor(Date.now() / 1000);
+      writeFileSync(
+        join(bin, 'stat'),
+        `#!/bin/sh
+if [ "$1" = "--version" ]; then exec "${realStat}" "$@"; fi
+if [ "${isGnuStat ? '1' : '0'}" = "1" ] && [ "$1" = "-f" ]; then : > "${gnuFMarker}"; exit 1; fi
+if [ "$1" = "-c" ] && [ "$2" = "%W" ]; then echo "$FAKE_BIRTH" >> "${birthCalls}"; echo "$FAKE_BIRTH"; exit 0; fi
+if [ "$1" = "-f" ] && [ "$2" = "%B" ]; then echo "$FAKE_BIRTH" >> "${birthCalls}"; echo "$FAKE_BIRTH"; exit 0; fi
+exec "${realStat}" "$@"
+`,
+        { mode: 0o755 },
+      );
+
+      for (const fakeBirth of [String(nowSec), '0']) {
+        // Re-age lock mtime before each run because the prior mkdir/rmdir of `reap` bumped it to now.
+        utimesSync(lock, old, old);
+        const r = spawnSync('bash', [script], {
+          env: { ...process.env, NB_DIR: dir, NB_BACKUP_GIT_LOCK_WAIT: '0', FAKE_BIRTH: fakeBirth, PATH: `${bin}:${process.env.PATH ?? ''}` },
+          encoding: 'utf-8',
+        });
+        expect(r.status).toBe(0);
+        expect(existsSync(gnuFMarker)).toBe(false);
+        expect(existsSync(lock)).toBe(true);
+        expect(existsSync(join(lock, 'reap'))).toBe(false);
+      }
+      // Prove both iterations (fresh nowSec and 0) genuinely reached lock_birthtime inside `reap` (pre-check + inside reap = >= 2 each).
+      const seen = readFileSync(birthCalls, 'utf-8').trim().split('\n');
+      expect(seen.filter((x) => x === String(nowSec)).length).toBeGreaterThanOrEqual(2);
+      expect(seen.filter((x) => x === '0').length).toBeGreaterThanOrEqual(2);
+    } finally {
+      rmSync(bin, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(process.platform === 'win32')('refuses symlinked .gitignore and deduplicates CRLF .gitignore entries', () => {
+    const outside = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-gi-'));
+    try {
+      const victim = join(outside, 'victim.txt');
+      writeFileSync(victim, 'untouched\n');
+      symlinkSync(victim, join(dir, '.gitignore'));
+      writeFileSync(join(dir, 'a.md'), 'lesson\n');
+      const rSym = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8' });
+      expect(rSym.status).toBe(0);
+      expect(readFileSync(victim, 'utf-8')).toBe('untouched\n');
+      expect(readFileSync(join(dir, '.nb-backup.log'), 'utf-8')).toContain('symlink');
+
+      unlinkSync(join(dir, '.gitignore'));
+      const crlf = ['.nb-usage.log*', '.nb.lock', '*.tmp', '.retro-*', '.nb-backup.*'].join('\r\n') + '\r\n';
+      writeFileSync(join(dir, '.gitignore'), crlf);
+      writeFileSync(join(dir, 'b.md'), 'lesson2\n');
+      const rCrlf = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8' });
+      expect(rCrlf.status).toBe(0);
+      const after = readFileSync(join(dir, '.gitignore'), 'utf-8');
+      expect(after).toBe(crlf);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  test('supports linked git worktree (.git file), non-origin sole remote, and fails loudly when lock fd cannot open', () => {
+    const base = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-wt-'));
+    const mainRepo = join(base, 'main');
+    const wt = join(base, 'wt');
+    const rem = join(base, 'backup.git');
+    try {
+      mkdirSync(mainRepo);
+      execFileSync('git', ['init', '-q', '-b', 'main', '--bare', rem]);
+      execFileSync('git', ['init', '-q', '-b', 'main', mainRepo]);
+      execFileSync('git', ['-C', mainRepo, 'config', 'user.email', 't@t']);
+      execFileSync('git', ['-C', mainRepo, 'config', 'user.name', 't']);
+      writeFileSync(join(mainRepo, 'init.md'), 'init\n');
+      execFileSync('git', ['-C', mainRepo, 'add', '.']);
+      execFileSync('git', ['-C', mainRepo, 'commit', '-qm', 'init']);
+      execFileSync('git', ['-C', mainRepo, 'worktree', 'add', '-q', '-b', 'wt', wt]);
+      execFileSync('git', ['-C', wt, 'remote', 'add', 'backup', rem]);
+      writeFileSync(join(wt, 'wt.md'), 'worktree lesson\n');
+
+      const r = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: wt }, encoding: 'utf-8' });
+      expect(r.status).toBe(0);
+      expect(r.stderr).not.toContain('is not a git repo');
+      expect(execFileSync('git', ['-C', rem, 'show', 'wt:wt.md'], { encoding: 'utf-8' })).toBe('worktree lesson\n');
+
+      if (hasFlock) {
+        const lockDir = join(wt, '.nb-backup.lock');
+        mkdirSync(lockDir);
+        const env: NodeJS.ProcessEnv = { ...process.env, NB_DIR: wt };
+        delete env.XDG_RUNTIME_DIR;
+        const rLock = spawnSync('bash', [script], { env, encoding: 'utf-8' });
+        expect(rLock.status).toBe(1);
+        expect(readFileSync(join(wt, '.nb-backup.log'), 'utf-8')).toContain('cannot open lock file');
+        expect(readFileSync(join(wt, '.nb-backup.log'), 'utf-8')).not.toContain('another nb-backup run is in progress');
+      }
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 });

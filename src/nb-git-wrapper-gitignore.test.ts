@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, symlinkSync, lstatSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -171,6 +171,40 @@ describe('nb-git-wrapper default .gitignore seeding (issue #252)', () => {
       .split('\n')
       .filter((l) => l.length > 0);
     expect(seeded).toEqual(recipeGitignorePatterns());
+  });
+
+  test.skipIf(process.platform === 'win32')('refuses to follow a dangling or live .gitignore symlink (issue #660)', () => {
+    if (!gitAvailable) return;
+    initRepo();
+    const outside = mkdtempSync(join(tmpdir(), 'nb-wrapper-gi-sym-'));
+    try {
+      const dangling = join(outside, 'created.txt');
+      symlinkSync(dangling, join(dir, '.gitignore'));
+      runWrapper('add', 'demo', 'first lesson with dangling symlink');
+      expect(existsSync(dangling)).toBe(false);
+      expect(lstatSync(join(dir, '.gitignore')).isSymbolicLink()).toBe(true);
+
+      const victim = join(outside, 'victim.txt');
+      writeFileSync(victim, 'original\n');
+      unlinkSync(join(dir, '.gitignore'));
+      symlinkSync(victim, join(dir, '.gitignore'));
+      runWrapper('add', 'demo', 'second lesson with live symlink');
+      expect(readFileSync(victim, 'utf-8')).toBe('original\n');
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  test('failed shelf git add (ignored *.md) leaves .gitignore and stray files unstaged (issue #660)', () => {
+    if (!gitAvailable) return;
+    initRepo();
+    writeFileSync(join(dir, '.gitignore'), '*.md\n');
+    git('add', '.gitignore');
+    git('commit', '-qm', 'ignore md');
+    writeFileSync(join(dir, 'stray.txt'), 'leave me unstaged\n');
+    runWrapper('add', 'alpha', 'ignored shelf lesson');
+    expect(git('diff', '--cached', '--name-only').trim()).toBe('');
+    expect(readFileSync(join(dir, 'alpha.md'), 'utf-8')).toContain('ignored shelf lesson');
   });
 });
 

@@ -173,4 +173,38 @@ describe('nb-backup.sh refuses to conclude a conflicted merge/rebase (issue #399
     expect(log).toContain('committed straggler changes');
     expect(remoteReview()).toContain('fine');
   });
+
+  test.each(['main', 'master'])('empty repo on unborn %s branch pushes initial commit cleanly (issue #650)', (branch) => {
+    const r2 = join(tmp, `r-${branch}.git`);
+    const nb = join(tmp, `nb-${branch}`);
+    git(tmp, 'init', '-q', '-b', branch, '--bare', r2);
+    git(tmp, 'init', '-q', '-b', branch, nb);
+    git(nb, 'config', 'user.email', 't@t');
+    git(nb, 'config', 'user.name', 't');
+    git(nb, 'remote', 'add', 'origin', r2);
+    writeFileSync(join(nb, 'a.md'), '+1\thello\n');
+    const r = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: nb }, encoding: 'utf-8' });
+    const log = readFileSync(join(nb, '.nb-backup.log'), 'utf-8');
+    expect(r.status).toBe(0);
+    expect(log).toContain(`pushed ${branch} OK`);
+    expect(log).not.toContain('invalid refspec');
+    expect(git(r2, 'show', `${branch}:a.md`).stdout).toBe('+1\thello\n');
+  });
+
+  test.each(['CHERRY_PICK_HEAD', 'REVERT_HEAD'])('%s in progress: exits non-zero, preserves marker, does not commit or push (issue #660)', (marker) => {
+    writeFileSync(join(a, 'review.md'), '+1\tbase\n');
+    git(a, 'add', '-A');
+    git(a, 'commit', '-qm', 'init');
+    git(a, 'push', '-q', 'origin', 'main');
+    const before = remoteReview();
+    writeFileSync(join(a, '.git', marker), '0'.repeat(40) + '\n');
+    writeFileSync(join(a, 'new.md'), '+1\tstraggler\n');
+    const { status, log } = run();
+    expect(status).not.toBe(0);
+    expect(log).toContain(`MERGE IN PROGRESS (${marker} present)`);
+    expect(log).not.toContain('committed straggler');
+    expect(log).not.toContain('pushed');
+    expect(existsSync(join(a, '.git', marker))).toBe(true);
+    expect(remoteReview()).toBe(before);
+  });
 });

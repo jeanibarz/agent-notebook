@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeEach, afterEach } from 'vitest';
-import { chmodSync, linkSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, ftruncateSync, linkSync, mkdirSync, mkdtempSync, openSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -858,5 +858,157 @@ describe('nb-janitor resilience, prototype safety and rotation dedup', () => {
     expect(pipeResult.bytes).toBeGreaterThan(0);
     expect(pipeResult.code).toBe(0);
     expect(pipeResult.stderr).toBe('');
+  });
+
+  test.skipIf(isWin)('symlink, FIFO, directory, and >16 MiB shelf files are skipped safely (issue #649)', () => {
+    const outside = mkdtempSync(join(tmpdir(), 'agent-notebook-janitor-secret-'));
+    try {
+      const secret = join(outside, 'secret.txt');
+      writeFileSync(secret, '1\tSUPER SECRET TOKEN value alpha beta gamma\n', 'utf-8');
+      symlinkSync(secret, join(dir, 'alpha.md'));
+      symlinkSync(secret, join(dir, 'alpha@one.md'));
+      writeFileSync(join(dir, 'alpha@two.md'), '1\tSUPER SECRET TOKEN value alpha beta gamma\n', 'utf-8');
+
+      const rSym = spawnSync('node', [janitor, '--json'], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8', timeout: 5000 });
+      expect(rSym.status).toBe(0);
+      const parsedSym = JSON.parse(rSym.stdout);
+      expect(parsedSym.notebooks).toBe(1);
+      expect(parsedSym.crossShelfDups).toEqual([]);
+      expect(parsedSym.skipped).toEqual(
+        expect.arrayContaining([
+          { shelf: 'alpha', code: 'ELOOP' },
+          { shelf: 'alpha@one', code: 'ELOOP' },
+        ]),
+      );
+
+      // FIFO must not block.
+      const mk = spawnSync('mkfifo', [join(dir, 'pipe.md')], { encoding: 'utf-8' });
+      if (mk.status === 0) {
+        const rFifo = spawnSync('node', [janitor, '--json'], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8', timeout: 5000 });
+        expect(rFifo.status).toBe(0);
+        const parsedFifo = JSON.parse(rFifo.stdout);
+        expect(parsedFifo.skipped).toEqual(expect.arrayContaining([{ shelf: 'pipe', code: 'ENXIO' }]));
+        rmSync(join(dir, 'pipe.md'));
+      }
+
+      // Directory named `<shelf>.md` records EISDIR.
+      mkdirSync(join(dir, 'ops.md'));
+      // Sparse file exceeding SHELF_MAX_BYTES (16 MiB) records EFBIG without full read.
+      const bigPath = join(dir, 'big.md');
+      const bfd = openSync(bigPath, 'w');
+      try {
+        ftruncateSync(bfd, 16 * 1024 * 1024 + 1);
+      } finally {
+        closeSync(bfd);
+      }
+
+      const rAll = spawnSync('node', [janitor, '--json'], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8', timeout: 5000 });
+      expect(rAll.status).toBe(0);
+      const parsedAll = JSON.parse(rAll.stdout);
+      expect(parsedAll.notebooks).toBe(1);
+      expect(parsedAll.skipped).toEqual(
+        expect.arrayContaining([
+          { shelf: 'alpha', code: 'ELOOP' },
+          { shelf: 'alpha@one', code: 'ELOOP' },
+          { shelf: 'ops', code: 'EISDIR' },
+          { shelf: 'big', code: 'EFBIG' },
+        ]),
+      );
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('nb-janitor correctness fixes (issue #661)', () => {
+  test('§8 blocks nb move into invalid/reserved or unreadable bare <base> shelves', () => {
+    const lesson = '1\tshared lesson across scopes for base blocking test\n';
+    writeFileSync(join(dir, 'con@alpha.md'), lesson, 'utf-8');
+    writeFileSync(join(dir, 'con@beta.md'), lesson, 'utf-8');
+    writeFileSync(join(dir, 'ops@alpha.md'), lesson, 'utf-8');
+    writeFileSync(join(dir, 'ops@beta.md'), lesson, 'utf-8');
+    mkdirSync(join(dir, 'ops.md'));
+
+    const r = spawnSync('node', [janitor, '--json'], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8' });
+    expect(r.status).toBe(0);
+    const parsed = JSON.parse(r.stdout);
+    const byBase = new Map<string, { blocked: string | null; commands: string[] }>(
+      parsed.crossShelfDups.map((d: { base: string; blocked: string | null; commands: string[] }) => [d.base, d]),
+    );
+    expect(byBase.get('con')).toMatchObject({ blocked: 'invalid-base', commands: [] });
+    expect(byBase.get('ops')).toMatchObject({ blocked: 'unreadable', commands: [] });
+
+    const human = runHuman();
+    expect(human).toContain('not a valid shelf name');
+    expect(human).toContain('could not be read');
+  });
+
+  test('§1 counts merge and split evictions without counting merge/split as relearned', () => {
+    writeFileSync(join(dir, 'alpha.md'), '1\ta lesson\n', 'utf-8');
+    seed([
+      `${TS}\talpha\tmerge\tok\t2ms\ts1\te9\tmerged\t\te1:3`,
+      `${TS}\talpha\tsplit\tok\t2ms\ts1\te1\tsplit\t\te2:2`,
+    ]);
+    const r = JSON.parse(execFileSync('node', [janitor, '--json'], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8' }));
+    expect(r.lostLessons).toEqual([{ shelf: 'alpha', stillVoted: 2, relearned: 0 }]);
+  });
+
+  test('CLI flags accept --sim 0, --days 0 (clamped to 1), and --flag=value syntax', () => {
+    writeFileSync(join(dir, 'alpha.md'), '1\talpha unique one\n1\tbravo unique two\n', 'utf-8');
+    const rSpace = JSON.parse(
+      execFileSync('node', [janitor, '--json', '--sim', '0', '--days', '0'], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8' }),
+    );
+    expect(rSpace.lessonDups).toHaveLength(1);
+    expect(rSpace.usageWindow.requestedDays).toBe(1);
+
+    const rEq = JSON.parse(
+      execFileSync('node', [janitor, '--json', '--sim=0', '--days=0'], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8' }),
+    );
+    expect(rEq.lessonDups).toHaveLength(1);
+    expect(rEq.usageWindow.requestedDays).toBe(1);
+  });
+
+  test('§§6 and 7 exclude corrupt NaN timestamps, failed/no-shelf shows, and parse CRLF usage rows', () => {
+    writeFileSync(join(dir, 'alpha.md'), '1\ta lesson\n', 'utf-8');
+    const crlfRows = [
+      `not-a-date\talpha\tvote\tok\t2ms\ts1\te1\tup`,
+      `${TS}\talpha\tvote\tok\t2ms\ts1\te2\tup`,
+      `${TS}\talpha\tshow\tok\t2ms\ts2\t\tno-shelf`,
+      `${TS}\talpha\tshow\terror\t2ms\ts3\t\t`,
+      `${TS}\tghost\tshow\tok\t2ms\ts4\t\tno-shelf`,
+      `not-a-date\talpha\tshow\tok\t2ms\ts5\t\t`,
+      `${TS}\talpha\tshow\tok\t2ms\ts6\t\t`,
+      `${TS}\tbravo\tshow\tok\t2ms\ts6\t\t`,
+    ];
+    writeFileSync(join(dir, '.nb-usage.log'), crlfRows.join('\r\n') + '\r\n', 'utf-8');
+    const r = JSON.parse(execFileSync('node', [janitor, '--json'], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8' }));
+    expect(r.curation.windowUpvotes).toBe(1);
+    // §7 excludes NaN timestamp (s5), no-shelf (s2, s4), and non-ok status (s3), leaving only s6.
+    expect(r.undescribed.shelves).toEqual([{ shelf: 'alpha', browseWithoutUse: 1 }]);
+    // §5 has no --days window (counts s5 + s6 = 2), but excludes no-shelf (s2, s4) and error (s3).
+    expect(r.coAccess.sessions).toBe(2);
+    expect(r.coAccess.isolated).toEqual([]);
+    expect(r.coAccess.highPairs).toEqual([]);
+  });
+
+  test('empty phantom shelves (no lessons, no # desc:) are excluded like nb list', () => {
+    writeFileSync(join(dir, 'real.md'), '# scope: global\n1\tone real lesson\n', 'utf-8');
+    writeFileSync(join(dir, 'described-only.md'), '# desc: keep me even empty\n', 'utf-8');
+    writeFileSync(join(dir, 'phantom.md'), '# scope: global\n', 'utf-8');
+    const r = JSON.parse(execFileSync('node', [janitor, '--json'], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8' }));
+    expect(r.notebooks).toBe(2);
+    expect(r.undescribed.shelves.map((s: { shelf: string }) => s.shelf)).toEqual(['real']);
+  });
+
+  test('§6 prose handles zero upvotes with non-zero downvotes accurately', () => {
+    writeFileSync(join(dir, 'v.md'), '1\ta lesson\n', 'utf-8');
+    seed([
+      `${TS}\tv\tvote\tok\t2ms\ts1\te1\tdown`,
+      `${TS}\tv\tvote\tok\t2ms\ts2\te1\tdown`,
+    ]);
+    const human = runHuman();
+    expect(human).toContain('0 upvote(s), 2 downvote(s)');
+    expect(human).toContain('no upvotes recorded in the window');
+    expect(human).not.toContain('downvotes are rare relative to upvotes');
   });
 });

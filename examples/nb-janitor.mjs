@@ -54,7 +54,7 @@
 //
 // PORTABILITY: pure Node, zero dependencies; git is optional (section 4 degrades).
 
-import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { execFileSync } from 'node:child_process';
@@ -63,12 +63,18 @@ import { createHash } from 'node:crypto';
 // ---- args -----------------------------------------------------------------
 const argv = process.argv.slice(2);
 const flag = (name, dflt) => {
-  const i = argv.indexOf(name);
-  return i >= 0 && argv[i + 1] != null ? argv[i + 1] : dflt;
+  const prefix = `${name}=`;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === name && argv[i + 1] != null) return argv[i + 1];
+    if (argv[i].startsWith(prefix)) return argv[i].slice(prefix.length);
+  }
+  return dflt;
 };
 const JSON_OUT = argv.includes('--json');
-const DAYS = Math.max(1, Number.parseInt(flag('--days', '30'), 10) || 30);
-const SIM = Math.min(1, Math.max(0, Number.parseFloat(flag('--sim', '0.6')) || 0.6));
+const parsedDays = Number.parseInt(flag('--days', '30'), 10);
+const DAYS = Math.max(1, Number.isFinite(parsedDays) ? parsedDays : 30);
+const parsedSim = Number.parseFloat(flag('--sim', '0.6'));
+const SIM = Math.min(1, Math.max(0, Number.isFinite(parsedSim) ? parsedSim : 0.6));
 /** Expand a leading `~` / `~/…` (and `~\\…` on Windows) exactly like the package's
  *  `expandHomeDir` (issue #334): `NB_DIR` set where no shell expands it (settings.json
  *  `env`, systemd, cron) must not become a literal `~` directory. `~user/…` is left alone. */
@@ -153,6 +159,95 @@ function isShelfName(name) {
     !WINDOWS_RESERVED_DEVICE.test(name.split('.')[0])
   );
 }
+const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+const O_NONBLOCK = fsConstants.O_NONBLOCK ?? 0;
+// Mirror core `SHELF_MAX_BYTES` (src/notebook.ts, issue #626 / #649).
+const SHELF_MAX_BYTES = 16 * 1024 * 1024;
+
+function errnoError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+/**
+ * Open a regular file safely without following symlinks or blocking on FIFOs
+ * (mirrors `src/notebook.ts` `readShelfFile`, issues #625 and #649).
+ */
+function openRegularForRead(file) {
+  let fd;
+  try {
+    const st = lstatSync(file);
+    if (st.isDirectory()) return { fd: null, code: 'EISDIR', nonRegular: true };
+    if (st.isSymbolicLink()) return { fd: null, code: 'ELOOP', nonRegular: false };
+    if (!st.isFile()) return { fd: null, code: 'ENXIO', nonRegular: true };
+    fd = openSync(file, fsConstants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    const fst = fstatSync(fd);
+    if (fst.isDirectory()) {
+      closeSync(fd);
+      return { fd: null, code: 'EISDIR', nonRegular: true };
+    }
+    if (!fst.isFile()) {
+      closeSync(fd);
+      return { fd: null, code: 'ENXIO', nonRegular: true };
+    }
+    if (O_NOFOLLOW === 0) {
+      try {
+        const again = lstatSync(file);
+        if (again.isSymbolicLink()) {
+          closeSync(fd);
+          return { fd: null, code: 'ELOOP', nonRegular: false };
+        }
+        if (!again.isFile()) {
+          closeSync(fd);
+          return { fd: null, code: 'ENXIO', nonRegular: true };
+        }
+      } catch (e) {
+        if (e?.code !== 'ENOENT') {
+          closeSync(fd);
+          return { fd: null, code: e?.code ?? 'error', nonRegular: false };
+        }
+      }
+    }
+    return { fd, code: null, nonRegular: false, size: fst.size };
+  } catch (e) {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+    return { fd: null, code: e?.code ?? 'error', nonRegular: false };
+  }
+}
+
+/**
+ * Read a file descriptor completely as UTF-8 while enforcing `maxBytes`
+ * (mirrors `src/notebook.ts` `readShelfFile`, issue #649).
+ */
+function readBoundedUtf8(fd, file, maxBytes, sizeHint) {
+  if (sizeHint > maxBytes) {
+    throw errnoError('EFBIG', `EFBIG: file '${file}' exceeds maximum size of ${maxBytes} bytes`);
+  }
+  const cap = maxBytes + 1;
+  let total = 0;
+  const chunks = [];
+  const chunkSize = Math.min(cap, Math.max(4096, Math.min(sizeHint + 1, 64 * 1024)));
+  while (total < cap) {
+    const want = Math.min(chunkSize, cap - total);
+    const buf = Buffer.allocUnsafe(want);
+    const n = readSync(fd, buf, 0, want, total);
+    if (n === 0) break;
+    chunks.push(n === want ? buf : buf.subarray(0, n));
+    total += n;
+  }
+  if (total > maxBytes) {
+    throw errnoError('EFBIG', `EFBIG: file '${file}' exceeds maximum size of ${maxBytes} bytes`);
+  }
+  return chunks.length === 0
+    ? ''
+    : chunks.length === 1
+      ? chunks[0].toString('utf-8')
+      : Buffer.concat(chunks, total).toString('utf-8');
+}
+
 function readNotebooks(dir) {
   let files = [];
   try {
@@ -168,14 +263,20 @@ function readNotebooks(dir) {
   const skipped = [];
   for (const f of files) {
     const shelf = f.slice(0, -3);
+    const file = join(dir, f);
     let lessons = [];
     let described = false; // has an explicit `# desc:` trigger line (vs an auto-fallback)
+    const opened = openRegularForRead(file);
+    if (opened.fd === null) {
+      skipped.push({ shelf, code: opened.code ?? 'error' });
+      continue;
+    }
     try {
       // Parse like nb's readShelf: strip one leading BOM (U+FEFF) and split on `\r?\n` so a BOM-adding
       // editor or a CRLF checkout reads like a plain file, and treat only the LEADING run of `# key:` lines
       // as metadata (a later `#` line is a lesson to nb). Otherwise a BOM-prefixed `# desc:` would be read
       // as a lesson here, and section 8 would print an id nb does not know.
-      const raw = readFileSync(join(dir, f), 'utf-8');
+      const raw = readBoundedUtf8(opened.fd, file, SHELF_MAX_BYTES, opened.size ?? 0);
       const rawLines = (raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw).split(/\r?\n/);
       // A `# desc:` line in the leading metadata block is the shelf's trigger —
       // "the situation in which you should open me". Its presence (not its text)
@@ -202,7 +303,12 @@ function readNotebooks(dir) {
       // undescribed (section 7) or silently treated as empty; surface them instead.
       skipped.push({ shelf, code: e?.code ?? 'error' });
       continue;
+    } finally {
+      try { closeSync(opened.fd); } catch { /* ignore */ }
     }
+    // Match `nb list` (src/notebook.ts): a file with no lessons and no `# desc:`
+    // (e.g. only `# scope: global`) is not a listed shelf (issue #661).
+    if (lessons.length === 0 && !described) continue;
     notebooks.push({ shelf, lessons, described });
   }
   return { notebooks, skipped };
@@ -262,47 +368,17 @@ function editSim(a, b, minSim = 0) {
 // verify fstat(fd).isFile(), read only the tail within the byte budget, open live first
 // and skip `.1` when its bigint (ino, dev) matches live (rotation between the two opens),
 // parse each generation separately, and keep the newest USAGE_RING rows.
-const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
-const O_NONBLOCK = fsConstants.O_NONBLOCK ?? 0;
 const USAGE_BYTE_BUDGET = Math.min(64 * 1024 * 1024, Math.max(1024 * 1024, USAGE_RING * 1024));
 
 function openUsageForRead(file) {
-  let fd;
-  try {
-    const st = lstatSync(file);
-    if (st.isSymbolicLink()) return { fd: null, warning: `nb-janitor: skipped ${file} (ELOOP)` };
-    if (!st.isFile()) return { fd: null, warning: `nb-janitor: skipped ${file} (not a regular file)` };
-    fd = openSync(file, fsConstants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-    if (!fstatSync(fd).isFile()) {
-      closeSync(fd);
-      return { fd: null, warning: `nb-janitor: skipped ${file} (not a regular file)` };
-    }
-    if (O_NOFOLLOW === 0) {
-      try {
-        const again = lstatSync(file);
-        if (!again.isFile()) {
-          closeSync(fd);
-          return { fd: null, warning: `nb-janitor: skipped ${file} (not a regular file)` };
-        }
-      } catch (e) {
-        if (e?.code !== 'ENOENT') {
-          closeSync(fd);
-          return { fd: null, warning: `nb-janitor: cannot read ${file} (${e?.code ?? 'error'})` };
-        }
-      }
-    }
-    return { fd, warning: null };
-  } catch (e) {
-    if (fd !== undefined) {
-      try { closeSync(fd); } catch { /* ignore */ }
-    }
-    const code = e?.code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return { fd: null, warning: null };
-    if (code === 'ELOOP' || code === 'ENXIO' || code === 'EISDIR') {
-      return { fd: null, warning: `nb-janitor: skipped ${file} (${code})` };
-    }
-    return { fd: null, warning: `nb-janitor: cannot read ${file} (${code ?? 'error'})` };
+  const { fd, code, nonRegular } = openRegularForRead(file);
+  if (fd !== null) return { fd, warning: null };
+  if (code === 'ENOENT' || code === 'ENOTDIR') return { fd: null, warning: null };
+  if (nonRegular) return { fd: null, warning: `nb-janitor: skipped ${file} (not a regular file)` };
+  if (code === 'ELOOP' || code === 'ENXIO' || code === 'EISDIR') {
+    return { fd: null, warning: `nb-janitor: skipped ${file} (${code})` };
   }
+  return { fd: null, warning: `nb-janitor: cannot read ${file} (${code ?? 'error'})` };
 }
 
 function readTail(fd, maxBytes) {
@@ -326,7 +402,7 @@ function readTail(fd, maxBytes) {
 function parseUsageLines(text) {
   const rows = [];
   if (text === '') return rows;
-  for (const line of text.split('\n')) {
+  for (const line of text.split(/\r?\n/)) {
     if (line.trim() === '') continue;
     // columns: ts, shelf, command, status, ms, session, entry-ids, outcome, collided, evicted, …
     const [ts, shelf, command, status, , session = '', entries = '', outcome = '', , evicted = ''] = line.split('\t');
@@ -475,14 +551,15 @@ const LOSS_MIN = 2; // one loss is ordinary churn; repeated losses are the signa
 const fullShelves = notebooks.filter((nb) => nb.lessons.length >= MAX_LINES).map((nb) => nb.shelf);
 const lossByShelf = new Map();
 const evictedBefore = new Map(); // shelf → ids evicted earlier in the log
+const EVICTING_COMMANDS = new Set(['add', 'merge', 'split']);
 for (const r of usage) {
-  if (r.command !== 'add') continue;
-  const inWindow = now - r.t <= DAYS * 86400000;
+  if (!EVICTING_COMMANDS.has(r.command)) continue;
+  const inWindow = Number.isFinite(r.t) && now - r.t <= DAYS * 86400000;
   let seen = evictedBefore.get(r.shelf);
   if (!seen) { seen = new Set(); evictedBefore.set(r.shelf, seen); }
   let loss = lossByShelf.get(r.shelf);
   if (!loss) { loss = { shelf: r.shelf, stillVoted: 0, relearned: 0 }; lossByShelf.set(r.shelf, loss); }
-  if (inWindow && r.outcome === 'accepted' && r.entries.some((id) => seen.has(id))) loss.relearned++;
+  if (inWindow && r.command === 'add' && r.outcome === 'accepted' && r.entries.some((id) => seen.has(id))) loss.relearned++;
   for (const ev of r.evicted) {
     if (inWindow && ev.score > 1) loss.stillVoted++;
     seen.add(ev.id);
@@ -641,7 +718,7 @@ const COACCESS_MIN_RATIO = 0.8; // "almost always opened together"
 const COACCESS_MAX_ROWS = 25; // cap each list like section 3
 const sessionShelves = new Map(); // session → Set of shelves `show`n in it (non-blank sessions only)
 for (const r of usage) {
-  if (r.command !== 'show' || r.session === '' || r.shelf === '') continue;
+  if (r.command !== 'show' || !r.ok || r.outcome === 'no-shelf' || r.session === '' || r.shelf === '' || r.shelf === '-') continue;
   let set = sessionShelves.get(r.session);
   if (!set) { set = new Set(); sessionShelves.set(r.session, set); }
   set.add(r.shelf);
@@ -726,7 +803,7 @@ const FLOOR_MIN_FRACTION = 0.5; // …and they dominate the shelf
 let upvotes = 0;
 let downvotes = 0;
 for (const r of usage) {
-  if (now - r.t > DAYS * 86400000 || r.command !== 'vote') continue;
+  if (!Number.isFinite(r.t) || now - r.t > DAYS * 86400000 || r.command !== 'vote') continue;
   // A batch vote logs ONE row listing every landed id: one vote per id, and at
   // least one for a legacy row with no ids (matches `nb stats`, #373).
   const n = Math.max(1, r.entries.length);
@@ -754,10 +831,10 @@ const bwuByShelf = new Map();
 {
   const seen = new Map(); // session\tshelf → { shown, voted }
   for (const r of usage) {
-    if (now - r.t > DAYS * 86400000) continue;
+    if (!Number.isFinite(r.t) || now - r.t > DAYS * 86400000) continue;
     if (r.session === '' || r.shelf === '' || r.shelf === '-') continue;
-    const isShow = r.command === 'show';
-    const isVote = r.command === 'vote' && (r.outcome === 'up' || r.outcome === 'down');
+    const isShow = r.command === 'show' && r.ok && r.outcome !== 'no-shelf';
+    const isVote = r.command === 'vote' && r.ok && (r.outcome === 'up' || r.outcome === 'down');
     if (!isShow && !isVote) continue;
     const k = `${r.session}\t${r.shelf}`;
     const cur = seen.get(k) ?? { shown: false, voted: false };
@@ -790,6 +867,7 @@ const undescribed = { computed: undescribedComputed, shelves: undescribedShelves
 //    holds the lesson, only the `rm`s remain. (`duplicate` is a `nb merge` reason
 //    code, not an `rm` one, so the rm carries it as `--note`.)
 const conflictedShelves = new Set(notebooks.filter((n) => n.lessons.some((e) => e.marker)).map((n) => n.shelf));
+const skippedSet = new Set(skippedShelves.map((s) => s.shelf));
 const lowerShelfCounts = new Map();
 for (const n of notebooks) {
   const low = n.shelf.toLowerCase();
@@ -801,11 +879,15 @@ for (const base of sortedBases) {
   // shared shelf counts as a holder too (then only the `@` copies are left to drop).
   const hasBase = shelfKeys.has(base);
   const baseLowerCount = lowerShelfCounts.get(base.toLowerCase()) ?? 0;
-  const baseBlocked = conflictedShelves.has(base)
-    ? 'conflict'
-    : baseLowerCount > (hasBase ? 1 : 0)
-      ? 'case-variant'
-      : null;
+  const baseBlocked = !isShelfName(base)
+    ? 'invalid-base'
+    : skippedSet.has(base)
+      ? 'unreadable'
+      : conflictedShelves.has(base)
+        ? 'conflict'
+        : baseLowerCount > (hasBase ? 1 : 0)
+          ? 'case-variant'
+          : null;
   const holderShelves = [...scopedByBase.get(base).map((m) => m.shelf), ...(hasBase ? [base] : [])];
   const holders = new Map(); // dedupKey → [{ shelf, id, score, text }]
   for (const shelf of holderShelves)
@@ -1008,12 +1090,15 @@ else {
 }
 
 H('6. Curation: unreinforced lessons at the +1 floor (last ' + DAYS + 'd)');
-out.push(
-  `  ${upvotes} upvote(s), ${downvotes} downvote(s) in the window — ` +
-    (downvotes === 0
-      ? 'downvoting is unused, so a wrong lesson only leaves when its shelf fills and ages out.'
-      : 'downvotes are rare relative to upvotes.'),
-);
+const voteNote =
+  downvotes === 0
+    ? 'downvoting is unused, so a wrong lesson only leaves when its shelf fills and ages out.'
+    : upvotes === 0
+      ? 'no upvotes recorded in the window — check whether useful lessons are being reinforced.'
+      : downvotes < upvotes
+        ? 'downvotes are rare relative to upvotes.'
+        : 'downvotes match or exceed upvotes in the window.';
+out.push(`  ${upvotes} upvote(s), ${downvotes} downvote(s) in the window — ${voteNote}`);
 if (floorShelves.length === 0)
   out.push(`  ✅ no shelf is dominated by a large pile of never-reinforced +${FLOOR_SCORE} lessons.`);
 else {
@@ -1055,12 +1140,15 @@ else {
         `${d.copies.map((c) => `${c.shelf} (${c.score >= 0 ? '+' : ''}${c.score})`).join(', ')}.`,
     );
     if (d.blocked) {
-      out.push(
-        `      → no command suggested: the shared "${d.sharedShelf}" shelf ` +
-          (d.blocked === 'conflict'
-            ? 'holds git merge-conflict markers (resolve the merge in its file first).'
-            : 'differs only by case from another shelf, which nb refuses (pick one spelling first).'),
-      );
+      const reason =
+        d.blocked === 'invalid-base'
+          ? 'is not a valid shelf name (reserved or invalid stem).'
+          : d.blocked === 'unreadable'
+            ? 'could not be read (skipped above).'
+            : d.blocked === 'conflict'
+              ? 'holds git merge-conflict markers (resolve the merge in its file first).'
+              : 'differs only by case from another shelf, which nb refuses (pick one spelling first).';
+      out.push(`      → no command suggested: the shared "${d.sharedShelf}" shelf ${reason}`);
       continue;
     }
     out.push(

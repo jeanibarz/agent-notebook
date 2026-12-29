@@ -518,4 +518,27 @@ describe('nb-git-wrapper commit safety guards', () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  test.each(['CHERRY_PICK_HEAD', 'REVERT_HEAD'])('%s in progress: writes clean shelf, keeps marker, does not commit (issue #660)', (marker) => {
+    writeFileSync(join(nbDir, '.git', marker), '0'.repeat(40) + '\n');
+    const before = commitCount(nbDir);
+    const r = runWrapper(['add', 'clean', `lesson during ${marker}`]);
+    expect(r.status).toBe(0);
+    expect(readFileSync(join(nbDir, 'clean.md'), 'utf-8')).toContain(`lesson during ${marker}`);
+    expect(commitCount(nbDir)).toBe(before);
+    expect(existsSync(join(nbDir, '.git', marker))).toBe(true);
+  });
+
+  test('help flags (--help / -h) skip auto-commit; --note --help and -- --help still commit (issue #660)', () => {
+    const before = commitCount(nbDir);
+    expect(runWrapper(['describe', 'alpha', '--help']).status).toBe(0);
+    expect(runWrapper(['add', 'alpha', '-h']).status).toBe(0);
+    expect(commitCount(nbDir)).toBe(before);
+    expect(execFileSync('git', ['-C', nbDir, 'diff', '--cached', '--name-only'], { encoding: 'utf-8' }).trim()).toBe('');
+
+    expect(runWrapper(['add', 'alpha', 'lesson with flag value', '--note', '--help']).status).toBe(0);
+    expect(commitCount(nbDir)).toBe(before + 1);
+    expect(runWrapper(['add', 'alpha', '--', '--help']).status).toBe(0);
+    expect(commitCount(nbDir)).toBe(before + 2);
+  });
 });
