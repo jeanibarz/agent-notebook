@@ -788,7 +788,7 @@ Scanning for `--` SHALL skip the value slot of any accepted value-taking flag
 consumed as that flag's value rather than splitting `argv` (issue #677).
 `stats` likewise honors `--` (post-`--` operands starting with `--` are treated
 literally, issue #682).
-*Proven by:* `cli.test.ts` → `describe('nb \`--\` end-of-options terminator (issue #277)')`.
+*Proven by:* `cli.test.ts` → `describe('nb `--` end-of-options terminator (issue #277)')`.
 
 <a id="fr-cli-008"></a>
 **FR-CLI-008 (Should).** `--json` SHALL be a complete machine contract on the failure
