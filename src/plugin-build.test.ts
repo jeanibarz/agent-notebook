@@ -362,12 +362,18 @@ describe('the build refuses what it should not pack (FR-PLUGIN-001, issue #559)'
     expect(existsSync(join(copy, 'o', `${base}.zip`))).toBe(false);
   });
 
-  test('validateEntryName rejects colons, control chars, trailing dots/spaces, and padded reserved names (#689)', async () => {
+  test('validateEntryName rejects colons, Windows-forbidden chars, control chars, trailing dots/spaces, and padded reserved names (#689, #694)', async () => {
     const { validateEntryName } = await import(pathToFileURL(SCRIPT).href) as { validateEntryName: (name: string) => string | null };
-    for (const bad of ['foo:bar', 'sub/C:foo', 'plugin.json.', 'plugin.json ', 'CON ', 'CON.', 'CON .txt', 'foo\nbar', 'foo\x7fbar']) {
+    for (const bad of [
+      'foo:bar', 'sub/C:foo', 'plugin.json.', 'plugin.json ', 'CON ', 'CON.', 'CON .txt', 'foo\nbar', 'foo\x7fbar',
+      'a<b', 'a>b', 'a"b', 'a|b', 'a?b', 'a*b',
+      'CONIN$', 'conout$.txt', 'COM\u00b9', 'com\u00b2.log', 'COM\u00b3', 'LPT\u00b9', 'lpt\u00b2', 'LPT\u00b3',
+    ]) {
       expect(validateEntryName(bad), JSON.stringify(bad)).not.toBeNull();
     }
     expect(validateEntryName('CON ')).toMatch(/reserved name on Windows/);
+    expect(validateEntryName('CONIN$')).toMatch(/reserved name on Windows/);
+    expect(validateEntryName('COM\u00b9')).toMatch(/reserved name on Windows/);
     expect(validateEntryName('plugin.json')).toBeNull();
     expect(validateEntryName('sub/dir/file.mjs')).toBeNull();
   });
@@ -414,6 +420,9 @@ describe('the build refuses what it should not pack (FR-PLUGIN-001, issue #559)'
 
     const empty = Buffer.alloc(0);
     expect(() => readPluginZip(buildRaw([{ name: 'package.json', data: Buffer.from('{}') }, { name: 'PACKAGE.JSON', data: Buffer.from('{}') }]))).toThrow(/duplicate zip entry/);
+    expect(() => readPluginZip(buildRaw([{ name: 'caf\u00e9.txt', data: Buffer.from('a') }, { name: 'cafe\u0301.txt', data: Buffer.from('b') }]))).toThrow(/duplicate zip entry/);
+    expect(() => readPluginZip(buildRaw([{ name: 'Caf\u00e9/', data: empty, mode: 0o040755 }, { name: 'cafe\u0301/f.txt', data: Buffer.from('b') }]))).not.toThrow();
+    expect(() => readPluginZip(buildRaw([{ name: 'Caf\u00e9', data: Buffer.from('a') }, { name: 'cafe\u0301/f.txt', data: Buffer.from('b') }]))).toThrow(/collides/);
     expect(() => readPluginZip(buildRaw([{ name: 'a', data: Buffer.from('x') }, { name: 'a/b', data: Buffer.from('y') }]))).toThrow(/collides/);
     expect(() => readPluginZip(buildRaw([{ name: 'a/b', data: Buffer.from('y') }, { name: 'A', data: Buffer.from('x') }]))).toThrow(/collides/);
     expect(() => readPluginZip(buildRaw([{ name: 'a', data: Buffer.from('x') }, { name: 'a/', data: empty, mode: 0o040755 }]))).toThrow(/collides/);
