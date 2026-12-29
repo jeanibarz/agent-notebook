@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { stats } from './stats.js';
+import { activityByDay, isValidWindow, parseWindowMs, sparkline, stats } from './stats.js';
 
 // Issue #538: the example hooks move from `nb enabled` + `nb list` to `nb brief`
 // and `nb retro`. Without these rules every upgraded user would read a false
@@ -104,5 +104,52 @@ describe('nb stats performance and signal invariants', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+});
+
+describe('window upper bounds and large-series safety (issue #648)', () => {
+  const DAY = 86_400_000;
+
+  test('isValidWindow and parseWindowMs accept up to 3650d and reject larger/overflowing windows', () => {
+    for (const ok of ['3650d', '87600h', '5256000m']) {
+      expect(isValidWindow(ok), ok).toBe(true);
+      expect(parseWindowMs(ok), ok).toBe(3650 * DAY);
+    }
+    for (const bad of ['3651d', '87601h', '5256001m', '200000d', '100000001d', '9007199254740993d', `${'9'.repeat(100)}d`]) {
+      expect(isValidWindow(bad), bad).toBe(false);
+      expect(parseWindowMs(bad), bad).toBe(7 * DAY);
+    }
+  });
+
+  test('sparkline handles a 200,000-element series without overflowing the call stack', () => {
+    const counts = new Array<number>(200_000).fill(0);
+    counts[123_456] = 10;
+    const out = sparkline(counts);
+    expect(out.length).toBe(200_000);
+    expect(out[0]).toBe('▁');
+    expect(out[123_456]).toBe('█');
+  });
+
+  test('activityByDay clamps huge or non-finite windowMs and skips NaN timestamps', () => {
+    expect(activityByDay([now, Number.NaN], now, 100_000_001 * DAY)).toHaveLength(3650);
+    expect(activityByDay([now], now, Number.POSITIVE_INFINITY)).toEqual([1]);
+    expect(activityByDay([now], now, Number.NaN)).toEqual([1]);
+    expect(activityByDay([now, Number.NaN], now, 7 * DAY).reduce((a, b) => a + b, 0)).toBe(1);
+  });
+
+  test('stats() falls back to 7d when opts.windowMs exceeds the upper bound', () => {
+    const rep = stats(dir, { now, windowMs: 100_000_001 * DAY });
+    expect(rep.window).toBe('7d');
+    expect(rep.activity).toHaveLength(7);
+  });
+
+  test.each(['200000d', '100000001d'])('CLI nb stats --since %s warns and falls back to 7d instead of throwing RangeError', (win) => {
+    const env: NodeJS.ProcessEnv = {};
+    for (const [k, v] of Object.entries(process.env)) if (!k.startsWith('NB_')) env[k] = v;
+    env.NB_DIR = dir;
+    const r = spawnSync(process.execPath, [cli, 'stats', '--since', win], { env, encoding: 'utf-8' });
+    expect(r.status).toBe(0);
+    expect(r.stderr).toContain(`unrecognized --since '${win}'`);
+    expect(r.stdout).toContain('window 7d');
   });
 });
