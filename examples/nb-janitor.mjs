@@ -54,7 +54,7 @@
 //
 // PORTABILITY: pure Node, zero dependencies; git is optional (section 4 degrades).
 
-import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { execFileSync } from 'node:child_process';
@@ -153,6 +153,95 @@ function isShelfName(name) {
     !WINDOWS_RESERVED_DEVICE.test(name.split('.')[0])
   );
 }
+const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+const O_NONBLOCK = fsConstants.O_NONBLOCK ?? 0;
+// Mirror core `SHELF_MAX_BYTES` (src/notebook.ts, issue #626 / #649).
+const SHELF_MAX_BYTES = 16 * 1024 * 1024;
+
+function errnoError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+/**
+ * Open a regular file safely without following symlinks or blocking on FIFOs
+ * (mirrors `src/notebook.ts` `readShelfFile`, issues #625 and #649).
+ */
+function openRegularForRead(file) {
+  let fd;
+  try {
+    const st = lstatSync(file);
+    if (st.isDirectory()) return { fd: null, code: 'EISDIR', nonRegular: true };
+    if (st.isSymbolicLink()) return { fd: null, code: 'ELOOP', nonRegular: false };
+    if (!st.isFile()) return { fd: null, code: 'ENXIO', nonRegular: true };
+    fd = openSync(file, fsConstants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    const fst = fstatSync(fd);
+    if (fst.isDirectory()) {
+      closeSync(fd);
+      return { fd: null, code: 'EISDIR', nonRegular: true };
+    }
+    if (!fst.isFile()) {
+      closeSync(fd);
+      return { fd: null, code: 'ENXIO', nonRegular: true };
+    }
+    if (O_NOFOLLOW === 0) {
+      try {
+        const again = lstatSync(file);
+        if (again.isSymbolicLink()) {
+          closeSync(fd);
+          return { fd: null, code: 'ELOOP', nonRegular: false };
+        }
+        if (!again.isFile()) {
+          closeSync(fd);
+          return { fd: null, code: 'ENXIO', nonRegular: true };
+        }
+      } catch (e) {
+        if (e?.code !== 'ENOENT') {
+          closeSync(fd);
+          return { fd: null, code: e?.code ?? 'error', nonRegular: false };
+        }
+      }
+    }
+    return { fd, code: null, nonRegular: false, size: fst.size };
+  } catch (e) {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+    return { fd: null, code: e?.code ?? 'error', nonRegular: false };
+  }
+}
+
+/**
+ * Read a file descriptor completely as UTF-8 while enforcing `maxBytes`
+ * (mirrors `src/notebook.ts` `readShelfFile`, issue #649).
+ */
+function readBoundedUtf8(fd, file, maxBytes, sizeHint) {
+  if (sizeHint > maxBytes) {
+    throw errnoError('EFBIG', `EFBIG: file '${file}' exceeds maximum size of ${maxBytes} bytes`);
+  }
+  const cap = maxBytes + 1;
+  let total = 0;
+  const chunks = [];
+  const chunkSize = Math.min(cap, Math.max(4096, Math.min(sizeHint + 1, 64 * 1024)));
+  while (total < cap) {
+    const want = Math.min(chunkSize, cap - total);
+    const buf = Buffer.allocUnsafe(want);
+    const n = readSync(fd, buf, 0, want, total);
+    if (n === 0) break;
+    chunks.push(n === want ? buf : buf.subarray(0, n));
+    total += n;
+  }
+  if (total > maxBytes) {
+    throw errnoError('EFBIG', `EFBIG: file '${file}' exceeds maximum size of ${maxBytes} bytes`);
+  }
+  return chunks.length === 0
+    ? ''
+    : chunks.length === 1
+      ? chunks[0].toString('utf-8')
+      : Buffer.concat(chunks, total).toString('utf-8');
+}
+
 function readNotebooks(dir) {
   let files = [];
   try {
@@ -168,14 +257,20 @@ function readNotebooks(dir) {
   const skipped = [];
   for (const f of files) {
     const shelf = f.slice(0, -3);
+    const file = join(dir, f);
     let lessons = [];
     let described = false; // has an explicit `# desc:` trigger line (vs an auto-fallback)
+    const opened = openRegularForRead(file);
+    if (opened.fd === null) {
+      skipped.push({ shelf, code: opened.code ?? 'error' });
+      continue;
+    }
     try {
       // Parse like nb's readShelf: strip one leading BOM (U+FEFF) and split on `\r?\n` so a BOM-adding
       // editor or a CRLF checkout reads like a plain file, and treat only the LEADING run of `# key:` lines
       // as metadata (a later `#` line is a lesson to nb). Otherwise a BOM-prefixed `# desc:` would be read
       // as a lesson here, and section 8 would print an id nb does not know.
-      const raw = readFileSync(join(dir, f), 'utf-8');
+      const raw = readBoundedUtf8(opened.fd, file, SHELF_MAX_BYTES, opened.size ?? 0);
       const rawLines = (raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw).split(/\r?\n/);
       // A `# desc:` line in the leading metadata block is the shelf's trigger —
       // "the situation in which you should open me". Its presence (not its text)
@@ -202,6 +297,8 @@ function readNotebooks(dir) {
       // undescribed (section 7) or silently treated as empty; surface them instead.
       skipped.push({ shelf, code: e?.code ?? 'error' });
       continue;
+    } finally {
+      try { closeSync(opened.fd); } catch { /* ignore */ }
     }
     notebooks.push({ shelf, lessons, described });
   }
@@ -262,47 +359,17 @@ function editSim(a, b, minSim = 0) {
 // verify fstat(fd).isFile(), read only the tail within the byte budget, open live first
 // and skip `.1` when its bigint (ino, dev) matches live (rotation between the two opens),
 // parse each generation separately, and keep the newest USAGE_RING rows.
-const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
-const O_NONBLOCK = fsConstants.O_NONBLOCK ?? 0;
 const USAGE_BYTE_BUDGET = Math.min(64 * 1024 * 1024, Math.max(1024 * 1024, USAGE_RING * 1024));
 
 function openUsageForRead(file) {
-  let fd;
-  try {
-    const st = lstatSync(file);
-    if (st.isSymbolicLink()) return { fd: null, warning: `nb-janitor: skipped ${file} (ELOOP)` };
-    if (!st.isFile()) return { fd: null, warning: `nb-janitor: skipped ${file} (not a regular file)` };
-    fd = openSync(file, fsConstants.O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-    if (!fstatSync(fd).isFile()) {
-      closeSync(fd);
-      return { fd: null, warning: `nb-janitor: skipped ${file} (not a regular file)` };
-    }
-    if (O_NOFOLLOW === 0) {
-      try {
-        const again = lstatSync(file);
-        if (!again.isFile()) {
-          closeSync(fd);
-          return { fd: null, warning: `nb-janitor: skipped ${file} (not a regular file)` };
-        }
-      } catch (e) {
-        if (e?.code !== 'ENOENT') {
-          closeSync(fd);
-          return { fd: null, warning: `nb-janitor: cannot read ${file} (${e?.code ?? 'error'})` };
-        }
-      }
-    }
-    return { fd, warning: null };
-  } catch (e) {
-    if (fd !== undefined) {
-      try { closeSync(fd); } catch { /* ignore */ }
-    }
-    const code = e?.code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return { fd: null, warning: null };
-    if (code === 'ELOOP' || code === 'ENXIO' || code === 'EISDIR') {
-      return { fd: null, warning: `nb-janitor: skipped ${file} (${code})` };
-    }
-    return { fd: null, warning: `nb-janitor: cannot read ${file} (${code ?? 'error'})` };
+  const { fd, code, nonRegular } = openRegularForRead(file);
+  if (fd !== null) return { fd, warning: null };
+  if (code === 'ENOENT' || code === 'ENOTDIR') return { fd: null, warning: null };
+  if (nonRegular) return { fd: null, warning: `nb-janitor: skipped ${file} (not a regular file)` };
+  if (code === 'ELOOP' || code === 'ENXIO' || code === 'EISDIR') {
+    return { fd: null, warning: `nb-janitor: skipped ${file} (${code})` };
   }
+  return { fd: null, warning: `nb-janitor: cannot read ${file} (${code ?? 'error'})` };
 }
 
 function readTail(fd, maxBytes) {

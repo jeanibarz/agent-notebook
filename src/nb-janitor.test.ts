@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeEach, afterEach } from 'vitest';
-import { chmodSync, linkSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, ftruncateSync, linkSync, mkdirSync, mkdtempSync, openSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -858,5 +858,64 @@ describe('nb-janitor resilience, prototype safety and rotation dedup', () => {
     expect(pipeResult.bytes).toBeGreaterThan(0);
     expect(pipeResult.code).toBe(0);
     expect(pipeResult.stderr).toBe('');
+  });
+
+  test.skipIf(isWin)('symlink, FIFO, directory, and >16 MiB shelf files are skipped safely (issue #649)', () => {
+    const outside = mkdtempSync(join(tmpdir(), 'agent-notebook-janitor-secret-'));
+    try {
+      const secret = join(outside, 'secret.txt');
+      writeFileSync(secret, '1\tSUPER SECRET TOKEN value alpha beta gamma\n', 'utf-8');
+      symlinkSync(secret, join(dir, 'alpha.md'));
+      symlinkSync(secret, join(dir, 'alpha@one.md'));
+      writeFileSync(join(dir, 'alpha@two.md'), '1\tSUPER SECRET TOKEN value alpha beta gamma\n', 'utf-8');
+
+      const rSym = spawnSync('node', [janitor, '--json'], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8', timeout: 5000 });
+      expect(rSym.status).toBe(0);
+      const parsedSym = JSON.parse(rSym.stdout);
+      expect(parsedSym.notebooks).toBe(1);
+      expect(parsedSym.crossShelfDups).toEqual([]);
+      expect(parsedSym.skipped).toEqual(
+        expect.arrayContaining([
+          { shelf: 'alpha', code: 'ELOOP' },
+          { shelf: 'alpha@one', code: 'ELOOP' },
+        ]),
+      );
+
+      // FIFO must not block.
+      const mk = spawnSync('mkfifo', [join(dir, 'pipe.md')], { encoding: 'utf-8' });
+      if (mk.status === 0) {
+        const rFifo = spawnSync('node', [janitor, '--json'], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8', timeout: 5000 });
+        expect(rFifo.status).toBe(0);
+        const parsedFifo = JSON.parse(rFifo.stdout);
+        expect(parsedFifo.skipped).toEqual(expect.arrayContaining([{ shelf: 'pipe', code: 'ENXIO' }]));
+        rmSync(join(dir, 'pipe.md'));
+      }
+
+      // Directory named `<shelf>.md` records EISDIR.
+      mkdirSync(join(dir, 'ops.md'));
+      // Sparse file exceeding SHELF_MAX_BYTES (16 MiB) records EFBIG without full read.
+      const bigPath = join(dir, 'big.md');
+      const bfd = openSync(bigPath, 'w');
+      try {
+        ftruncateSync(bfd, 16 * 1024 * 1024 + 1);
+      } finally {
+        closeSync(bfd);
+      }
+
+      const rAll = spawnSync('node', [janitor, '--json'], { env: { ...process.env, NB_DIR: dir }, encoding: 'utf-8', timeout: 5000 });
+      expect(rAll.status).toBe(0);
+      const parsedAll = JSON.parse(rAll.stdout);
+      expect(parsedAll.notebooks).toBe(1);
+      expect(parsedAll.skipped).toEqual(
+        expect.arrayContaining([
+          { shelf: 'alpha', code: 'ELOOP' },
+          { shelf: 'alpha@one', code: 'ELOOP' },
+          { shelf: 'ops', code: 'EISDIR' },
+          { shelf: 'big', code: 'EFBIG' },
+        ]),
+      );
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 });
