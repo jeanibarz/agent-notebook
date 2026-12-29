@@ -453,4 +453,25 @@ describe('terminal-spoofing control chars (issue #627)', () => {
     const hidden = renderSearch(q, false, { terms: ['hello'], total: 2, groups: [], surfacedIds: [], skipped: [], conflicts: [] }, p, false);
     expect(hidden.err).not.toMatch(/[\x1b\x07\u009b\u202e\r]/);
   });
+
+  test('renderSearch cleans control and bidi override chars in group shelf, desc, and hit text (#683)', () => {
+    const res = renderSearch('hello', false, {
+      terms: ['hello'],
+      total: 1,
+      groups: [{
+        role: 'a\r\x1b[31m',
+        shelf: 'a\r\x1b[31m',
+        desc: 'd\x1b[31m\r\u2028x',
+        descMatched: false,
+        hits: [{ id: 'abc123', score: 1, text: 'h\x1b[31m\r\u2028\u202ez', matched: 1 }],
+      }],
+      surfacedIds: ['abc123'],
+      skipped: [],
+      conflicts: [],
+    });
+    expect(res.out).not.toMatch(/[\x1b\r\u2028\u202e]/);
+    expect(res.out).toContain('a [31m');
+    expect(res.out).toContain('d[31m x');
+    expect(res.out).toContain('h[31m z');
+  });
 });

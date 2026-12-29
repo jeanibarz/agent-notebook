@@ -238,4 +238,30 @@ describe('stats zero window, NaN timestamps, lastUsed, vote-reversal, and failed
     writeFileSync(join(dir, '.nb-usage.log'), cleared.join('\n') + '\n', 'utf-8');
     expect(stats(dir, { now, windowMs: 48 * 3600_000 }).signals.filter((s) => s.kind === 'failed-search')).toEqual([]);
   });
+
+  test('corrupt eviction score, negative recovered counts, NUL in session, and pre-1970 went-silent (issue #684)', () => {
+    writeFileSync(join(dir, 'real.md'), '+1\tlesson\n', 'utf-8');
+    const t1 = at(3 * 3600_000);
+    const t2 = at(2 * 3600_000);
+    const rows = [
+      // Empty score on eviction must not be treated as 0 even after an upvote.
+      `${t1}\treal\tvote\tok\t2ms\ts1\te2\tup`,
+      `${t2}\treal\tadd\tok\t2ms\ts1\te3\taccepted\t\te2:`,
+      // Negative recovered counts must clamp to 0.
+      `${t2}\treal\tshow\tok\t2ms\ts1\t\t\t\t\t\t\t\t\t-5:-3`,
+      // NUL inside session must not shift shelf attribution in browse-without-use / add-burst.
+      `${t2}\treal\tshow\tok\t2ms\ts1\u0000FAKE`,
+      // Pre-1970 timestamp must not clamp to epoch 0 in went-silent.
+      '1969-12-31T23:00:00.000Z\treal\toldcmd\tok\t2ms\ts0',
+    ];
+    writeFileSync(join(dir, '.nb-usage.log'), rows.join('\n') + '\n', 'utf-8');
+    const rep = stats(dir, { now, windowMs: 48 * 3600_000 });
+    expect(rep.signals.filter((s) => s.kind === 'eviction-while-still-voted')).toEqual([]);
+    expect(rep.crashRecovery).toEqual({ lockSteals: 0, tempReaps: 0 });
+    const browse = rep.signals.filter((s) => s.kind === 'browse-without-use');
+    expect(browse.every((s) => s.shelf === 'real')).toBe(true);
+    const silent = rep.anomalies.find((a) => a.kind === 'went-silent' && a.command === 'oldcmd');
+    const expectedHours = Math.round((now - Date.parse('1969-12-31T23:00:00.000Z')) / 3600_000);
+    expect(silent?.detail).toContain(`last used ${expectedHours}h ago`);
+  });
 });

@@ -583,8 +583,9 @@ export function usageFile(dir: string): string {
  * zero-width characters (U+200B, U+2060, U+FEFF) that defeat the exact-duplicate
  * check; the soft hyphen (U+00AD); and the Unicode Tag block (U+E0000–E007F),
  * invisible in a terminal but readable by a model (issue #374; the `u` flag is
- * what lets the astral range match). U+200D (ZWJ) and the variation selectors are deliberately KEPT so emoji
- * ZWJ sequences survive (issue #335).
+ * what lets the astral range match). U+200D (ZWJ), the plain direction marks
+ * (U+061C, U+200E, U+200F, FR-MSG-002), and the variation selectors are
+ * deliberately KEPT so scripts and emoji ZWJ sequences survive (issue #335).
  */
 const CONTROL_CHARS_RE = /[\u0000-\u0008\u000E-\u001F\u007F-\u009F\u00AD\u200B\u202A-\u202E\u2060\u2066-\u2069\uFEFF\u{E0000}-\u{E007F}]/ug;
 
@@ -655,9 +656,9 @@ export function sanitizeLesson(raw: string): string {
  */
 const CONFLICT_MARKER_RE = /^(?:<<<<<<<|>>>>>>>)(?: |$)|^=======$/;
 
-/** True when `line` is a git merge-conflict marker (see {@link CONFLICT_MARKER_RE}). */
+/** True when `line` is a git merge-conflict marker (see {@link CONFLICT_MARKER_RE}). Strips trailing `\r` (e.g. `\r\r\n` lines) so every caller agrees (issue #681). */
 export function isConflictMarker(line: string): boolean {
-  return CONFLICT_MARKER_RE.test(line);
+  return CONFLICT_MARKER_RE.test(line.replace(/\r+$/, ''));
 }
 
 function parseLine(line: string): Entry | null {
@@ -843,6 +844,9 @@ function readOwner(lock: string): string | null {
 
 /** Empty and remove a lock dir. Throws if already gone or if unexpected entries exist (before unlinking owner). */
 function removeLockDir(lock: string): void {
+  if (!lstatSync(lock).isDirectory()) {
+    throw errnoError('ENOTDIR', `ENOTDIR: lock path '${lock}' is not a directory`);
+  }
   for (const name of readdirSync(lock)) {
     if (name !== OWNER_FILE && name !== REAP_DIR) {
       throw errnoError('ENOTEMPTY', `ENOTEMPTY: unexpected entry '${name}' in lock directory '${lock}'`);
@@ -863,6 +867,11 @@ function removeLockDir(lock: string): void {
  * stealer finishes the job.
  */
 function releaseOwned(lock: string, token: string | null): void {
+  try {
+    if (!lstatSync(lock).isDirectory()) return;
+  } catch {
+    return;
+  }
   if (token === null) {
     try { removeLockDir(lock); } catch { /* already gone */ }
     return;
@@ -1030,12 +1039,6 @@ export async function acquireLock(
   for (;;) {
     try {
       mkdirSync(lock); // atomic: succeeds only if it did not exist
-      const owned = ownLock(dir, lock, token);
-      // The lock dir was removed under us (a racing stealer): we do NOT hold
-      // the lock. Do not run fn or release anything — re-acquire.
-      if (owned === null) continue;
-      h = owned;
-      break;
     } catch (err) {
       // EEXIST is the ONLY code that means "the lock is genuinely held": the
       // `.nb.lock` dir already exists, so another nb process owns it and the
@@ -1066,7 +1069,24 @@ export async function acquireLock(
       }
       lockTestHook?.('spin', dir);
       await sleep(20);
+      continue;
     }
+    const owned = ownLock(dir, lock, token);
+    // The lock dir was removed under us (a racing stealer) or another holder
+    // already wrote `owner` (EEXIST): we do NOT hold the lock. Do not run fn
+    // or release anything — re-acquire, bounded by the same deadline.
+    if (owned === null) {
+      if (opts.deadline !== undefined && performance.now() > opts.deadline) {
+        throw opts.busy?.() ?? new Error(`notebook is locked (another nb process did not release ${lock} in time)`);
+      }
+      if (Date.now() > deadline) {
+        throw new Error(`notebook is locked (another nb process did not release within ${budgetMs}ms)`);
+      }
+      await sleep(20);
+      continue;
+    }
+    h = owned;
+    break;
   }
   try {
     // Reaping a crash-left temp is the second sign a prior nb died mid-write —
@@ -1090,9 +1110,10 @@ export async function acquireLock(
 function ownLock(dir: string, lock: string, token: string): Held | null {
   const entry = { lock, token: token as string | null };
   held.push(entry); // we now own this lock (the signal handler may reap it)
+  const ownerPath = join(lock, OWNER_FILE);
   let fd: number | undefined;
   try {
-    fd = openSync(join(lock, OWNER_FILE), fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW, 0o600);
+    fd = openSync(ownerPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW, 0o600);
     writeFileSync(fd, token, 'utf-8');
     const toClose = fd;
     fd = undefined;
@@ -1101,9 +1122,28 @@ function ownLock(dir: string, lock: string, token: string): Held | null {
     if (fd !== undefined) {
       try { closeSync(fd); } catch { /* do not mask */ }
     }
-    if ((werr as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      held.splice(held.indexOf(entry), 1);
+    const code = (werr as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'EEXIST') {
+      const i = held.indexOf(entry);
+      if (i >= 0) held.splice(i, 1);
+      if (code === 'EEXIST') {
+        // Distinguish a competing regular `owner` file (retry/return null) from a
+        // planted symlink or directory (fail fast instead of spinning to timeout).
+        let ost: ReturnType<typeof lstatSync> | undefined;
+        try { ost = lstatSync(ownerPath); } catch { /* vanished — retry */ }
+        if (ost?.isSymbolicLink()) {
+          throw errnoError('ELOOP', `ELOOP: refusing to follow symlink '${ownerPath}'`);
+        }
+        if (ost?.isDirectory()) {
+          throw errnoError('EISDIR', `EISDIR: illegal operation on a directory, open '${ownerPath}'`);
+        }
+      }
       return null;
+    }
+    if (code === 'ELOOP' || code === 'EISDIR') {
+      const i = held.indexOf(entry);
+      if (i >= 0) held.splice(i, 1);
+      throw werr;
     }
     entry.token = null; // cannot prove ownership; release falls back to unconditional
   }
@@ -1183,7 +1223,13 @@ export function tryAcquireLock(dir: string): LockHandle | null {
       if (attempt === 0 && stealIfStale(lock, staleLockMs())) continue;
       return null;
     }
-    return ownLock(dir, lock, token);
+    try {
+      return ownLock(dir, lock, token);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ELOOP' || code === 'EISDIR') return null;
+      throw err;
+    }
   }
   return null;
 }
@@ -1523,7 +1569,9 @@ export function readShelf(dir: string, shelf: string): ShelfContents {
     // A merge-conflict marker is not a lesson (issue #333): record the first one
     // so callers can warn/refuse, but still parse the line below so show/list
     // output stays what a read would have produced before the guard.
-    if (conflict === null && isConflictMarker(line)) conflict = line;
+    // Strip trailing `\r` (e.g. `\r\r\n` lines) so bare markers still match (issue #681).
+    const markerLine = line.replace(/\r+$/, '');
+    if (conflict === null && isConflictMarker(markerLine)) conflict = markerLine;
     if (inMeta && META_RE.test(line)) {
       metaLines.push(line);
       continue;
@@ -1570,6 +1618,14 @@ function writeEntries(dir: string, shelf: string, entries: Entry[], metaLines?: 
     }
   }
   const body = lines.join('\n');
+  const content = lines.length ? body + '\n' : '';
+  const byteLen = Buffer.byteLength(content, 'utf8');
+  if (byteLen > SHELF_MAX_BYTES) {
+    throw errnoError(
+      'EFBIG',
+      `EFBIG: shelf '${shelf}' would be ${byteLen} bytes, exceeding maximum size of ${SHELF_MAX_BYTES} bytes`,
+    );
+  }
   // Per-process-unique temp path (issue #270). withLock serializes writers on a
   // healthy host, but its single-host mkdir spinlock can declare a slow holder
   // STALE and let a second process steal the lock while the first is still alive
@@ -1580,7 +1636,7 @@ function writeEntries(dir: string, shelf: string, entries: Entry[], metaLines?: 
   // degrades a stolen-lock overlap to a lost update (last rename wins), never a
   // torn file. reapLeftoverTemps sweeps both this and the legacy name.
   const tmp = `${file}.${process.pid}.tmp`;
-  writeFileDurable(file, tmp, lines.length ? body + '\n' : '');
+  writeFileDurable(file, tmp, content);
 }
 
 function unlinkQuietly(path: string): void {
@@ -2773,9 +2829,10 @@ export function listNotebooks(dir: string, opts: ListOptions = {}): NotebookList
       const { metaLines, entries, conflict } = read.value!;
       if (conflict !== null) conflicts.push({ shelf, marker: conflict });
       // Keep VT/FF here so `nb brief` can escape them visibly as `\u000b`/`\u000c`
-      // (FR-BRIEF-003); `renderList` cleans them for human `nb list` output.
+      // (FR-BRIEF-003); normalize tab/CR/LF/U+2028/U+2029 to spaces like
+      // `showJson`/`search` (issue #681), and `renderList` cleans VT/FF for `nb list`.
       const descRaw = getMetaValue(metaLines, DESC_KEY);
-      const desc = descRaw === null ? null : stripControlChars(descRaw);
+      const desc = descRaw === null ? null : stripControlChars(descRaw).replace(/[\t\r\n\u2028\u2029]+/g, ' ').replace(/^ +| +$/g, '');
       // Fall back to the top-scored lesson only when there is no explicit
       // description; `ordered` is score-desc with an insertion-order tie-break.
       const auto = desc === null && entries.length > 0 ? stripControlChars(ordered(entries)[0].e.text) : null;

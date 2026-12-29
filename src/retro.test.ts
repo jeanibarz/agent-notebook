@@ -10,6 +10,9 @@ import {
   chmodSync,
   utimesSync,
   realpathSync,
+  symlinkSync,
+  lstatSync,
+  lutimesSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -491,6 +494,22 @@ describe('nb retro sweeps old sentinels (FR-RETRO-003)', () => {
     const second = nb(['retro', '--session', 's1', '--json'], { env: { NB_RETRO_TTL_DAYS: '1e-10' } });
     expect(retroJson(first).outcome).toBe('nudge');
     expect(retroJson(second).outcome).toBe('already');
+  });
+
+  test.skipIf(process.platform === 'win32')('sentinel TTL sweep uses lstatSync so fresh symlinks to old files stay and old dangling symlinks are swept (issue #684)', () => {
+    const oldTarget = join(tmp, 'old-target');
+    writeFileSync(oldTarget, 'x');
+    age(oldTarget, 30);
+    const freshLink = join(store, '.retro-freshlink');
+    symlinkSync(oldTarget, freshLink);
+    const danglingLink = join(store, '.retro-dangling');
+    symlinkSync(join(tmp, 'missing-target'), danglingLink);
+    const oldTime = new Date(Date.now() - 30 * 86_400_000);
+    lutimesSync(danglingLink, oldTime, oldTime);
+
+    nb(['retro', '--session', 'now']);
+    expect(() => lstatSync(freshLink)).not.toThrow();
+    expect(() => lstatSync(danglingLink)).toThrow();
   });
 });
 

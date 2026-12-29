@@ -271,11 +271,11 @@ export function renderSearch(
       `(secondary fallback — lessons are normally surfaced to you, not searched)`,
   ];
   for (const g of result.groups) {
-    const descPart = g.desc ? `  — ${truncateCol(g.desc)}` : '';
+    const descPart = g.desc ? `  — ${truncateCol(stripLineControls(g.desc))}` : '';
     const descOnly = g.hits.length === 0 ? '  (description match)' : g.descMatched ? '  (+description match)' : '';
-    lines.push(`  ${g.shelf}${descPart}${descOnly}`);
+    lines.push(`  ${stripLineControls(g.shelf)}${descPart}${descOnly}`);
     for (const h of g.hits) {
-      lines.push(`    ${h.id}  [${fmt(h.score)}]  ${h.text}`);
+      lines.push(`    ${h.id}  [${fmt(h.score)}]  ${stripLineControls(h.text)}`);
     }
   }
   return { out: lines.join('\n') + '\n', err: skipErr };

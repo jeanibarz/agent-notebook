@@ -147,7 +147,7 @@ export function tildify(p: string, homes: readonly string[], platform: string): 
 
 /** A value from disk, the environment or git, as the detail block prints it: capped, `~` for the home folder, escaped. */
 export function shown(raw: string, homes: readonly string[], platform: string): string {
-  return escapeDiskName(tildify(cap(raw), homes, platform));
+  return escapeDiskName(cap(tildify(raw, homes, platform)));
 }
 
 // ---------------------------------------------------------------------------
@@ -183,6 +183,7 @@ export function validateRow(u: UsageRow): Item | null {
   if (!ISO_RE.test(u.ts)) return null;
   const atMs = Date.parse(u.ts);
   if (!Number.isFinite(atMs)) return null;
+  if (new Date(atMs).toISOString().slice(0, 19) !== u.ts.slice(0, 19)) return null;
   if (!(KNOWN_COMMANDS as readonly string[]).includes(u.command)) return null;
   const list = OUTCOMES[u.command];
   const outcomeOk = list !== undefined ? list.includes(u.outcome) || (!u.ok && u.outcome === '') : u.outcome === '' || OTHER_OUTCOME_RE.test(u.outcome);
@@ -347,15 +348,23 @@ export function gatherFacts(input: FactsInput, overrides: Partial<FactsDeps> = {
       }
     } catch (e) {
       const code = (e as NodeJS.ErrnoException | null)?.code;
-      folder = code === 'ENOENT' ? 'missing' : code === 'ENOTDIR' ? 'not-folder' : 'unreadable';
-      // A folder that does not exist yet holds no shelves (`brief` creates it; status creates nothing).
-      if (folder === 'missing') shelves = 0;
+      if (code === 'ENOENT') {
+        if (safe(() => deps.lstat(dir).isSymbolicLink(), false)) {
+          folder = 'not-folder';
+        } else {
+          folder = 'missing';
+          // A folder that does not exist yet holds no shelves (`brief` creates it; status creates nothing).
+          shelves = 0;
+        }
+      } else {
+        folder = code === 'ENOTDIR' ? 'not-folder' : 'unreadable';
+      }
     }
     if (folder === 'ok') {
       // The writer's own rule (issue #576, FR-USAGE-005): a link, a folder or a
-      // FIFO/device is refused; a live file past the size cap is refused only when
-      // it cannot be rotated, because `.1` is a folder (else the next call rotates
-      // it and writes its row).
+      // FIFO/device is refused; a live file past the size cap is refused when
+      // it cannot be rotated — because `.1` is a folder or `dir` is unwritable
+      // (else the next call rotates it and writes its row).
       const file = usageFile(dir);
       try {
         const st = deps.lstat(file);
@@ -363,7 +372,7 @@ export function gatherFacts(input: FactsInput, overrides: Partial<FactsDeps> = {
         if (state !== 'file' && state !== 'absent') {
           log = 'not-file';
           logKind = state.refused;
-        } else if (Number(st.size) >= usageTooLargeBytes() && prevBlocks(deps, dir)) log = 'too-large';
+        } else if (Number(st.size) >= usageTooLargeBytes() && (prevBlocks(deps, dir) || !safe(() => deps.writable(dir), false))) log = 'too-large';
         else {
           try {
             log = deps.writable(file) ? 'ok' : 'unwritable';
@@ -387,17 +396,26 @@ export function gatherFacts(input: FactsInput, overrides: Partial<FactsDeps> = {
 
   // The logs: an own place reads its own log and the shared one, otherwise the shared one.
   const now = input.now ?? Date.now();
+  const ownPlace = input.place.kind === 'own' && dir !== null && dir !== input.place.shared;
   const sharedRows = readLog(deps, input.place.shared, now);
-  const ownRows = input.place.kind === 'own' && dir !== null && dir !== input.place.shared ? readLog(deps, dir, now) : [];
+  const ownRows = ownPlace ? readLog(deps, dir, now) : [];
   const all = merge(sharedRows, ownRows);
   const rows: StatusRow[] = [];
   let lastAddAt: string | null = null;
   let lastAddMs = -Infinity;
   for (const x of all) {
     if (x.row !== null) rows.push(x.row);
-    if (x.addAccepted && x.atMs >= lastAddMs) {
+    if (!ownPlace && x.addAccepted && x.atMs >= lastAddMs) {
       lastAddMs = x.atMs;
       lastAddAt = x.at;
+    }
+  }
+  if (ownPlace) {
+    for (const x of ownRows) {
+      if (x.addAccepted && x.atMs >= lastAddMs) {
+        lastAddMs = x.atMs;
+        lastAddAt = x.at;
+      }
     }
   }
   let since: string | null = null;

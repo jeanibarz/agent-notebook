@@ -482,12 +482,16 @@ export function messagesReport(input: MessagesReportInput): MessagesReport | nul
       return false;
     }
   };
-  const duplicate = dup(rset.global) || dup(rset.project);
+  // nb retro omits NB_RETRO_EXTRA_PROMPT whenever no project name is found (loop.ts).
+  const extraNeedsProject = extra.set && extra.why === null && proj.fills === '';
+  const duplicate = !extraNeedsProject && (dup(rset.global) || dup(rset.project));
   const extraRow = !extra.set
     ? 'retro.env=-  (NB_RETRO_EXTRA_PROMPT is not set)'
     : extra.why !== null
       ? `retro.env=${escapeDiskName(extra.path)}  (env NB_RETRO_EXTRA_PROMPT, not used: ${extra.why})`
-      : `retro.env=${escapeDiskName(extra.path)}  (env NB_RETRO_EXTRA_PROMPT, in force, ${[...extraText].length} character${[...extraText].length === 1 ? '' : 's'}; added after the message files${duplicate ? '; the nudge carries it twice' : ''})`;
+      : extraNeedsProject
+        ? `retro.env=${escapeDiskName(extra.path)}  (env NB_RETRO_EXTRA_PROMPT, not added here: no project name found; ${[...extraText].length} character${[...extraText].length === 1 ? '' : 's'})`
+        : `retro.env=${escapeDiskName(extra.path)}  (env NB_RETRO_EXTRA_PROMPT, in force, ${[...extraText].length} character${[...extraText].length === 1 ? '' : 's'}; added after the message files${duplicate ? '; the nudge carries it twice' : ''})`;
   const noProjectFile = (kind: 'brief' | 'retro', f: MessageFile | null, tag: (f: MessageFile, n: string) => string): string =>
     f === null
       ? `${kind}.project=-  (${proj.why}${kind === 'retro' && proj.fills !== '' ? '; it still fills {project}' : ''})`
