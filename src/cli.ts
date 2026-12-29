@@ -51,6 +51,7 @@ import {
   helpRequest,
   KNOWN_FLAGS,
   need,
+  stripJsonFlag,
   type CommandOutcome,
 } from './cli-args.js';
 import {
@@ -92,6 +93,7 @@ import {
   setCallLockCheck,
   setCallMaxChars,
   setCallNoCreateDir,
+  withCallContext,
 } from './notebook.js';
 import { resolvePlace, sharedWriteRefusal, type Place } from './place.js';
 import { appendUsage, usageNotice, type AppendResult, type UsageMeta } from './usage.js';
@@ -152,8 +154,9 @@ export async function runNbCli(
   // The answer to "where should notes be kept?" is applied by `nb brief` only (issue #560,
   // FR-SETUP-004), before the place is resolved so this very start already uses the folder.
   // Only valid `nb brief` invocations apply it so malformed flags/operands never mutate disk.
-  const memo = createHookMemo();
-  if (cmd === 'brief' && briefArgsValid(head, operands)) await applyLayoutAtStart(process.env, memo);
+  return withCallContext(async () => {
+    const memo = createHookMemo();
+    if (cmd === 'brief' && briefArgsValid(head, operands)) await applyLayoutAtStart(process.env, memo);
   const place: Place | null =
     PLACE_FREE_COMMANDS.has(cmd) || !(KNOWN_COMMANDS as readonly string[]).includes(cmd)
       ? null
@@ -194,8 +197,8 @@ export async function runNbCli(
   // parsing (like `stats`, it is a flag, not a shelf/lesson); `shelves` ignores
   // it. Only `head` (pre-`--`) is scanned, so a literal `--json` operand after
   // the terminator is kept. Exit codes are unchanged (a too-long add still exits 1).
-  const json = head.includes('--json');
-  let args = json ? head.filter((a) => a !== '--json') : head;
+    const { json, args: strippedArgs } = stripJsonFlag(head);
+    let args = strippedArgs;
   // `--reason <code>` / `--note "<text>"` attach an optional, never-required
   // reason to a mutating op, logged (never stored in the notebook). The ops
   // that take them are the `KNOWN_FLAGS` rows listing `--reason` (see the gate
@@ -413,12 +416,13 @@ export async function runNbCli(
         if (res === 'no-folder') res = appendUsage(place?.kind === 'own' ? sharedDir : dir, shelf, cmd, ok, ms, meta);
         sayUsage(res);
       }
-    } finally {
-      setCallMaxChars(undefined);
-      setCallNoCreateDir(undefined);
-      setCallLockCheck(undefined);
+      } finally {
+        setCallMaxChars(undefined);
+        setCallNoCreateDir(undefined);
+        setCallLockCheck(undefined);
+      }
     }
-  }
+  });
 }
 
 /**

@@ -20,6 +20,7 @@
 // a call is a millisecond and offline.
 
 import { existsSync, mkdirSync, readdirSync, readSync, writeFileSync, renameSync, rmdirSync, unlinkSync, lstatSync, openSync, fstatSync, fsyncSync, closeSync, fchmodSync, chmodSync, constants as fsConstants } from 'node:fs';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -75,6 +76,36 @@ export function resolveIntTunable(t: IntTunable): number {
  * child processes or into a later in-process call. Internal: not exported from
  * `index.ts`; library callers keep using `NB_MAX_CHARS`.
  */
+interface CallContext {
+  maxChars: number | undefined;
+  noCreateDir: string | undefined;
+  lockCheck: ((dir: string) => void) | undefined;
+}
+
+const callStore = new AsyncLocalStorage<CallContext>();
+
+/**
+ * Run a CLI invocation with isolated call-scoped overrides (`maxChars`,
+ * `noCreateDir`, `lockCheck`) so concurrent in-process `runNbCli` calls never
+ * clobber each other across awaits (issue #655). Internal: not on the root.
+ */
+export function withCallContext<T>(fn: () => T): T {
+  return callStore.run({ maxChars: undefined, noCreateDir: undefined, lockCheck: undefined }, fn);
+}
+
+function activeCallMaxChars(): number | undefined {
+  const ctx = callStore.getStore();
+  return ctx !== undefined ? ctx.maxChars : callMaxChars;
+}
+function activeCallNoCreateDir(): string | undefined {
+  const ctx = callStore.getStore();
+  return ctx !== undefined ? ctx.noCreateDir : callNoCreateDir;
+}
+function activeCallLockCheck(): ((dir: string) => void) | undefined {
+  const ctx = callStore.getStore();
+  return ctx !== undefined ? ctx.lockCheck : callLockCheck;
+}
+
 function normalizeCallMaxChars(n: number | undefined): number | undefined {
   if (n === undefined) return undefined;
   if (Number.isFinite(n) && Number.isInteger(n)) {
@@ -85,7 +116,10 @@ function normalizeCallMaxChars(n: number | undefined): number | undefined {
 
 let callMaxChars: number | undefined;
 export function setCallMaxChars(n: number | undefined): void {
-  callMaxChars = normalizeCallMaxChars(n);
+  const norm = normalizeCallMaxChars(n);
+  const ctx = callStore.getStore();
+  if (ctx !== undefined) ctx.maxChars = norm;
+  else callMaxChars = norm;
 }
 
 /**
@@ -107,10 +141,14 @@ let callNoCreateDir: string | undefined;
  */
 let callLockCheck: ((dir: string) => void) | undefined;
 export function setCallLockCheck(fn: ((dir: string) => void) | undefined): void {
-  callLockCheck = fn;
+  const ctx = callStore.getStore();
+  if (ctx !== undefined) ctx.lockCheck = fn;
+  else callLockCheck = fn;
 }
 export function setCallNoCreateDir(dir: string | undefined): void {
-  callNoCreateDir = dir;
+  const ctx = callStore.getStore();
+  if (ctx !== undefined) ctx.noCreateDir = dir;
+  else callNoCreateDir = dir;
 }
 
 /**
@@ -140,8 +178,9 @@ function movedBack(dir: string): NbError {
 
 /** `resolveIntTunable` plus how the value was resolved; `fromFile` marks the `.nb.json` override (which wins over the environment). */
 export function resolveIntTunableStatus(t: IntTunable): ResolvedInt & { fromFile: boolean; fileRaw?: string } {
-  if (t === MAX_CHARS && callMaxChars !== undefined) {
-    return { ...resolveIntEnv(String(callMaxChars), t.dflt, t.lo, t.hi), fromFile: true, fileRaw: String(callMaxChars) };
+  const override = activeCallMaxChars();
+  if (t === MAX_CHARS && override !== undefined) {
+    return { ...resolveIntEnv(String(override), t.dflt, t.lo, t.hi), fromFile: true, fileRaw: String(override) };
   }
   return { ...resolveIntEnv(process.env[t.env], t.dflt, t.lo, t.hi), fromFile: false };
 }
@@ -975,7 +1014,8 @@ export async function acquireLock(
   // #548, #551): only `nb place own` may. There is no `existsSync` first: the
   // `mkdir` of the lock below is the existence check, and its ENOENT is the
   // refusal, so no check-then-create window is left. Library callers keep `mkdir -p`.
-  const noCreate = opts.noCreate === true || (callNoCreateDir !== undefined && dir === callNoCreateDir);
+  const noCreateDir = activeCallNoCreateDir();
+  const noCreate = opts.noCreate === true || (noCreateDir !== undefined && dir === noCreateDir);
   if (!noCreate) mkdirSync(dir, { recursive: true });
   const lock = join(dir, '.nb.lock');
   const staleMs = staleLockMs();
@@ -1033,7 +1073,7 @@ export async function acquireLock(
     // tally the count so recovery is observable (issue #309). reapLeftoverTemps
     // reports how many it removed; noteRecovery ignores a zero.
     noteRecovery('temp-reap', reapLeftoverTemps(dir));
-    callLockCheck?.(dir);
+    activeCallLockCheck()?.(dir);
   } catch (e) {
     releaseLock(h);
     throw e;

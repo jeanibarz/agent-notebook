@@ -1,4 +1,4 @@
-import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
+import { describe, test, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
@@ -6049,8 +6049,12 @@ describe('cli-args helper parity and edge cases (RFC decompose-cli-dispatcher P1
     expect(retro.code).toBe(0);
   });
 
-  test('brief parses head (not --json-stripped flagArgs) so --hook --json --max-chars --zz 5 stays exit 0', async () => {
-    const r = await run(['brief', '--hook', '--json', '--max-chars', '--zz', '5']);
+  test('brief keeps --json inside --hook value slot instead of shifting tokens (issue #655)', async () => {
+    const shifted = await run(['brief', '--hook', '--json', '--max-chars', '--zz', '5']);
+    expect(shifted.code).toBe(1);
+    expect(shifted.err).toContain('unexpected extra argument "5" for `nb brief`');
+
+    const r = await run(['brief', '--hook', '--json', '--max-chars', '--zz', '--json']);
     expect(r.code).toBe(0);
     expect(JSON.parse(r.out)).toMatchObject({ outcome: expect.any(String), text: expect.any(String) });
     expect(r.err).toContain("nb brief: unrecognized --max-chars '--zz' (use a non-negative integer); using 9000");
@@ -6128,12 +6132,16 @@ describe('cli-args helper parity and edge cases (RFC decompose-cli-dispatcher P1
     });
   });
 
-  test('stats --since keeps bare trailing default (exit 0 + warning) and rejects duplicate --since (exit 1)', async () => {
+  test('stats --since keeps bare trailing default (exit 0 + warning), consumes flag-shaped value, and rejects genuine duplicate --since (exit 1)', async () => {
     const bare = await run(['stats', '--since']);
     expect(bare.code).toBe(0);
     expect(bare.err).toContain("unrecognized --since ''");
 
-    const dup = await run(['stats', '--since', '--since']);
+    const flagVal = await run(['stats', '--since', '--since']);
+    expect(flagVal.code).toBe(0);
+    expect(flagVal.err).toContain("unrecognized --since '--since'");
+
+    const dup = await run(['stats', '--since', '7d', '--since', '1d']);
     expect(dup.code).toBe(1);
     expect(dup.err).toContain('--since given more than once');
   });
@@ -6284,5 +6292,103 @@ describe('dispatcher split usage-log, version, and command parity (RFC decompose
     expect(sRow.ok).toBe(true);
     expect(sRow.role).toBe('target-shelf');
     expect(s.out).toContain('target-shelf');
+  });
+});
+
+describe('CLI flag parsing, -- terminator, concurrent runNbCli context, and merge shelf check (issue #655)', () => {
+  test('search --limit --any lesson --json consumes --any as the --limit value and keeps query', async () => {
+    await run(['add', 's', 'lesson about caching']);
+    const r = await run(['search', '--limit', '--any', 'lesson', '--json']);
+    expect(r.code).toBe(0);
+    expect(r.err).toContain("unrecognized --limit '--any'");
+    expect(JSON.parse(r.out)).toMatchObject({ terms: ['lesson'], total: 1 });
+  });
+
+  test('stats --since --exit-code --json consumes --exit-code as value and does not exit 3 on anomaly', async () => {
+    const ts = new Date().toISOString();
+    const rows = Array.from({ length: 6 }, () => `${ts}\ts\tadd\terr\t1ms\t\t\t\t\t\t\t\tbad_args\t\t\t0\t\t\n`).join('');
+    writeFileSync(join(dir, '.nb-usage.log'), rows);
+    const r = await run(['stats', '--since', '--exit-code', '--json']);
+    expect(r.code).toBe(0);
+    expect(r.err).toContain("unrecognized --since '--exit-code'");
+    expect(JSON.parse(r.out).anomalies.length).toBeGreaterThan(0);
+  });
+
+  test('path checks --usage only before -- and rejects combining --usage with a shelf operand', async () => {
+    const postTerm = await run(['path', '--json', '--', '--usage']);
+    expect(postTerm.code).toBe(1);
+    expect(postTerm.err).toMatch(/invalid shelf name/);
+
+    const combo1 = await run(['path', 'demo', '--usage']);
+    expect(combo1.code).toBe(1);
+    expect(combo1.err).toMatch(/unexpected argument "demo"/);
+
+    const combo2 = await run(['path', '--usage', 'demo']);
+    expect(combo2.code).toBe(1);
+    expect(combo2.err).toMatch(/unexpected argument "demo"/);
+  });
+
+  test('concurrent in-process runNbCli calls isolate call-scoped maxChars via AsyncLocalStorage', async () => {
+    const nb1 = mkdtempSync(join(tmpdir(), 'nb-ctx1-'));
+    const nb2 = mkdtempSync(join(tmpdir(), 'nb-ctx2-'));
+    const prev = process.env.NB_DIR;
+    try {
+      writeFileSync(join(nb1, '.nb.json'), JSON.stringify({ maxChars: 40 }));
+      let release1!: (s: string) => void;
+      const stdin1 = new Promise<string>((resolve) => {
+        release1 = resolve;
+      });
+      const outSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+      const errSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      try {
+        process.env.NB_DIR = nb1;
+        const p1 = runNbCli(['add', 's', '-'], () => stdin1);
+        process.env.NB_DIR = nb2;
+        const code2 = await runNbCli(['add', 's', '-'], async () => 'x'.repeat(60));
+        expect(code2).toBe(0);
+        process.env.NB_DIR = nb1;
+        release1('x'.repeat(60));
+        const code1 = await p1;
+        expect(code1).toBe(1);
+        expect(existsSync(join(nb1, 's.md'))).toBe(false);
+        expect(existsSync(join(nb2, 's.md'))).toBe(true);
+      } finally {
+        outSpy.mockRestore();
+        errSpy.mockRestore();
+      }
+    } finally {
+      if (prev === undefined) delete process.env.NB_DIR;
+      else process.env.NB_DIR = prev;
+      rmSync(nb1, { recursive: true, force: true });
+      rmSync(nb2, { recursive: true, force: true });
+    }
+  });
+
+  test('helpRequest stops before termIdx so -- after a value flag shields --help', async () => {
+    const r = await run(['stats', '--since', '--', '--help']);
+    expect(r.code).toBe(0);
+    expect(r.out).not.toContain('usage:');
+    expect(r.err).toContain("unrecognized --since ''");
+  });
+
+  test('handleMerge reports no notebook for a missing shelf', async () => {
+    const r = await run(['merge', 'nope', 'aa', 'bb', 'merged']);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain('no notebook for shelf "nope"');
+  });
+
+  test('stripJsonFlag preserves --json inside accepted value-flag slots while still honoring JSON errors for unknown flags', async () => {
+    const b = await run(['brief', '--welcome', '--session', '--json', '--welcome']);
+    expect(b.code).toBe(1);
+    expect(b.err).toContain('--welcome given more than once');
+
+    const a = await run(['add', 's1', '--reason', '--json', 'hello']);
+    expect(a.code).toBe(0);
+    expect(a.out).toContain('added — 1 line');
+    expect(readFileSync(join(dir, 's1.md'), 'utf-8')).toContain('hello');
+
+    const bad = await run(['show', '--session', '--json']);
+    expect(bad.code).toBe(1);
+    expect(JSON.parse(bad.out)).toMatchObject({ ok: false, error: { class: 'bad_args' } });
   });
 });

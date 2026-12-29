@@ -439,6 +439,7 @@ export async function handleMerge(call: EntryCall): Promise<CommandOutcome> {
   const a = need(args[2], 'idA');
   const b = need(args[3], 'idB');
   const merged = need(args[4], 'merged lesson');
+  requireExistingShelf(dir, shelf);
   const r = await merge(dir, shelf, a, b, merged);
   meta.entries = [...(r.sources ?? []), ...(r.id ? [r.id] : [])];
   meta.outcome = 'merged';
