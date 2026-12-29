@@ -843,6 +843,9 @@ function readOwner(lock: string): string | null {
 
 /** Empty and remove a lock dir. Throws if already gone or if unexpected entries exist (before unlinking owner). */
 function removeLockDir(lock: string): void {
+  if (!lstatSync(lock).isDirectory()) {
+    throw errnoError('ENOTDIR', `ENOTDIR: lock path '${lock}' is not a directory`);
+  }
   for (const name of readdirSync(lock)) {
     if (name !== OWNER_FILE && name !== REAP_DIR) {
       throw errnoError('ENOTEMPTY', `ENOTEMPTY: unexpected entry '${name}' in lock directory '${lock}'`);
@@ -863,6 +866,11 @@ function removeLockDir(lock: string): void {
  * stealer finishes the job.
  */
 function releaseOwned(lock: string, token: string | null): void {
+  try {
+    if (!lstatSync(lock).isDirectory()) return;
+  } catch {
+    return;
+  }
   if (token === null) {
     try { removeLockDir(lock); } catch { /* already gone */ }
     return;

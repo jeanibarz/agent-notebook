@@ -1,5 +1,5 @@
 import { describe, test, test as baseTest, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, utimesSync, readdirSync, chmodSync, statSync, lstatSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, utimesSync, readdirSync, chmodSync, statSync, lstatSync, symlinkSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile, spawnSync } from 'node:child_process';
@@ -2484,6 +2484,42 @@ describe('lock ownership (issue #331)', () => {
     expect(existsSync(join(lock(), 'owner'))).toBe(true);
     expect(existsSync(join(lock(), 'stray'))).toBe(true);
     expect(existsSync(join(lock(), 'reap'))).toBe(false);
+  });
+
+  test('releaseLock refuses to follow a symlinked .nb.lock for token=null and token!=null (issue #675)', async (ctx) => {
+    if (process.platform === 'win32') ctx.skip();
+    const victim = join(dir, 'victim-dir');
+    mkdirSync(victim);
+    const victimOwner = join(victim, 'owner');
+    writeFileSync(victimOwner, 'untouched', 'utf-8');
+    const oldTime = new Date('2020-01-01T00:00:00Z');
+    utimesSync(victim, oldTime, oldTime);
+
+    // token === null (ENOSPC on owner open): removeLockDir must not unlink victim/owner.
+    fsHook.beforeOwnerOpen = () => {
+      throw Object.assign(new Error('ENOSPC: injected'), { code: 'ENOSPC' });
+    };
+    const hNull = await acquireLock(dir);
+    expect(hNull.token).toBeNull();
+    rmSync(lock(), { recursive: true, force: true });
+    symlinkSync(victim, lock(), 'dir');
+    releaseLock(hNull);
+    expect(existsSync(victimOwner)).toBe(true);
+    expect(readFileSync(victimOwner, 'utf-8')).toBe('untouched');
+    expect(lstatSync(lock()).isSymbolicLink()).toBe(true);
+    unlinkSync(lock());
+
+    // token !== null: releaseOwned must not mkdir/rmdir victim/reap or mutate victim mtime.
+    const hTok = await acquireLock(dir);
+    expect(hTok.token).not.toBeNull();
+    rmSync(lock(), { recursive: true, force: true });
+    symlinkSync(victim, lock(), 'dir');
+    const beforeMtime = lstatSync(victim).mtimeMs;
+    releaseLock(hTok);
+    expect(existsSync(join(victim, 'reap'))).toBe(false);
+    expect(lstatSync(victim).mtimeMs).toBe(beforeMtime);
+    expect(lstatSync(lock()).isSymbolicLink()).toBe(true);
+    unlinkSync(lock());
   });
 });
 
