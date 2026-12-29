@@ -432,24 +432,25 @@ describe('terminal-spoofing control chars (issue #627)', () => {
     const hitRes = renderSearch(q, true, {
       terms: ['hello'],
       total: 1,
-      groups: [{ role: 'a', shelf: 'a', desc: null, descMatched: false, hits: [{ id: 'abc123', score: 1, text: 'hello' }] }],
+      groups: [{ role: 'a', shelf: 'a', desc: null, descMatched: false, hits: [{ id: 'abc123', score: 1, text: 'hello', matched: 1 }] }],
+      surfacedIds: ['abc123'],
       skipped: [],
       conflicts: [],
     });
     expect(hitRes.out).not.toMatch(/[\x1b\x07\u009b\u202e\r]/);
     expect(hitRes.out.trimEnd().split('\n')).toHaveLength(3);
 
-    const noShelf = renderSearch(q, false, { terms: ['hello'], total: 0, groups: [], skipped: [], conflicts: [] }, p, true);
+    const noShelf = renderSearch(q, false, { terms: ['hello'], total: 0, groups: [], surfacedIds: [], skipped: [], conflicts: [] }, p, true);
     expect(noShelf.err).not.toMatch(/[\x1b\x07\u009b\u202e\r]/);
     expect(noShelf.err.trimEnd().split('\n')).toHaveLength(1);
 
-    const noTerms = renderSearch(q, false, { terms: [], total: 0, groups: [], skipped: [], conflicts: [] }, p, false);
+    const noTerms = renderSearch(q, false, { terms: [], total: 0, groups: [], surfacedIds: [], skipped: [], conflicts: [] }, p, false);
     expect(noTerms.err).not.toMatch(/[\x1b\x07\u009b\u202e\r]/);
 
-    const miss = renderSearch(q, false, { terms: ['hello'], total: 0, groups: [], skipped: [], conflicts: [] }, p, false);
+    const miss = renderSearch(q, false, { terms: ['hello'], total: 0, groups: [], surfacedIds: [], skipped: [], conflicts: [] }, p, false);
     expect(miss.err).not.toMatch(/[\x1b\x07\u009b\u202e\r]/);
 
-    const hidden = renderSearch(q, false, { terms: ['hello'], total: 2, groups: [], skipped: [], conflicts: [] }, p, false);
+    const hidden = renderSearch(q, false, { terms: ['hello'], total: 2, groups: [], surfacedIds: [], skipped: [], conflicts: [] }, p, false);
     expect(hidden.err).not.toMatch(/[\x1b\x07\u009b\u202e\r]/);
   });
 });
