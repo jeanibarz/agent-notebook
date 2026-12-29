@@ -202,6 +202,9 @@ describe('resolveProject: the order of the rules and every git failure (FR-PROJE
     ['git missing', { status: null, error: 'ENOENT' }, 'git not found', false],
     ['git too slow', { status: null, error: 'ETIMEDOUT' }, 'git timed out', true],
     ['git killed otherwise', { status: null, error: 'EACCES' }, 'git could not be run', true],
+    ['git killed by signal', { status: null, signal: 'SIGKILL' }, 'git killed by signal SIGKILL', true],
+    ['git killed by signal with safe.directory stderr', { status: null, signal: 'SIGKILL', stderr: 'safe.directory' }, 'git killed by signal SIGKILL', true],
+    ['git null exit without signal', { status: null, signal: null }, 'git failed (no exit status)', true],
     ['not a repository', { status: 128, stderr: 'fatal: not a git repository (or any of the parent directories): .git' }, 'not in a git repository, or git refused this folder', false],
     [
       'refused for ownership (the literal safe.directory key)',
@@ -220,6 +223,7 @@ describe('resolveProject: the order of the rules and every git failure (FR-PROJE
 
   test.each<[string, Partial<GitRun>, string]>([
     ['timeout', { status: null, error: 'ETIMEDOUT' }, 'git timed out'],
+    ['signal kill', { status: null, signal: 'SIGTERM' }, 'git killed by signal SIGTERM'],
     ['a bad config file (exit 3)', { status: 3, stderr: 'fatal: bad config line 1' }, 'git failed (exit 3)'],
     ['git missing between runs', { status: null, error: 'ENOENT' }, 'git not found'],
   ])('the remote read failing (%s) gives no name, never the folder name', (_label, remote, reason) => {
@@ -237,6 +241,26 @@ describe('resolveProject: the order of the rules and every git failure (FR-PROJE
     expect(bare('true\n')).toMatchObject({ name: 'o-r', source: 'remote', bare: true, undetermined: false });
     expect(bare('false\n')).toMatchObject({ name: 'o-r', bare: false });
     expect(bare('')).toMatchObject({ name: 'o-r', bare: false });
+  });
+
+  test.skipIf(process.platform === 'win32')('a repo path containing a newline parses --is-bare-repository from the last line (#685)', () => {
+    const decoy = join(tmp, 'r1');
+    const real = join(tmp, 'r1\nline2');
+    mkdirSync(join(decoy, '.git'), { recursive: true });
+    mkdirSync(join(real, '.git'), { recursive: true });
+    const st = resolveProject({}, work, (args) => {
+      if (args[0] === 'rev-parse') return { status: 0, signal: null, stdout: `${real}/.git\nfalse\n`, stderr: '' };
+      return { status: 1, signal: null, stdout: '', stderr: '' };
+    });
+    expect(st).toMatchObject({ name: 'r1-line2', source: 'folder', bare: false, undetermined: false, repoFolder: realpathSync.native(real) });
+
+    const bareDir = join(tmp, 'r1\nline2', '.bare');
+    mkdirSync(bareDir, { recursive: true });
+    const stBare = resolveProject({}, work, (args) => {
+      if (args[0] === 'rev-parse') return { status: 0, signal: null, stdout: `${bareDir}\ntrue\n`, stderr: '' };
+      return { status: 1, signal: null, stdout: '', stderr: '' };
+    });
+    expect(stBare).toMatchObject({ name: 'r1-line2', source: 'folder', bare: true, undetermined: false, repoFolder: realpathSync.native(real) });
   });
 
   test('an env name is never bare nor undetermined, and runs no git', () => {
@@ -552,6 +576,26 @@ describe('projectRecordKey: the key a hook row records for the project (FR-HEART
   test('a folder that is gone does not throw', () => {
     const gone = join(tmp, 'gone', 'x');
     expect(projectRecordKey(gone, state({}))).toMatch(/^h:[0-9a-f]{12}$/);
+  });
+
+  test.skipIf(process.platform === 'win32')('signal-killed git reports undetermined in nb project --why and unknown in nb place (#685)', () => {
+    const bin = join(tmp, 'bin-sigkill');
+    mkdirSync(bin, { recursive: true });
+    const fakeGitPath = join(bin, 'git');
+    writeFileSync(fakeGitPath, '#!/bin/sh\nkill -9 $$\n');
+    const fakeHome = join(tmp, 'home-sigkill');
+    mkdirSync(join(fakeHome, '.agent-notebook', 'projects', 'acme-app'), { recursive: true });
+    const work = join(tmp, 'repo-sigkill');
+    mkdirSync(join(work, '.git'), { recursive: true });
+    execFileSync('chmod', ['+x', fakeGitPath]);
+    const cliEnv: NodeJS.ProcessEnv = { ...env(), HOME: fakeHome, USERPROFILE: fakeHome, PATH: `${bin}:${process.env.PATH}` };
+    delete cliEnv.NB_DIR;
+    const projRes = spawnSync(process.execPath, [CLI, 'project', '--why'], { cwd: work, env: cliEnv, encoding: 'utf-8' });
+    expect(projRes.status).toBe(0);
+    expect(projRes.stdout).toBe('(none: git killed by signal SIGKILL)\n');
+    const placeRes = spawnSync(process.execPath, [CLI, 'place'], { cwd: work, env: cliEnv, encoding: 'utf-8' });
+    expect(placeRes.status).toBe(0);
+    expect(placeRes.stdout).toMatch(/^unknown: git killed by signal SIGKILL\n/);
   });
 
   test('hostile project names and folder names give a key of the safe alphabet only', () => {

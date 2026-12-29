@@ -149,6 +149,8 @@ function failure(r: GitRun): string {
   if (r.error === 'ENOENT') return 'git not found';
   if (r.error === 'ETIMEDOUT') return 'git timed out';
   if (r.error !== undefined) return 'git could not be run';
+  if (r.status === null && r.signal) return `git killed by signal ${r.signal}`;
+  if (r.status === null) return 'git failed (no exit status)';
   return `git failed (exit ${r.status})`;
 }
 
@@ -170,19 +172,24 @@ export function resolveProject(env: NodeJS.ProcessEnv, cwd: string, git: Project
     };
   }
 
-  // `--is-bare-repository` rides in the same run (no extra process): its answer is the second line.
+  // `--is-bare-repository` rides in the same run (no extra process): its answer is the last line,
+  // so a repository path containing a newline stays intact.
   const top = git(['rev-parse', '--git-common-dir', '--is-bare-repository'], cwd);
   if (top.error !== undefined) return none(failure(top), top.error !== 'ENOENT');
   // git's message is read for one thing only: the literal config key of its
-  // ownership refusal (`safe.directory`), which git does not translate. Every other
-  // non-zero exit means "not a repository" (issue #548).
+  // ownership refusal (`safe.directory`), which git does not translate. A signal kill
+  // (`status === null`) is undetermined; every other non-zero exit means "not a repository" (issue #548).
   if (top.status !== 0) {
+    if (top.status === null) return none(failure(top), true);
     if (top.stderr.includes('safe.directory')) return none('git refused this folder (safe.directory)', true);
     return none('not in a git repository, or git refused this folder');
   }
-  const [firstLine = '', secondLine = ''] = top.stdout.split(/\r?\n/);
-  const out = firstLine.trim();
-  const bare = secondLine.trim() === 'true';
+  const stripped = top.stdout.replace(/\r?\n$/, '');
+  const lines = stripped.split('\n');
+  const lastLine = lines.length > 1 ? lines[lines.length - 1]!.trim() : '';
+  const hasBareFlag = lines.length > 1 && (lastLine === 'true' || lastLine === 'false');
+  const out = (hasBareFlag ? lines.slice(0, -1).join('\n') : stripped).trim();
+  const bare = hasBareFlag && lastLine === 'true';
   if (out === '') return none('git gave no repository folder', true);
   let folder: string;
   let old: string;

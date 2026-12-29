@@ -3,7 +3,7 @@ import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, r
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { ensureProjectsDir, firstStartPath, layoutPath, readFirstStart, readLayout, seenExists, writeLayout, writeSeen } from './layout-io.js';
+import { ensureProjectsDir, firstStartPath, layoutPath, prepareSessionStart, readFirstStart, readLayout, seenExists, writeLayout, writeSeen } from './layout-io.js';
 
 // Issue #560, FR-PLACE-005, NFR-SAFE-001: the two files nb keeps in ~/.agent-notebook/projects/ are read and
 // written without following a link, waiting on a special file or trusting another user's folder.
@@ -84,14 +84,15 @@ describe('readLayout: one word in a small regular file of this user (FR-PLACE-00
     expect(readLayout(projects)).toEqual({ state: 'unreadable', since: null });
   });
 
-  test('a projects folder that is a link is not read at all', () => {
+  test('a projects folder that is a link is unreadable and is not followed', () => {
     if (isWin) return;
     const real = join(tmp, 'real-projects');
     mkdirSync(real);
     writeFileSync(join(real, '.layout'), 'own\n');
     mkdirSync(join(tmp, 'home', '.agent-notebook'), { recursive: true });
     symlinkSync(real, projects);
-    expect(readLayout(projects)).toEqual({ state: 'none' });
+    expect(readLayout(projects)).toEqual({ state: 'unreadable', since: null });
+    expect(readFirstStart(projects)).toEqual({ state: 'unreadable' });
   });
 
   test('a file with a second hard link is still read as the word it holds', () => {
@@ -101,10 +102,12 @@ describe('readLayout: one word in a small regular file of this user (FR-PLACE-00
     expect(readLayout(projects)).toMatchObject({ state: 'chosen', value: 'ask' });
   });
 
-  test('a file of another user is unreadable (the user id is injected, so this runs everywhere)', () => {
+  test('a file or directory of another user is unreadable (the user id is injected, so this runs everywhere)', () => {
     put('own\n');
-    expect(readLayout(projects, 4_000_000)).toMatchObject({ state: 'unreadable' });
+    expect(readLayout(projects, 4_000_000)).toEqual({ state: 'unreadable', since: null });
     expect(readLayout(projects, typeof process.getuid === 'function' ? process.getuid() : null)).toMatchObject({ state: 'chosen', value: 'own' });
+    unlinkSync(layoutPath(projects));
+    expect(readLayout(projects, 4_000_000)).toEqual({ state: 'unreadable', since: null });
   });
 });
 
@@ -263,8 +266,24 @@ describe('ensureProjectsDir', () => {
     mkdirSync(join(tmp, 'home'), { recursive: true });
     symlinkSync(target, parent);
 
-    expect(readLayout(projects)).toEqual({ state: 'none' });
+    expect(readLayout(projects)).toEqual({ state: 'unreadable', since: null });
     expect(readFirstStart(projects)).toEqual({ state: 'unreadable' });
+    expect(
+      prepareSessionStart({
+        welcome: false,
+        env: {},
+        projectsDir: projects,
+        messagesDir: join(tmp, 'home', '.agent-notebook', 'messages'),
+        sharedDir: join(tmp, 'home', '.agent-notebook', 'notebooks'),
+        session: 'session-1234',
+        nowMs: Date.now(),
+        placeKind: 'unknown',
+        projectName: () => null,
+        canName: () => true,
+        switchOn: () => true,
+        fits: () => true,
+      }).group,
+    ).toBe(false);
     expect(() => ensureProjectsDir(projects)).toThrow(/not a plain folder of yours/);
     await expect(writeLayout(projects, 'ask')).rejects.toThrow(/not a plain folder of yours/);
     expect(writeSeen(projects, 'acme-app')).toBe(false);
@@ -273,7 +292,7 @@ describe('ensureProjectsDir', () => {
 
     unlinkSync(parent);
     writeFileSync(parent, 'not a folder');
-    expect(readLayout(projects)).toEqual({ state: 'none' });
+    expect(readLayout(projects)).toEqual({ state: 'unreadable', since: null });
     expect(readFirstStart(projects)).toEqual({ state: 'unreadable' });
     expect(() => ensureProjectsDir(projects)).toThrow(/not a plain folder of yours/);
   });
