@@ -810,9 +810,18 @@ describe('bounded stdin reader and Windows .cmd/.bat shim resolution (#629)', ()
     const lone = join(tmp, 'lone-sh');
     mkdirSync(lone);
     copyFileSync(join(HOOKS, 'nb-session-start.sh'), join(lone, 'nb-session-start.sh'));
+    const offNoNode = done(spawnSync('/bin/sh', [join(lone, 'nb-session-start.sh')], {
+      cwd: tmp,
+      env: childEnv({ NB_ENABLED: '0', PATH: '/nonexistent' }),
+      input: '{}',
+      encoding: 'utf-8',
+    }));
+    expect(offNoNode.code).toBe(0);
+    expect(offNoNode.out).toBe('');
+    expect(offNoNode.err).toContain('node was not found');
     const offMissingAdapter = done(spawnSync('/bin/sh', [join(lone, 'nb-session-start.sh')], {
       cwd: tmp,
-      env: childEnv({ NB_ENABLED: '0', PATH: '/usr/bin:/bin' }),
+      env: childEnv({ NB_ENABLED: '0', PATH: `${dirname(process.execPath)}:/usr/bin:/bin` }),
       input: '{}',
       encoding: 'utf-8',
     }));
