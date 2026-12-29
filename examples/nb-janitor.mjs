@@ -63,12 +63,18 @@ import { createHash } from 'node:crypto';
 // ---- args -----------------------------------------------------------------
 const argv = process.argv.slice(2);
 const flag = (name, dflt) => {
-  const i = argv.indexOf(name);
-  return i >= 0 && argv[i + 1] != null ? argv[i + 1] : dflt;
+  const prefix = `${name}=`;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === name && argv[i + 1] != null) return argv[i + 1];
+    if (argv[i].startsWith(prefix)) return argv[i].slice(prefix.length);
+  }
+  return dflt;
 };
 const JSON_OUT = argv.includes('--json');
-const DAYS = Math.max(1, Number.parseInt(flag('--days', '30'), 10) || 30);
-const SIM = Math.min(1, Math.max(0, Number.parseFloat(flag('--sim', '0.6')) || 0.6));
+const parsedDays = Number.parseInt(flag('--days', '30'), 10);
+const DAYS = Math.max(1, Number.isFinite(parsedDays) ? parsedDays : 30);
+const parsedSim = Number.parseFloat(flag('--sim', '0.6'));
+const SIM = Math.min(1, Math.max(0, Number.isFinite(parsedSim) ? parsedSim : 0.6));
 /** Expand a leading `~` / `~/…` (and `~\\…` on Windows) exactly like the package's
  *  `expandHomeDir` (issue #334): `NB_DIR` set where no shell expands it (settings.json
  *  `env`, systemd, cron) must not become a literal `~` directory. `~user/…` is left alone. */
@@ -300,6 +306,9 @@ function readNotebooks(dir) {
     } finally {
       try { closeSync(opened.fd); } catch { /* ignore */ }
     }
+    // Match `nb list` (src/notebook.ts): a file with no lessons and no `# desc:`
+    // (e.g. only `# scope: global`) is not a listed shelf (issue #661).
+    if (lessons.length === 0 && !described) continue;
     notebooks.push({ shelf, lessons, described });
   }
   return { notebooks, skipped };
@@ -393,7 +402,7 @@ function readTail(fd, maxBytes) {
 function parseUsageLines(text) {
   const rows = [];
   if (text === '') return rows;
-  for (const line of text.split('\n')) {
+  for (const line of text.split(/\r?\n/)) {
     if (line.trim() === '') continue;
     // columns: ts, shelf, command, status, ms, session, entry-ids, outcome, collided, evicted, …
     const [ts, shelf, command, status, , session = '', entries = '', outcome = '', , evicted = ''] = line.split('\t');
@@ -542,14 +551,15 @@ const LOSS_MIN = 2; // one loss is ordinary churn; repeated losses are the signa
 const fullShelves = notebooks.filter((nb) => nb.lessons.length >= MAX_LINES).map((nb) => nb.shelf);
 const lossByShelf = new Map();
 const evictedBefore = new Map(); // shelf → ids evicted earlier in the log
+const EVICTING_COMMANDS = new Set(['add', 'merge', 'split']);
 for (const r of usage) {
-  if (r.command !== 'add') continue;
-  const inWindow = now - r.t <= DAYS * 86400000;
+  if (!EVICTING_COMMANDS.has(r.command)) continue;
+  const inWindow = Number.isFinite(r.t) && now - r.t <= DAYS * 86400000;
   let seen = evictedBefore.get(r.shelf);
   if (!seen) { seen = new Set(); evictedBefore.set(r.shelf, seen); }
   let loss = lossByShelf.get(r.shelf);
   if (!loss) { loss = { shelf: r.shelf, stillVoted: 0, relearned: 0 }; lossByShelf.set(r.shelf, loss); }
-  if (inWindow && r.outcome === 'accepted' && r.entries.some((id) => seen.has(id))) loss.relearned++;
+  if (inWindow && r.command === 'add' && r.outcome === 'accepted' && r.entries.some((id) => seen.has(id))) loss.relearned++;
   for (const ev of r.evicted) {
     if (inWindow && ev.score > 1) loss.stillVoted++;
     seen.add(ev.id);
@@ -708,7 +718,7 @@ const COACCESS_MIN_RATIO = 0.8; // "almost always opened together"
 const COACCESS_MAX_ROWS = 25; // cap each list like section 3
 const sessionShelves = new Map(); // session → Set of shelves `show`n in it (non-blank sessions only)
 for (const r of usage) {
-  if (r.command !== 'show' || r.session === '' || r.shelf === '') continue;
+  if (r.command !== 'show' || !r.ok || r.outcome === 'no-shelf' || r.session === '' || r.shelf === '' || r.shelf === '-') continue;
   let set = sessionShelves.get(r.session);
   if (!set) { set = new Set(); sessionShelves.set(r.session, set); }
   set.add(r.shelf);
@@ -793,7 +803,7 @@ const FLOOR_MIN_FRACTION = 0.5; // …and they dominate the shelf
 let upvotes = 0;
 let downvotes = 0;
 for (const r of usage) {
-  if (now - r.t > DAYS * 86400000 || r.command !== 'vote') continue;
+  if (!Number.isFinite(r.t) || now - r.t > DAYS * 86400000 || r.command !== 'vote') continue;
   // A batch vote logs ONE row listing every landed id: one vote per id, and at
   // least one for a legacy row with no ids (matches `nb stats`, #373).
   const n = Math.max(1, r.entries.length);
@@ -821,10 +831,10 @@ const bwuByShelf = new Map();
 {
   const seen = new Map(); // session\tshelf → { shown, voted }
   for (const r of usage) {
-    if (now - r.t > DAYS * 86400000) continue;
+    if (!Number.isFinite(r.t) || now - r.t > DAYS * 86400000) continue;
     if (r.session === '' || r.shelf === '' || r.shelf === '-') continue;
-    const isShow = r.command === 'show';
-    const isVote = r.command === 'vote' && (r.outcome === 'up' || r.outcome === 'down');
+    const isShow = r.command === 'show' && r.ok && r.outcome !== 'no-shelf';
+    const isVote = r.command === 'vote' && r.ok && (r.outcome === 'up' || r.outcome === 'down');
     if (!isShow && !isVote) continue;
     const k = `${r.session}\t${r.shelf}`;
     const cur = seen.get(k) ?? { shown: false, voted: false };
@@ -857,6 +867,7 @@ const undescribed = { computed: undescribedComputed, shelves: undescribedShelves
 //    holds the lesson, only the `rm`s remain. (`duplicate` is a `nb merge` reason
 //    code, not an `rm` one, so the rm carries it as `--note`.)
 const conflictedShelves = new Set(notebooks.filter((n) => n.lessons.some((e) => e.marker)).map((n) => n.shelf));
+const skippedSet = new Set(skippedShelves.map((s) => s.shelf));
 const lowerShelfCounts = new Map();
 for (const n of notebooks) {
   const low = n.shelf.toLowerCase();
@@ -868,11 +879,15 @@ for (const base of sortedBases) {
   // shared shelf counts as a holder too (then only the `@` copies are left to drop).
   const hasBase = shelfKeys.has(base);
   const baseLowerCount = lowerShelfCounts.get(base.toLowerCase()) ?? 0;
-  const baseBlocked = conflictedShelves.has(base)
-    ? 'conflict'
-    : baseLowerCount > (hasBase ? 1 : 0)
-      ? 'case-variant'
-      : null;
+  const baseBlocked = !isShelfName(base)
+    ? 'invalid-base'
+    : skippedSet.has(base)
+      ? 'unreadable'
+      : conflictedShelves.has(base)
+        ? 'conflict'
+        : baseLowerCount > (hasBase ? 1 : 0)
+          ? 'case-variant'
+          : null;
   const holderShelves = [...scopedByBase.get(base).map((m) => m.shelf), ...(hasBase ? [base] : [])];
   const holders = new Map(); // dedupKey → [{ shelf, id, score, text }]
   for (const shelf of holderShelves)
@@ -1075,12 +1090,15 @@ else {
 }
 
 H('6. Curation: unreinforced lessons at the +1 floor (last ' + DAYS + 'd)');
-out.push(
-  `  ${upvotes} upvote(s), ${downvotes} downvote(s) in the window — ` +
-    (downvotes === 0
-      ? 'downvoting is unused, so a wrong lesson only leaves when its shelf fills and ages out.'
-      : 'downvotes are rare relative to upvotes.'),
-);
+const voteNote =
+  downvotes === 0
+    ? 'downvoting is unused, so a wrong lesson only leaves when its shelf fills and ages out.'
+    : upvotes === 0
+      ? 'no upvotes recorded in the window — check whether useful lessons are being reinforced.'
+      : downvotes < upvotes
+        ? 'downvotes are rare relative to upvotes.'
+        : 'downvotes match or exceed upvotes in the window.';
+out.push(`  ${upvotes} upvote(s), ${downvotes} downvote(s) in the window — ${voteNote}`);
 if (floorShelves.length === 0)
   out.push(`  ✅ no shelf is dominated by a large pile of never-reinforced +${FLOOR_SCORE} lessons.`);
 else {
@@ -1122,12 +1140,15 @@ else {
         `${d.copies.map((c) => `${c.shelf} (${c.score >= 0 ? '+' : ''}${c.score})`).join(', ')}.`,
     );
     if (d.blocked) {
-      out.push(
-        `      → no command suggested: the shared "${d.sharedShelf}" shelf ` +
-          (d.blocked === 'conflict'
-            ? 'holds git merge-conflict markers (resolve the merge in its file first).'
-            : 'differs only by case from another shelf, which nb refuses (pick one spelling first).'),
-      );
+      const reason =
+        d.blocked === 'invalid-base'
+          ? 'is not a valid shelf name (reserved or invalid stem).'
+          : d.blocked === 'unreadable'
+            ? 'could not be read (skipped above).'
+            : d.blocked === 'conflict'
+              ? 'holds git merge-conflict markers (resolve the merge in its file first).'
+              : 'differs only by case from another shelf, which nb refuses (pick one spelling first).';
+      out.push(`      → no command suggested: the shared "${d.sharedShelf}" shelf ${reason}`);
       continue;
     }
     out.push(
