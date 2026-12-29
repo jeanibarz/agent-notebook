@@ -779,6 +779,26 @@ describe('nb place own / shared through the built CLI (FR-PLACE-003)', { timeout
     expect(existsSync(join(shared, 'moved2@acme-app.md'))).toBe(true);
   });
 
+  test('shared --json emits one valid JSON object and exits 1 when incomplete (#676)', () => {
+    const oldDir = join(projects, '.old-acme-app-999999-0123456789abcdef');
+    mkdirSync(oldDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(shared, 'dup@acme-app.md'), '+1 shared\n');
+    writeFileSync(join(oldDir, 'dup@acme-app.md'), '+1 old\n');
+    const r = nb(['place', 'shared', '--json'], repo, { NB_PROJECT_SLUG: 'acme-app' });
+    expect(r.code).toBe(1);
+    expect(r.out.trimEnd().split('\n')).toHaveLength(1);
+    expect(JSON.parse(r.out)).toEqual({
+      kind: 'shared',
+      dir: shared,
+      moved: [],
+      renamed: [],
+      kept: [{ shelf: 'dup@acme-app', why: 'a shelf of that name is already there' }],
+      lessons: 0,
+      removed: false,
+    });
+    expect(existsSync(join(oldDir, 'dup@acme-app.md'))).toBe(true);
+  });
+
   test.skipIf(isWin)('a place shared killed while it waits for the folder lock is finished by the next one [timing]', async () => {
     mkdirSync(own, { recursive: true, mode: 0o700 });
     writeFileSync(join(own, 'build.md'), SHELF);

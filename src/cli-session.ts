@@ -613,6 +613,7 @@ export async function handlePlace(call: SessionCall): Promise<CommandOutcome> {
       for (const d of r.resumed) process.stdout.write(`  finished a move an earlier \`nb place shared\` left halfway (${escapeDiskName(d)})\n`);
     }
     if (!done) {
+      if (json) return { code: 1, ok: false };
       const where = escapeDiskName(r.left ?? own);
       // A name already taken in the shared notebook needs the user: say how to free it.
       const taken = r.kept.filter((k) => k.why === 'a shelf of that name is already there').map((k) => sharedName(k.shelf, st!.name));
