@@ -448,10 +448,20 @@ async function withGitLock(dir, fn) {
         } catch (oerr) {
           ownerAbsent = Boolean(oerr && oerr.code === 'ENOENT');
         }
-        if ((code === 'ENOSPC' || code === 'EDQUOT') && st && st.isDirectory() && ownerAbsent) {
-          heldToken = null;
-          held = true;
-          break;
+        if (st && st.isDirectory() && ownerAbsent) {
+          if (code === 'ENOSPC' || code === 'EDQUOT') {
+            heldToken = null;
+            held = true;
+            break;
+          }
+          // Non-ENOSPC/EDQUOT failure on the freshly created lock dir: remove it
+          // only while empty/ownerless so it cannot linger forever on filesystems
+          // without birthtime (issue #697).
+          try {
+            rmdirSync(lock);
+          } catch {
+            // ENOTEMPTY/ENOENT/etc.: leave untouched if anything appeared.
+          }
         }
         break;
       }

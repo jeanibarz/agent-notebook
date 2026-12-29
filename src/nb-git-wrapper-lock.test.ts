@@ -501,17 +501,29 @@ return { OWNER_FILE, REAP_DIR, GIT_LOCK_STALE_MS, readLockOwner, tryStealStaleGi
     const lock = join(nbDir, '.nb-git.lock');
     const mkErr = (code: string) => Object.assign(new Error(code), { code });
 
-    // ENOTDIR / ELOOP must NOT mark held=true or delete the lock dir.
-    for (const code of ['ENOTDIR', 'ELOOP']) {
+    // Non-ENOSPC/EDQUOT errors on an empty ownerless lock we just created remove it
+    // via rmdir (issue #697) without claiming held=true.
+    for (const code of ['ENOTDIR', 'ELOOP', 'EACCES']) {
       const h = loadLockHelpers({
         writeFileSync: (() => {
           throw mkErr(code);
         }) as typeof writeFileSync,
       });
       await h.withGitLock(nbDir, () => 'ok');
-      expect(existsSync(lock)).toBe(true);
-      rmSync(lock, { recursive: true, force: true });
+      expect(existsSync(lock), code).toBe(false);
     }
+
+    // Non-ENOSPC/EDQUOT error with an owner entry present must NOT remove the lock.
+    const hOwnerPresent = loadLockHelpers({
+      writeFileSync: (() => {
+        writeFileSync(join(lock, 'owner'), '888.foreign000000000');
+        throw mkErr('ELOOP');
+      }) as typeof writeFileSync,
+    });
+    await hOwnerPresent.withGitLock(nbDir, () => 'ok');
+    expect(existsSync(lock)).toBe(true);
+    expect(readFileSync(join(lock, 'owner'), 'utf-8')).toBe('888.foreign000000000');
+    rmSync(lock, { recursive: true, force: true });
 
     // ENOSPC with an owner file present must NOT delete the foreign lock.
     const hForeign = loadLockHelpers({

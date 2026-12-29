@@ -298,7 +298,7 @@ read_lock_owner() {
 # Write `<lock>/owner` exclusively (noclobber = O_CREAT|O_EXCL, no symlink follow).
 # Returns: 0 = ok, 1 = lock vanished or foreign owner present (do NOT hold),
 #          2 = ENOSPC/EDQUOT on a real ownerless lock dir (caller tracks empty-owner fallback),
-#          3 = other write error (do NOT hold or remove lock).
+#          3 = other write error (do NOT hold; caller rmdirs only while owner is absent).
 write_lock_owner() {
     local lock="$1" token="$2" owner="$1/owner" err=""
     is_real_dir "$lock" || return 1
@@ -473,6 +473,11 @@ acquire_git_lock() {
                     return 0
                 fi
             elif [ "$wrc" -eq 3 ]; then
+                # Remove the freshly created ownerless lock dir only while `owner` is absent
+                # so it cannot linger forever on filesystems without birthtime (issue #697).
+                if is_real_dir "$GIT_LOCK" && [ ! -e "${GIT_LOCK}/owner" ] && [ ! -L "${GIT_LOCK}/owner" ]; then
+                    rmdir "$GIT_LOCK" 2>/dev/null || true
+                fi
                 GIT_LOCK_FAIL=unwritable
                 return 1
             fi
