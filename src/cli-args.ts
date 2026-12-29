@@ -104,9 +104,9 @@ export const KNOWN_FLAGS: Record<string, readonly string[]> = {
  * The flags that take a following value token. Listed so `assertKnownFlags`
  * consumes that token and never re-examines it — a value may itself be
  * flag-shaped (e.g. `--note --exitcode`, recording a note that is literally
- * `--exitcode`), and treating it as an option would be a false rejection. (A
- * literal `--json` value is the exception: the global `--json` strip runs first,
- * so passing it as a value needs the `--` terminator instead — issue #277.)
+ * `--exitcode`), and treating it as an option would be a false rejection. A
+ * literal `--json` value in an accepted value-flag slot is likewise kept by
+ * `stripJsonFlag` instead of being stripped as the global flag (issue #655).
  */
 const VALUE_FLAGS = new Set(['--reason', '--note', '--limit', '--since', '--session', '--work-dir', '--hook', '--max-chars']);
 

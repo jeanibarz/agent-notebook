@@ -708,7 +708,7 @@ describe('symlinked or foreign .agent-notebook parent rejected by scanProjects (
     mkdirSync(join(target, 'projects', 'acme-app'), { recursive: true });
     const parent = join(home, '.agent-notebook');
     symlinkSync(target, parent);
-    expect(place().p).toMatchObject({ kind: 'unknown', dir: null, reason: expect.stringContaining('a symbolic link') });
+    expect(place().p).toMatchObject({ kind: 'unknown', dir: null, reason: `the folder ${parent} could not be read (a symbolic link)` });
     unlinkSync(parent);
     mkdirSync(join(projects, 'acme-app'), { recursive: true });
     overrideUid.set(parent, 999_999);
@@ -716,6 +716,6 @@ describe('symlinked or foreign .agent-notebook parent rejected by scanProjects (
     overrideUid.set(join(projects, 'acme-app'), 999_999);
     expect(place({}, st(), tmp, 999_999).p.kind).toBe('own');
     overrideUid.set(parent, 888_888);
-    expect(place({}, st(), tmp, 999_999).p).toMatchObject({ kind: 'unknown', dir: null, reason: expect.stringContaining('owned by another user') });
+    expect(place({}, st(), tmp, 999_999).p).toMatchObject({ kind: 'unknown', dir: null, reason: `the folder ${parent} could not be read (owned by another user)` });
   });
 });

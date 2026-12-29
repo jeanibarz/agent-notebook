@@ -117,11 +117,16 @@ function checkOwnRealDir(p: string, uid: number | null): string | null {
  * user's folder), with why. `error` is `'missing'` when there is no such folder,
  * the error code when it cannot be read, `null` otherwise.
  */
-export function scanProjects(projectsDir: string, uid: number | null = currentUid()): { folders: string[]; rejected: Map<string, string>; error: string | null } {
+export function scanProjects(projectsDir: string, uid: number | null = currentUid()): { folders: string[]; rejected: Map<string, string>; error: string | null; errorPath?: string } {
   const folders: string[] = [];
   const rejected = new Map<string, string>();
-  const parentErr = checkOwnRealDir(dirname(projectsDir), uid);
-  if (parentErr !== null) return { folders, rejected, error: parentErr };
+  const parent = dirname(projectsDir);
+  const parentErr = checkOwnRealDir(parent, uid);
+  if (parentErr !== null) {
+    return parentErr === 'missing'
+      ? { folders, rejected, error: 'missing' }
+      : { folders, rejected, error: parentErr, errorPath: parent };
+  }
   const dirErr = checkOwnRealDir(projectsDir, uid);
   if (dirErr !== null) return { folders, rejected, error: dirErr };
   let names: string[];
@@ -155,7 +160,7 @@ export function resolvePlace(env: NodeJS.ProcessEnv, cwd: string | null, deps: P
   }
   const scan = scanProjects(projectsDir, deps.uid !== undefined ? deps.uid : currentUid());
   if (scan.error === 'missing') return { ...base, kind: 'shared', dir: shared, reason: 'no project folders' };
-  if (scan.error !== null) return { ...base, kind: 'unknown', dir: null, reason: `the folder ${projectsDir} could not be read (${scan.error})` };
+  if (scan.error !== null) return { ...base, kind: 'unknown', dir: null, reason: `the folder ${scan.errorPath ?? projectsDir} could not be read (${scan.error})` };
   const { folders, rejected } = scan;
   // No folder, and no entry that could be one (a project name that is a symlink, a
   // file, another user's folder): shared, and git is never started (AC2).
