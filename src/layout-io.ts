@@ -609,7 +609,10 @@ export function prepareSessionStart(d: SessionStartDeps): SessionStartPlan {
     if (d.welcome) {
       const verdict = setupDue({
         welcome: true,
-        envSet: () => !blank(d.env.NB_DIR) || !blank(d.env.NB_PROJECT_SLUG),
+        // Match project.ts/place.ts/loop.ts: NB_DIR ignores whitespace-only values,
+        // while NB_PROJECT_SLUG treats only undefined and '' as unset.
+        envSet: () => !blank(d.env.NB_DIR) || (d.env.NB_PROJECT_SLUG !== undefined && d.env.NB_PROJECT_SLUG !== ''),
+        layoutChosen: () => layout.state === 'chosen',
         projectsUsed: () => hasNonDotEntry(d.projectsDir),
         messagesPresent: () => exists(d.messagesDir),
         notebooksUsed: () =>

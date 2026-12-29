@@ -128,6 +128,14 @@ describe('the notes, word for word (FR-SETUP-003)', () => {
     const slugged = welcome(SESSION, other, { NB_PROJECT_SLUG: 'acme-other' });
     expect(hasNote(slugged.out)).toBe(false);
   });
+
+  test('after nb place default ask with .seen written, nb brief --welcome does not print Note A (#659)', () => {
+    expect(nb(['place', 'default', 'ask']).code).toBe(0);
+    expect(existsSync(join(projects, '.seen-acme-app'))).toBe(true);
+    const r = welcome(SESSION, repo);
+    expect(r.out).not.toContain('already in effect');
+    expect(hasNote(r.out)).toBe(false);
+  });
 });
 
 describe('who is shown the note (FR-SETUP-001)', () => {

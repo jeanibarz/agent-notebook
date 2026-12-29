@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -90,5 +90,46 @@ describe('doctor non-ENOENT error reporting (issue #626)', () => {
     expect(() => doctor(dir)).toThrow(TypeError);
     fsHook.lstatLockCode = '';
     expect(() => doctor(dir)).toThrow(TypeError);
+  });
+});
+
+describe('doctor reporting gaps (issue #659)', () => {
+  test.skipIf(process.platform === 'win32')('reports dangling symlink NB_DIR as unreadable', () => {
+    const link = join(dir, 'dangling');
+    symlinkSync(join(dir, 'missing-target'), link);
+    const rep = doctor(link);
+    expect(rep.shelves).toBe(0);
+    expect(rep.findings).toEqual([
+      expect.objectContaining({ code: 'unreadable', shelf: link, message: 'notebooks directory is a dangling symbolic link' }),
+    ]);
+  });
+
+  test('reuses assertSafeShelf reason for Windows device names and >128-char stems', () => {
+    writeFileSync(join(dir, 'con.md'), '+1\tok\n');
+    const longName = 'a'.repeat(130);
+    writeFileSync(join(dir, `${longName}.md`), '+1\tok\n');
+    const rep = doctor(dir);
+    expect(rep.findings.find((f) => f.shelf === 'con')?.message).toContain('Windows device name');
+    expect(rep.findings.find((f) => f.shelf === longName)?.message).toContain('too long: 130 chars, max 128');
+  });
+
+  test('ignores stale directory matching leftover-temp filename pattern', () => {
+    const staleDir = join(dir, 'fake.md.99999.tmp');
+    mkdirSync(staleDir);
+    const old = new Date(Date.now() - 3_600_000);
+    utimesSync(staleDir, old, old);
+    expect(doctor(dir).findings).toEqual([]);
+  });
+
+  test('reports invalid UTF-8 bytes as unreadable and over-cap # desc: as lesson-too-long', () => {
+    writeFileSync(join(dir, 'badutf8.md'), Buffer.from([0x80, 0xff]));
+    writeFileSync(join(dir, 'longdesc.md'), `# desc: ${'x'.repeat(201)}\n+1\tok\n`);
+    const rep = doctor(dir);
+    expect(rep.findings).toContainEqual(
+      expect.objectContaining({ code: 'unreadable', shelf: 'badutf8', message: 'badutf8.md is not valid UTF-8' }),
+    );
+    expect(rep.findings).toContainEqual(
+      expect.objectContaining({ code: 'lesson-too-long', shelf: 'longdesc', line: 1 }),
+    );
   });
 });

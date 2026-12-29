@@ -1307,7 +1307,12 @@ const SHELF_TMP_RE = /\.md\.(?:\d+\.)?tmp$/;
 export function isLeftoverTemp(dir: string, name: string): boolean {
   const isShelfTemp = !name.startsWith('.') && SHELF_TMP_RE.test(name);
   const usageTmpPrefix = `${basename(usageFile(dir))}.`;
-  return isShelfTemp || (name.startsWith(usageTmpPrefix) && name.endsWith('.tmp'));
+  if (!isShelfTemp && !(name.startsWith(usageTmpPrefix) && name.endsWith('.tmp'))) return false;
+  try {
+    return lstatSync(join(dir, name)).isFile();
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -1440,7 +1445,7 @@ function errnoError(code: string, message: string): NodeJS.ErrnoException {
  *
  * Internal: exported for `doctor.ts`, not on the package root (`index.ts`).
  */
-export function readShelfFile(path: string, maxBytes = SHELF_MAX_BYTES): string {
+export function readShelfFile(path: string, maxBytes = SHELF_MAX_BYTES, opts?: { fatalUtf8?: boolean }): string {
   const st = lstatSync(path);
   if (st.isDirectory()) throw errnoError('EISDIR', `EISDIR: illegal operation on a directory, read '${path}'`);
   if (st.isSymbolicLink()) throw errnoError('ELOOP', `ELOOP: refusing to follow symlink '${path}'`);
@@ -1474,11 +1479,9 @@ export function readShelfFile(path: string, maxBytes = SHELF_MAX_BYTES): string 
     if (total > maxBytes) {
       throw errnoError('EFBIG', `EFBIG: file '${path}' exceeds maximum size of ${maxBytes} bytes`);
     }
-    return chunks.length === 0
-      ? ''
-      : chunks.length === 1
-        ? chunks[0].toString('utf8')
-        : Buffer.concat(chunks, total).toString('utf8');
+    const buf = chunks.length === 0 ? null : chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
+    if (opts?.fatalUtf8) return buf === null ? '' : new TextDecoder('utf-8', { fatal: true }).decode(buf);
+    return buf === null ? '' : buf.toString('utf8');
   } finally {
     if (fd !== undefined) {
       try {
