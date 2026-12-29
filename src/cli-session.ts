@@ -13,7 +13,7 @@ import { confirmFirstStart, prepareSessionStart, readLayout, seenExists, writeLa
 import { BRIEF_MAX_CHARS_DEFAULT, brief, cleanSessionId, existingAbsoluteDir, placeLine, retro, setupNoteFits, setupNoteText } from './loop.js';
 import { acquireLock, escapeDiskName, NbError, releaseLock, stripControlChars } from './notebook.js';
 import { isWindowsDeviceName, placeRefusal, projectsDirOf, resolvePlace, scanProjects, type Place } from './place.js';
-import { allShelves, isGitRepo, placeOwn, placeShared, sharedName, unfinishedMoves, type PlaceMove } from './place-ops.js';
+import { allShelves, isGitRepo, isNbOwnFile, placeOwn, placeShared, sharedName, unfinishedMoves, type PlaceMove } from './place-ops.js';
 import { describeProject, projectRecordKey, resolveProject, type ProjectState } from './project.js';
 import { plural } from './render.js';
 import type { UsageMeta } from './usage.js';
@@ -614,10 +614,48 @@ export async function handlePlace(call: SessionCall): Promise<CommandOutcome> {
     }
     if (!done) {
       if (json) return { code: 1, ok: false };
-      const where = escapeDiskName(r.left ?? own);
+      const rawWhere = r.left ?? own;
+      const where = escapeDiskName(rawWhere);
       // A name already taken in the shared notebook needs the user: say how to free it.
       const taken = r.kept.filter((k) => k.why === 'a shelf of that name is already there').map((k) => sharedName(k.shelf, st!.name));
-      const free = taken.length === 0 ? '' : ` First free ${taken.join(', ')} in the shared notebook: move its lessons to another shelf (\`nb move ${taken[0]} <other shelf> <id>\`, one lesson at a time) or remove the file.`;
+      const free = taken.length === 0 ? '' : ` First free ${taken.map(escapeDiskName).join(', ')} in the shared notebook: move its lessons to another shelf (\`nb move ${escapeDiskName(taken[0])} <other shelf> <id>\`, one lesson at a time) or remove the file.`;
+      // Detect entries that rerunning `nb place shared` can never move: valid shelves
+      // whose `@<project>` name is invalid/over 128 chars, or non-nb leftovers (such
+      // as a reserved `README.md`) left inside the hidden `.old-*` folder (issue #692).
+      const unresumableKept = r.kept.filter(
+        (k) =>
+          k.why.startsWith('would be too long in the shared notebook') ||
+          k.why === 'would not be a valid shelf name in the shared notebook',
+      );
+      let leftoverEntries: string[] = [];
+      if (r.left !== undefined) {
+        try {
+          leftoverEntries = readdirSync(rawWhere)
+            .filter((n) => n !== '.nb.lock' && !isNbOwnFile(n) && !r.kept.some((k) => `${k.shelf}.md` === n))
+            .sort();
+        } catch {
+          // vanished or unreadable: fall back to the message below
+        }
+      }
+      if (unresumableKept.length > 0 || leftoverEntries.length > 0) {
+        const fixes: string[] = [];
+        if (unresumableKept.length > 0) {
+          const names = unresumableKept.map((k) => `${escapeDiskName(k.shelf)}.md`).join(', ');
+          fixes.push(`move or rename ${names} out of the hidden folder ${where} into ${escapeDiskName(p.shared)} with a shorter valid name (max 128 chars before .md)`);
+        }
+        if (leftoverEntries.length > 0) {
+          const names = leftoverEntries.map(escapeDiskName).join(', ');
+          const hasReadme = leftoverEntries.some((n) => n.toLowerCase() === 'readme.md');
+          const what = hasReadme ? `reserved/non-shelf entry ${names}` : `file(s) ${names}`;
+          fixes.push(`move or remove ${what} from the hidden folder ${where}`);
+        }
+        const afterFix = r.kept.length > unresumableKept.length
+          ? ' Then run `nb place shared` again to finish.'
+          : ' Once cleared, run `nb place shared` again (or remove the empty hidden folder).';
+        throw new Error(
+          `cannot finish automatically because ${where} contains entries that \`nb place shared\` cannot move; nothing is lost. Do not delete the whole folder. ${fixes.join('; ')}.${free}${afterFix}`,
+        );
+      }
       throw new Error(
         r.kept.length > 0
           ? `${r.kept.length} shelf(s) could not be moved (listed above) and stay in ${where}; nothing is lost. Do not delete that folder; run \`nb place shared\` again to finish.${free}`
