@@ -241,14 +241,70 @@ describe('placeOwn and placeShared (FR-PLACE-003)', () => {
     ['.nb-usage.log', true],
     ['.nb-usage.log.count', true],
     ['.nb-usage.log.123.tmp', true],
+    ['.nb-usage.log.tmp', true],
+    ['.nb-usage.log.abc.tmp', true],
     ['.retro-abc', true],
     ['x@y.md.42.tmp', true],
+    ['foo.md.tmp', true],
+    ['.secret.md.999.tmp', false],
+    ['.secret.md.tmp', false],
+    ['.md.tmp', false],
+    ['.md.999.tmp', false],
     ['.nb.json', false],
     ['.git', false],
     ['notes.txt', false],
     ['x.md', false],
   ])('isNbOwnFile(%s) is %s', (name, yes) => {
     expect(isNbOwnFile(name)).toBe(yes);
+  });
+
+  test('README.md is treated as foreign and never promoted to README@<project>, and dotfiles are not deleted (#685)', async () => {
+    mkdirSync(own, { recursive: true, mode: 0o700 });
+    writeFileSync(join(own, 'README.md'), '# Not a shelf\n');
+    writeFileSync(join(own, 'readme.md'), '# Also not a shelf\n');
+    writeFileSync(join(own, 'notes.md'), '+1 keep me\n');
+    writeFileSync(join(own, '.secret.md.999.tmp'), 'secret\n');
+    expect(allShelves(own)).toEqual(['notes']);
+    const blk = sharedBlockers(shared, own, 'acme-app');
+    const readmeForeign = blk.foreign.filter((n) => n.toLowerCase() === 'readme.md');
+    expect(readmeForeign.length).toBeGreaterThanOrEqual(1);
+    expect(blk.foreign).toContain('.secret.md.999.tmp');
+    const refused = await placeShared(shared, own, 'acme-app');
+    expect(refused.blocked?.foreign).toContain('.secret.md.999.tmp');
+    expect(refused.removed).toBe(false);
+    expect(existsSync(join(own, '.secret.md.999.tmp'))).toBe(true);
+    expect(existsSync(join(own, 'README.md'))).toBe(true);
+    expect(shelves(shared)).toEqual([]);
+
+    // Also guard .old-* resume against promoting README.md.
+    rmSync(own, { recursive: true, force: true });
+    const oldDir = join(projects, '.old-acme-app-999999-0123456789abcdef');
+    mkdirSync(oldDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(oldDir, 'README.md'), '# Reserved\n');
+    const res = await placeShared(shared, own, 'acme-app');
+    expect(res.removed).toBe(false);
+    expect(res.left).toBe(oldDir);
+    expect(res.moved).toEqual([]);
+    expect(existsSync(join(oldDir, 'README.md'))).toBe(true);
+    expect(shelves(shared)).toEqual([]);
+  });
+
+  test('resuming .old-* keeps valid shelves whose @<project> name exceeds 128 chars instead of creating invalid files (#685)', async () => {
+    const oldDir = join(projects, '.old-acme-proj-999999-0123456789abcdef');
+    const projOwn = join(projects, 'acme-proj');
+    mkdirSync(oldDir, { recursive: true, mode: 0o700 });
+    const longName = 'a'.repeat(126);
+    writeFileSync(join(oldDir, `${longName}.md`), '+1 too long once scoped\n');
+    writeFileSync(join(oldDir, 'good.md'), '+1 fine\n');
+    const r = await placeShared(shared, projOwn, 'acme-proj');
+    expect(r.removed).toBe(false);
+    expect(r.left).toBe(oldDir);
+    expect(r.moved).toEqual(['good']);
+    expect(r.kept).toHaveLength(1);
+    expect(r.kept[0]!.shelf).toBe(longName);
+    expect(r.kept[0]!.why).toContain('136 chars');
+    expect(existsSync(join(oldDir, `${longName}.md`))).toBe(true);
+    expect(shelves(shared)).toEqual(['good@acme-proj.md']);
   });
 });
 
@@ -503,6 +559,7 @@ describe('removing the project folder: renamed away first, then emptied (issue #
   test('a shelf that cannot leave the renamed folder stays there, never removed, and the next run finishes it', async () => {
     mkdirSync(own, { recursive: true, mode: 0o700 });
     writeFileSync(join(own, 'build.md'), SHELF);
+    writeFileSync(join(own, '.nb-usage.log'), 'usage-row\n');
     const r = await placeShared(shared, own, 'acme-app', {
       // A different file takes the name after the check (a writer that ignores the lock).
       beforeLink: () => writeFileSync(join(shared, 'build@acme-app.md'), '+1 another file\n'),
@@ -510,6 +567,7 @@ describe('removing the project folder: renamed away first, then emptied (issue #
     expect(r.kept).toEqual([{ shelf: 'build', why: 'a shelf of that name is already there' }]);
     expect(r.removed).toBe(false);
     expect(readFileSync(join(r.left!, 'build.md'), 'utf-8')).toBe(SHELF);
+    expect(readFileSync(join(r.left!, '.nb-usage.log'), 'utf-8')).toBe('usage-row\n');
     expect(existsSync(join(r.left!, '.nb.lock'))).toBe(false);
     // The user frees the name (`nb move`), then runs place shared again.
     renameSync(join(shared, 'build@acme-app.md'), join(shared, 'other@acme-app.md'));
@@ -777,6 +835,26 @@ describe('nb place own / shared through the built CLI (FR-PLACE-003)', { timeout
     expect(r2.err).toContain(partialOld);
     expect(existsSync(join(partialOld, 'rescued.md'))).toBe(true);
     expect(existsSync(join(shared, 'moved2@acme-app.md'))).toBe(true);
+  });
+
+  test('shared --json emits one valid JSON object and exits 1 when incomplete (#676)', () => {
+    const oldDir = join(projects, '.old-acme-app-999999-0123456789abcdef');
+    mkdirSync(oldDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(shared, 'dup@acme-app.md'), '+1 shared\n');
+    writeFileSync(join(oldDir, 'dup@acme-app.md'), '+1 old\n');
+    const r = nb(['place', 'shared', '--json'], repo, { NB_PROJECT_SLUG: 'acme-app' });
+    expect(r.code).toBe(1);
+    expect(r.out.trimEnd().split('\n')).toHaveLength(1);
+    expect(JSON.parse(r.out)).toEqual({
+      kind: 'shared',
+      dir: shared,
+      moved: [],
+      renamed: [],
+      kept: [{ shelf: 'dup@acme-app', why: 'a shelf of that name is already there' }],
+      lessons: 0,
+      removed: false,
+    });
+    expect(existsSync(join(oldDir, 'dup@acme-app.md'))).toBe(true);
   });
 
   test.skipIf(isWin)('a place shared killed while it waits for the folder lock is finished by the next one [timing]', async () => {

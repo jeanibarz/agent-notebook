@@ -89,6 +89,8 @@ describe('NB_ENABLED and git config nb.enabled resolve the on/off state (issue #
     expect(old).toMatchObject({ enabled: true, source: 'default', warning: "git config nb.enabled ignored: error: unknown option `type=bool'" });
     const missing = resolveEnabled({}, '/x', () => ({ status: null, stdout: '', stderr: '', error: 'ENOENT' }));
     expect(missing).toMatchObject({ enabled: true, source: 'default', warning: 'git not found; only NB_ENABLED applies' });
+    const killed = resolveEnabled({}, '/x', () => ({ status: null, signal: 'SIGKILL', stdout: '', stderr: '' }));
+    expect(killed).toMatchObject({ enabled: true, source: 'default', warning: 'git config nb.enabled ignored: git config killed by signal SIGKILL' });
   });
 
   test('describeSource names the deciding input', () => {
@@ -158,6 +160,17 @@ describe('NB_ENABLED and git config nb.enabled resolve the on/off state (issue #
     git(r, 'config', 'nb.enabled', 'false');
     expect(nb(r, ['enabled', '--why'], { PATH: bin }).out).toBe('on (default; git not found; only NB_ENABLED applies)\n');
     expect(nb(r, ['enabled'], { PATH: bin, NB_ENABLED: 'off' }).out).toBe('off\n');
+  });
+
+  test.skipIf(process.platform === 'win32')('a signal-killed git mentions the signal in nb enabled --why (#685)', () => {
+    const bin = join(tmp, 'bin-sigkill');
+    mkdirSync(bin);
+    const fakeGit = join(bin, 'git');
+    writeFileSync(fakeGit, '#!/bin/sh\nkill -9 $$\n');
+    chmodSync(fakeGit, 0o755);
+    const res = nb(tmp, ['enabled', '--why'], { PATH: `${bin}:${process.env.PATH}` });
+    expect(res.code).toBe(0);
+    expect(res.out).toBe('on (default; git config nb.enabled ignored: git config killed by signal SIGKILL)\n');
   });
 
   test('--why and --json name the deciding input', () => {

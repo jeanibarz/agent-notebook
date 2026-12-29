@@ -11,9 +11,10 @@
  */
 import { spawnSync } from 'node:child_process';
 
-/** What one git run returned; `error` is set when git could not be started or was killed (`ETIMEDOUT`). */
+/** What one git run returned; `error` is set when git could not be started or timed out (`ETIMEDOUT`), and `signal` when a signal ended it. */
 export interface GitRun {
   status: number | null;
+  signal?: NodeJS.Signals | null;
   stdout: string;
   stderr: string;
   error?: string;
@@ -34,6 +35,7 @@ export function runGit(args: readonly string[], cwd: string, timeoutMs: number):
     });
     return {
       status: r.status,
+      signal: r.signal ?? null,
       stdout: r.stdout ?? '',
       stderr: r.stderr ?? '',
       error: r.error ? ((r.error as NodeJS.ErrnoException).code ?? r.error.message) : undefined,
@@ -41,6 +43,6 @@ export function runGit(args: readonly string[], cwd: string, timeoutMs: number):
   } catch (e) {
     // spawnSync reports failures in `r.error`; this only guards an unexpected throw
     // (an invalid cwd type, for example), so the callers' "never throws" holds.
-    return { status: null, stdout: '', stderr: '', error: (e as NodeJS.ErrnoException).code ?? String(e) };
+    return { status: null, signal: null, stdout: '', stderr: '', error: (e as NodeJS.ErrnoException).code ?? String(e) };
   }
 }

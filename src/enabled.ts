@@ -98,7 +98,8 @@ export function resolveEnabled(
   const fields = line.split('\t');
   const value = fields[fields.length - 1];
   if (r.status !== 0 || (value !== 'true' && value !== 'false')) {
-    const why = r.stderr.trim().split('\n')[0] || `git config exited ${r.status}`;
+    const fallback = r.status === null && r.signal ? `git config killed by signal ${r.signal}` : `git config exited ${r.status}`;
+    const why = r.stderr.trim().split('\n')[0] || fallback;
     return on(`git config nb.enabled ignored: ${why}`);
   }
   return {

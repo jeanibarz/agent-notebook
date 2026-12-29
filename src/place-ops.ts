@@ -185,10 +185,13 @@ function isFile(p: string): boolean {
   }
 }
 
-/** Every regular `*.md` shelf of a folder, as shelf names. */
+/** Every regular `*.md` shelf of a folder, as shelf names (excluding reserved `README.md`, case-insensitively). */
 export function allShelves(dir: string): string[] {
   const names = readDirOrEmpty(dir);
-  return names.filter((n) => n.endsWith('.md') && !n.startsWith('.') && isFile(join(dir, n))).map((n) => n.slice(0, -3)).sort();
+  return names
+    .filter((n) => n.endsWith('.md') && !n.startsWith('.') && n.toLowerCase() !== 'readme.md' && isFile(join(dir, n)))
+    .map((n) => n.slice(0, -3))
+    .sort();
 }
 
 /** The number of lessons in a shelf file. */
@@ -587,9 +590,9 @@ export function isNbOwnFile(name: string): boolean {
     name === '.nb-usage.log' ||
     name === '.nb-usage.log.count' ||
     name === '.nb-usage.log.1' || // the ring's older generation (issue #576)
-    /^\.nb-usage\.log\.\d+\.tmp$/.test(name) ||
+    (name.startsWith('.nb-usage.log.') && name.endsWith('.tmp')) ||
     /^\.retro-/.test(name) ||
-    /^.+\.md\.\d+\.tmp$/.test(name)
+    (!name.startsWith('.') && /^.+\.md\.(?:\d+\.)?tmp$/.test(name))
   );
 }
 
@@ -618,7 +621,7 @@ export function sharedBlockers(
   for (const n of names) {
     if (n === '.nb.lock') continue; // held by a running call, or stale: `withLock` handles it
     if (isNbOwnFile(n)) continue;
-    if (n.endsWith('.md') && !n.startsWith('.') && isFile(join(own, n))) continue;
+    if (n.endsWith('.md') && !n.startsWith('.') && n.toLowerCase() !== 'readme.md' && isFile(join(own, n))) continue;
     foreign.push(n);
   }
   // A clash is a name the shared notebook already has (compared case-insensitively
@@ -673,7 +676,25 @@ function moveOut(
   kept: PlaceMove['kept'],
   hooks: PlaceHooks,
 ): { moved: string[]; lessons: number } {
-  const shelves = allShelves(from);
+  const all = allShelves(from);
+  const shelves: string[] = [];
+  for (const s of all) {
+    const destName = sharedName(s, project);
+    // Match sharedBlockers (#659): keep valid shelves whose @<project> destination
+    // fails isValidShelfName (e.g. >128 chars) instead of creating invalid files on
+    // .old-* resume, while leaving already-invalid on-disk names to linkAll (#638).
+    if (isValidShelfName(s) && !isValidShelfName(destName)) {
+      kept.push({
+        shelf: s,
+        why:
+          destName.length > 128
+            ? `would be too long in the shared notebook (${destName.length} chars, max 128)`
+            : 'would not be a valid shelf name in the shared notebook',
+      });
+      continue;
+    }
+    shelves.push(s);
+  }
   const lessons = new Map(shelves.map((s) => [s, lessonsIn(from, s)]));
   const linked = new Map<string, BigIntStats>();
   const dest = (x: string): string => join(shared, `${sharedName(x, project)}.md`);
@@ -786,7 +807,7 @@ export async function placeShared(shared: string, own: string, project: string, 
     } catch (e) {
       throw restore(away, own, l.own, e);
     }
-    if (stillHeld(l)) removeNbOwnFiles(away);
+    if (stillHeld(l) && kept.length === keptBefore) removeNbOwnFiles(away);
     moved = moved.concat(m.moved);
     const r = { ...base, moved, renamed: renamedOf(moved), lessons: lessons + m.lessons, away, keptHere: kept.length - keptBefore };
     return { ...r, ...(left === undefined ? {} : { left }) };

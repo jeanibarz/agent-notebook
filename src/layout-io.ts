@@ -40,14 +40,29 @@ import {
 /** The answer file of a `projects/` folder. */
 export const layoutPath = (projectsDir: string): string => join(projectsDir, '.layout');
 
+function dirState(dir: string, uid: number | null): 'ok' | 'none' | 'unreadable' {
+  let st;
+  try {
+    st = lstatSync(dir);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ENOTDIR' ? 'none' : 'unreadable';
+  }
+  if (!st.isDirectory()) return 'unreadable';
+  if (uid !== null && st.uid !== uid) return 'unreadable';
+  return 'ok';
+}
+
 /**
- * Read `.layout`. No `projects/` of this user, or no file: `none`. Anything that is
- * not one plain word in a small regular file of this user: `unreadable`. Never throws.
- * A `projects/` that is a link or another user's folder is treated as absent: nothing
- * in it is read, and no output of nb changes.
+ * Read `.layout`. No `projects/` of this user, or no file: `none`. A symlinked,
+ * non-directory, or foreign-owned parent or `projects/`, or anything that is not
+ * one plain word in a small regular file of this user: `unreadable`. Never throws.
  */
 export function readLayout(projectsDir: string, uid: number | null = typeof process.getuid === 'function' ? process.getuid() : null): LayoutRead {
-  if (!isOwnRealDir(dirname(projectsDir)) || !isOwnRealDir(projectsDir)) return { state: 'none' };
+  for (const dir of [dirname(projectsDir), projectsDir]) {
+    const ds = dirState(dir, uid);
+    if (ds !== 'ok') return ds === 'none' ? { state: 'none' } : { state: 'unreadable', since: null };
+  }
   const file = layoutPath(projectsDir);
   let st;
   try {
@@ -257,14 +272,10 @@ function readSmall(file: string, max: number): { state: 'none' } | { state: 'bad
  * of the two sentences: `unreadable`. Never throws.
  */
 export function readFirstStart(projectsDir: string): FirstStartRead {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : null;
   for (const dir of [dirname(projectsDir), projectsDir]) {
-    try {
-      lstatSync(dir);
-    } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code;
-      return code === 'ENOENT' || code === 'ENOTDIR' ? { state: 'none' } : { state: 'unreadable' };
-    }
-    if (!isOwnRealDir(dir)) return { state: 'unreadable' };
+    const ds = dirState(dir, uid);
+    if (ds !== 'ok') return ds === 'none' ? { state: 'none' } : { state: 'unreadable' };
   }
   const r = readSmall(firstStartPath(projectsDir), FIRST_START_MAX_BYTES);
   if (r.state !== 'ok') return r.state === 'none' ? { state: 'none' } : { state: 'unreadable' };
@@ -599,7 +610,7 @@ export function prepareSessionStart(d: SessionStartDeps): SessionStartPlan {
     if (!blank(d.env.NB_DIR)) return none;
     const layout = readLayout(d.projectsDir);
     const first = readFirstStart(d.projectsDir);
-    const group = layout.state !== 'none' || first.state !== 'none';
+    const group = d.placeKind !== 'unknown' && (layout.state !== 'none' || first.state !== 'none');
     const noteKind = (): SetupNote => {
       const name = d.projectName();
       return name === null ? { kind: 'first-no-project', name: '' } : { kind: 'first', name };
