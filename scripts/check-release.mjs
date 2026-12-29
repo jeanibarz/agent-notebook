@@ -18,67 +18,13 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { inflateRawSync } from 'node:zlib';
+import { readZip } from './build-plugin.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const MAX_UNCOMPRESSED = 64 * 1024 * 1024;
 
 function usage(message) {
   process.stderr.write(`check-release: ${message}\nusage: node scripts/check-release.mjs --tag vX.Y.Z --zip FILE | --pr\n`);
   process.exit(2);
-}
-
-/** The files of a zip as a Map of entry name to Buffer (stored and deflated entries). */
-function readZip(buf) {
-  let eocd = buf.length - 22;
-  while (eocd >= 0 && buf.readUInt32LE(eocd) !== 0x06054b50) eocd--;
-  if (eocd < 0) throw new Error('not a zip file (no end-of-central-directory record)');
-  const count = buf.readUInt16LE(eocd + 10);
-  let p = buf.readUInt32LE(eocd + 16);
-  const files = new Map();
-  let total = 0;
-  for (let i = 0; i < count; i++) {
-    if (p < 0 || p + 46 > buf.length) throw new Error('truncated zip central directory header');
-    if (buf.readUInt32LE(p) !== 0x02014b50) throw new Error('corrupt zip central directory');
-    const method = buf.readUInt16LE(p + 10);
-    const csize = buf.readUInt32LE(p + 20);
-    const nameLen = buf.readUInt16LE(p + 28);
-    const extraLen = buf.readUInt16LE(p + 30);
-    const commentLen = buf.readUInt16LE(p + 32);
-    const local = buf.readUInt32LE(p + 42);
-    const nameEnd = p + 46 + nameLen;
-    const next = nameEnd + extraLen + commentLen;
-    if (nameEnd > buf.length || next > buf.length) throw new Error('truncated zip central directory entry');
-    const name = buf.subarray(p + 46, nameEnd).toString('utf-8');
-    if (local < 0 || local + 30 > buf.length) throw new Error(`truncated zip local header for ${name}`);
-    if (buf.readUInt32LE(local) !== 0x04034b50) throw new Error(`corrupt zip local header for ${name}`);
-    const lNameLen = buf.readUInt16LE(local + 26);
-    const lExtraLen = buf.readUInt16LE(local + 28);
-    const start = local + 30 + lNameLen + lExtraLen;
-    if (start < 0 || start > buf.length || start + csize > buf.length) throw new Error(`truncated zip entry ${name}`);
-    const raw = buf.subarray(start, start + csize);
-    if (method !== 0 && method !== 8) throw new Error(`zip entry ${name} uses compression method ${method}`);
-    const remaining = MAX_UNCOMPRESSED - total;
-    let data;
-    if (method === 0) {
-      if (raw.length > remaining) throw new Error(`zip entry ${name} exceeds uncompressed size limit of ${MAX_UNCOMPRESSED} bytes`);
-      data = raw;
-    } else {
-      try {
-        data = inflateRawSync(raw, { maxOutputLength: Math.max(1, remaining) });
-      } catch (err) {
-        if (err && typeof err === 'object' && err.code === 'ERR_BUFFER_TOO_LARGE') {
-          throw new Error(`zip entry ${name} exceeds uncompressed size limit of ${MAX_UNCOMPRESSED} bytes`);
-        }
-        throw err;
-      }
-      if (data.length > remaining) throw new Error(`zip entry ${name} exceeds uncompressed size limit of ${MAX_UNCOMPRESSED} bytes`);
-    }
-    total += data.length;
-    files.set(name, data);
-    p = next;
-  }
-  return files;
 }
 
 const readJson = (buf, what) => {
@@ -114,7 +60,7 @@ function main(argv) {
   if (tag !== undefined) {
     differ('tag (GITHUB_REF_NAME)', tag, `v${version}`);
     // The release job refuses any other shape, so refuse it here, before npm is published.
-    if (!/^v[0-9]+\.[0-9]+\.[0-9]+(-[a-z]+\.[0-9]+)?$/.test(tag)) errors.push(`::error::tag shape: ${JSON.stringify(tag)} is not vX.Y.Z or vX.Y.Z-name.N`);
+    if (!/^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[a-z]+\.(?:0|[1-9][0-9]*))?$/.test(tag)) errors.push(`::error::tag shape: ${JSON.stringify(tag)} is not vX.Y.Z or vX.Y.Z-name.N`);
   }
   differ('package-lock.json version', lock.version, version);
   differ('package-lock.json packages[""].version', lock.packages?.[''].version, version);

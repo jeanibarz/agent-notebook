@@ -132,6 +132,18 @@ describe('the node-check twins test that node exists and never run it (FR-PLUGIN
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test.skipIf(process.platform === 'win32')('the sh twin stays quiet when NB_ENABLED is off even with no node', () => {
+    for (const val of ['0', 'false', 'OFF', ' no ']) {
+      const r = spawnSync('/bin/sh', sh.args, { env: { PATH: '/nonexistent', NB_ENABLED: val }, encoding: 'utf-8' });
+      expect(r.status, val).toBe(0);
+      expect(r.stdout, val).toBe('');
+    }
+  });
+
+  test('the PowerShell twin guards NB_ENABLED before emitting the notice', () => {
+    expect(ps.args[3]).toContain("if ($env:NB_ENABLED -and $env:NB_ENABLED.Trim() -match '^(0|false|no|off)$') { exit 0 }; ");
+  });
 });
 
 describe('hooks.json and print-settings start the same program (FR-PLUGIN-002, issue #559)', () => {

@@ -107,6 +107,31 @@ describe('check-main-rule.mjs lets a release through when main requires a pull r
     expect(r.code).toBe(0);
     expect(seen).toHaveLength(3);
   });
+
+  test('follows bounded same-origin Link rel="next" pagination and rejects cross-origin/looping links (#663)', async () => {
+    const page1 = Array.from({ length: 100 }, () => rule('deletion'));
+    withReplies(
+      { body: JSON.stringify(page1), headers: { link: `<${api}/repos/o/r/rules/branches/main?per_page=100&page=2>; rel="next"` } },
+      { body: JSON.stringify([rule('pull_request')]) },
+    );
+    const ok = await check(FAST);
+    expect(ok.code).toBe(0);
+    expect(ok.stdout).toContain('check-main-rule: ok');
+    expect(seen.map((s) => s.url)).toEqual([
+      '/repos/o/r/rules/branches/main?per_page=100',
+      '/repos/o/r/rules/branches/main?per_page=100&page=2',
+    ]);
+
+    withReplies({ body: '[]', headers: { link: '<https://evil.example/repos/o/r/rules/branches/main?page=2>; rel="next"' } });
+    const cross = await check(FAST);
+    expect(cross.code).toBe(2);
+    expect(cross.stdout).toContain('leaves');
+
+    withReplies({ body: '[]', headers: { link: `<${api}/repos/o/r/rules/branches/main?per_page=100>; rel="next"` } });
+    const loop = await check(FAST);
+    expect(loop.code).toBe(2);
+    expect(loop.stdout).toContain('pagination loop');
+  });
 });
 
 describe('check-main-rule.mjs refuses a release when no active rule requires a pull request (NFR-REL-001)', SLOW, () => {
@@ -186,7 +211,7 @@ describe('check-main-rule.mjs: an answer it could not read is neither ok nor a r
   test('a body that is not JSON, not a list, or a list of things with no type is exit 2', async () => {
     withReplies({ body: '<html>maintenance</html>' });
     expectCannotTell(await check(FAST), 'could not read the rules of the branch');
-    expect(seen, 'a 200 that is not JSON is asked for again').toHaveLength(4);
+    expect(seen, 'a 200 that is not JSON fails immediately without retry').toHaveLength(1);
     withReplies({ body: '{"message":"ok"}' });
     expectCannotTell(await check(FAST), 'did not answer with a list of rules');
     withReplies({ body: JSON.stringify([rule('pull_request'), { ruleset_id: 7 }]) });
@@ -211,6 +236,10 @@ describe('check-main-rule.mjs: an answer it could not read is neither ok nor a r
     expectCannotTell(await check([]), '--repo must be OWNER/NAME');
     expectCannotTell(await check(['--repo', 'o/r/extra']), '--repo must be OWNER/NAME');
     expectCannotTell(await check(['--repo', 'o/r', '--branch', 'rel*']), '--branch must be one branch name');
+    expectCannotTell(await check(['--repo', 'o/r', '--branch', '../../other']), '--branch must be one branch name');
+    expectCannotTell(await check(['--repo', 'o/r', '--branch', './main']), '--branch must be one branch name');
+    expectCannotTell(await check(['--repo', 'o/r', '--branch', 'a//b']), '--branch must be one branch name');
+    expectCannotTell(await check(['--repo', '../r']), '--repo must be OWNER/NAME');
     expectCannotTell(await check(['--repo', 'o/r', '--retry-ms', 'soon']), '--retry-ms must be a whole number');
     expectCannotTell(await check(['--repo']), '--repo needs a value');
     expectCannotTell(await check(['--repo', 'o/r', '--force']), 'unknown argument "--force"');

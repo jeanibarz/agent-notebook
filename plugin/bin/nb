@@ -15,4 +15,33 @@ unset IFS
 PATH=${p:-/nonexistent}
 set +f
 export PATH
-exec node "${0%/*}/../dist/cli.js" "$@"
+self=$0
+case $self in
+  -*) self=./$self ;;
+esac
+i=0
+while [ -L "$self" ] && [ "$i" -lt 20 ]; do
+  link=$(readlink "$self" 2>/dev/null) || break
+  case $link in
+    /*) self=$link ;;
+    *)
+      case $self in
+        */*) dir=${self%/*}; [ -n "$dir" ] || dir=/ ;;
+        *) dir=. ;;
+      esac
+      self=${dir%/}/$link
+      ;;
+  esac
+  case $self in
+    -*) self=./$self ;;
+  esac
+  i=$((i + 1))
+done
+case $self in
+  */*) here=${self%/*}; [ -n "$here" ] || here=/ ;;
+  *) here=. ;;
+esac
+case $here in
+  -*) here=./$here ;;
+esac
+exec node "${here%/}/../dist/cli.js" "$@"

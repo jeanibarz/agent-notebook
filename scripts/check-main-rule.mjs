@@ -44,34 +44,92 @@ function parseArgs(argv) {
     else opts.retryMs = /^\d+$/.test(value) ? Number(value) : NaN;
     i++;
   }
-  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(opts.repo)) cannotTell(`--repo must be OWNER/NAME, got ${JSON.stringify(opts.repo)}. ${USAGE}`);
-  // A wildcard would not be an error for GitHub: it answers "no rule", which would read as a refusal.
-  if (!/^[A-Za-z0-9_./-]+$/.test(opts.branch)) cannotTell(`--branch must be one branch name, got ${JSON.stringify(opts.branch)}. ${USAGE}`);
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(opts.repo) || opts.repo.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')) cannotTell(`--repo must be OWNER/NAME, got ${JSON.stringify(opts.repo)}. ${USAGE}`);
+  // A wildcard or traversal segment would not be an error for GitHub: it answers another path or "no rule".
+  if (!/^[A-Za-z0-9_./-]+$/.test(opts.branch) || opts.branch.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')) cannotTell(`--branch must be one branch name, got ${JSON.stringify(opts.branch)}. ${USAGE}`);
   if (!Number.isFinite(opts.retryMs)) cannotTell(`--retry-ms must be a whole number of milliseconds. ${USAGE}`);
   return opts;
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** The parsed answer, after up to ATTEMPTS tries. Only a 200 with a JSON body is an answer. */
-async function readRules(url, headers, retryMs) {
+const MAX_PAGES = 20;
+
+function nextLink(header, currentUrl, initialUrl) {
+  if (!header) return null;
+  const init = new URL(initialUrl);
+  for (const part of header.split(',')) {
+    const m = /^\s*<([^>]+)>\s*;/.exec(part);
+    if (!m) continue;
+    const params = part.slice(m[0].length);
+    if (!/(?:^|;)\s*rel\s*=\s*(?:"next"|next)(?:\s*;|\s*$)/i.test(params)) continue;
+    let next;
+    try {
+      next = new URL(m[1], currentUrl);
+    } catch {
+      cannotTell(`invalid Link rel="next" URL ${JSON.stringify(m[1])}.`);
+    }
+    if (next.origin !== init.origin || next.pathname !== init.pathname) {
+      cannotTell(`Link rel="next" URL ${JSON.stringify(next.href)} leaves ${init.origin}${init.pathname}.`);
+    }
+    return next.href;
+  }
+  return null;
+}
+
+/** One page of parsed rules, after up to ATTEMPTS tries. Only a 200 with a JSON body is an answer; invalid JSON fails immediately. */
+async function readRulesPage(url, headers, retryMs) {
   let last = '';
   for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
+    let body;
+    let link;
     try {
       const res = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(30_000) });
-      if (res.status === 200) return JSON.parse(await res.text());
-      last = `HTTP ${res.status}`;
-      // 404 (no such repository, or one this token cannot see), 401 and 403 without a
-      // rate limit do not change on a retry. GitHub marks a rate limit on a 403 with no
-      // request left (the primary limit) or with a retry-after header (the secondary one).
-      const limited = res.status === 429 || (res.status === 403 && (res.headers.get('x-ratelimit-remaining') === '0' || res.headers.has('retry-after')));
-      if (res.status < 500 && !limited) break;
+      if (res.status === 200) {
+        body = await res.text();
+        link = res.headers.get('link');
+      } else {
+        last = `HTTP ${res.status}`;
+        // 404 (no such repository, or one this token cannot see), 401 and 403 without a
+        // rate limit do not change on a retry. GitHub marks a rate limit on a 403 with no
+        // request left (the primary limit) or with a retry-after header (the secondary one).
+        const limited = res.status === 429 || (res.status === 403 && (res.headers.get('x-ratelimit-remaining') === '0' || res.headers.has('retry-after')));
+        if (res.status < 500 && !limited) break;
+      }
     } catch (err) {
       last = err instanceof Error ? err.message : String(err);
+    }
+    if (body !== undefined) {
+      try {
+        return { data: JSON.parse(body), link };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        cannotTell(`could not read the rules of the branch from ${url} (${msg}). Nothing says the branch is unprotected, but the release stops until this can be read.`);
+      }
     }
     if (attempt < ATTEMPTS) await sleep(retryMs);
   }
   return cannotTell(`could not read the rules of the branch from ${url} (${last}). Nothing says the branch is unprotected, but the release stops until this can be read.`);
+}
+
+/** All pages of branch rules, following bounded same-origin rel="next" links. */
+async function readRules(initialUrl, headers, retryMs) {
+  const all = [];
+  const visited = new Set();
+  let url = initialUrl;
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    visited.add(url);
+    const { data, link } = await readRulesPage(url, headers, retryMs);
+    if (!Array.isArray(data) || data.some((r) => r === null || typeof r !== 'object' || typeof r.type !== 'string')) {
+      cannotTell(`${url} did not answer with a list of rules that each have a type.`);
+    }
+    all.push(...data);
+    const next = nextLink(link, url, initialUrl);
+    if (next === null) return all;
+    if (visited.has(next)) cannotTell(`pagination loop detected at ${next}.`);
+    url = next;
+  }
+  return cannotTell(`could not read the rules of the branch from ${initialUrl} (exceeded ${MAX_PAGES} pages).`);
 }
 
 const opts = parseArgs(process.argv.slice(2));
@@ -82,9 +140,6 @@ const headers = { accept: 'application/vnd.github+json', 'x-github-api-version':
 if (token) headers.authorization = `Bearer ${token}`;
 
 const rules = await readRules(url, headers, opts.retryMs);
-if (!Array.isArray(rules) || rules.some((r) => r === null || typeof r !== 'object' || typeof r.type !== 'string')) {
-  cannotTell(`${url} did not answer with a list of rules that each have a type.`);
-}
 
 const rule = rules.find((r) => r.type === 'pull_request');
 if (!rule) {

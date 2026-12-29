@@ -18,7 +18,7 @@
 // cannot load on Node 18).
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { devNull, tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -30,13 +30,18 @@ if (!existsSync(CLI)) {
 }
 
 const NB_DIR = mkdtempSync(join(tmpdir(), 'nb-smoke-'));
+const cleanEnv = { ...process.env };
+for (const k of Object.keys(cleanEnv)) if (k.startsWith('NB_') || k.startsWith('GIT_')) delete cleanEnv[k];
+cleanEnv.GIT_CONFIG_GLOBAL = devNull;
+cleanEnv.GIT_CONFIG_NOSYSTEM = '1';
+cleanEnv.NB_DIR = NB_DIR;
 let failures = 0;
 
 /** Run `nb <args>` against the temp store; return {status, out}, never throw. */
 function nb(args) {
   try {
     const stdout = execFileSync(process.execPath, [CLI, ...args], {
-      env: { ...process.env, NB_DIR },
+      env: cleanEnv,
       encoding: 'utf8',
     });
     return { status: 0, out: stdout };
@@ -94,7 +99,7 @@ try {
   const ENTRY = join(dirname(CLI), '..', 'examples', 'hooks', 'claude-code', 'nb-hook-entry.cjs');
   let hook = '';
   try {
-    hook = execFileSync(process.execPath, [ENTRY, 'session-start'], { env: { ...process.env, NB_DIR }, input: '{}', encoding: 'utf8' });
+    hook = execFileSync(process.execPath, [ENTRY, 'session-start'], { env: cleanEnv, input: '{}', encoding: 'utf8' });
   } catch (err) {
     hook = `exit ${err.status}: ${err.stdout ?? ''}${err.stderr ?? ''}`;
   }

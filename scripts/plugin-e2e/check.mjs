@@ -48,6 +48,8 @@ if (cmd === 'modes' && a.length === 1) {
   console.log('ok: modes');
 } else if (cmd === 'same-tree' && a.length === 2) {
   const [staged, installed] = a;
+  if (!existsSync(staged) || !statSync(staged).isDirectory()) fail(`built folder is missing: ${staged}`);
+  if (!existsSync(installed) || !statSync(installed).isDirectory()) fail(`installed folder is missing: ${installed}`);
   const want = walk(staged);
   const got = walk(installed);
   const missing = want.filter((f) => !got.includes(f));
@@ -60,14 +62,14 @@ if (cmd === 'modes' && a.length === 1) {
 } else if (cmd === 'installed' && a.length === 3) {
   // Not a check: prints one field of one plugin of `claude plugin list --json`, or "absent".
   const found = JSON.parse(readFileSync(a[0], 'utf-8')).find((p) => p.id === a[1]);
-  console.log(found ? String(found[a[2]]) : 'absent');
+  console.log(found && Object.prototype.hasOwnProperty.call(found, a[2]) && found[a[2]] !== undefined ? String(found[a[2]]) : 'absent');
 } else if (cmd === 'validate' && a.length === 1) {
   const out = readFileSync(a[0], 'utf-8');
   if (!/Validation passed/.test(out)) fail('claude plugin validate did not print "Validation passed"');
   // Allowed: the two directory-profile findings that do not change the result (no icon, no README
   // in the staged folder), and the note about hosts. Every other coded finding is a miss.
   const allowed = new Set(['ICON_MISSING', 'README_MISSING']);
-  const codes = [...out.matchAll(/\(([A-Z][A-Z0-9_]+)\)/g)].map((m) => m[1]);
+  const codes = [...out.matchAll(/\(([A-Z][A-Z0-9]*_[A-Z0-9_]+)\)/g)].map((m) => m[1]);
   const bad = codes.filter((c) => !allowed.has(c));
   if (bad.length) fail(`claude plugin validate reported ${[...new Set(bad)].join(', ')}`);
   console.log(`ok: validation passed${codes.length ? ` (known findings: ${[...new Set(codes)].join(', ')})` : ''}`);

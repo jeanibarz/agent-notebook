@@ -1,6 +1,7 @@
 import { describe, test, expect, beforeAll, afterAll } from 'vitest';
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { request } from 'node:https';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -153,5 +154,103 @@ describe('hookrep.mjs counts the notice once per hook (issue #595)', () => {
     expect(r.code).toBe(1);
     expect(r.out).toContain('FAIL: a Node.js notice appeared in a session that has Node.js 22 or later');
     expect(r.out).toMatch(/^ {2}event assistant\/no subtype, in \[message\]: /m);
+  });
+
+  test('enforces --plugin-root-contains, exact version folder name, and tolerates missing stdout (#663)', () => {
+    const file = join(dir, 'extra-663.jsonl');
+    const write = (evs: Ev[]) => writeFileSync(file, evs.map((e) => JSON.stringify(e)).join('\n') + '\n');
+    const runWith = (extra: string[]) =>
+      spawnSync(process.execPath, [script, file, '--expect', 'newnode', '--os', 'windows', '--entry', entry, ...extra], { encoding: 'utf-8' });
+
+    write([
+      { type: 'system', subtype: 'init', plugins: [{ name: 'agent-notebook', version: '0.13.0', path: '/tmp/plugins/1.0.13.0' }] },
+      response('node', 0, `${INDEX}\n`), notFound('sh', 'sh'), response('ps', 0, ''),
+      result,
+    ]);
+    expect(runWith(['--plugin-version', '0.13.0']).status).toBe(1);
+
+    write([
+      { type: 'system', subtype: 'init', plugins: [{ name: 'agent-notebook', version: '0.13.0', path: '/tmp/good-root/0.13.0' }] },
+      response('node', 0, `${INDEX}\n`), notFound('sh', 'sh'), response('ps', 0, ''),
+      result,
+    ]);
+    expect(runWith(['--plugin-version', '0.13.0', '--plugin-root-contains', 'wrong-root']).status).toBe(1);
+    expect(runWith(['--plugin-version', '0.13.0', '--plugin-root-contains', 'good-root']).status).toBe(0);
+
+    // Missing stdout property must not crash with TypeError on .split().
+    write([
+      init,
+      { type: 'system', subtype: 'hook_response', hook_id: 'node', hook_event: 'SessionStart', exit_code: 0, outcome: 'success', stdout: `${INDEX}\n` },
+      { type: 'system', subtype: 'hook_response', hook_id: 'sh', hook_event: 'SessionStart', exit_code: 1, outcome: 'error', stderr: 'Executable not found in $PATH: "sh"' },
+      { type: 'system', subtype: 'hook_response', hook_id: 'ps', hook_event: 'SessionStart', exit_code: 0, outcome: 'success' },
+      result,
+    ]);
+    const missingStdout = runWith([]);
+    expect(missingStdout.stderr).not.toContain('TypeError');
+    expect(missingStdout.status).toBe(0);
+  });
+
+  test('check.mjs handles missing installed field, missing same-tree dirs, and uppercase acronyms in validate (#663)', () => {
+    const checkScript = join(here, '..', 'scripts', 'plugin-e2e', 'check.mjs');
+    const listFile = join(dir, 'list.json');
+    writeFileSync(listFile, JSON.stringify([{ id: 'agent-notebook@mkt', version: '1.0.0' }]));
+    const inst = spawnSync(process.execPath, [checkScript, 'installed', listFile, 'agent-notebook@mkt', 'missingField'], { encoding: 'utf-8' });
+    expect(inst.status).toBe(0);
+    expect(inst.stdout.trim()).toBe('absent');
+
+    const emptyDir = join(dir, 'empty-staged');
+    mkdirSync(emptyDir, { recursive: true });
+    const st = spawnSync(process.execPath, [checkScript, 'same-tree', emptyDir, join(dir, 'does-not-exist')], { encoding: 'utf-8' });
+    expect(st.status).toBe(1);
+
+    const valOk = join(dir, 'val-ok.txt');
+    writeFileSync(valOk, 'Validation passed (POSIX) (JSON) (ICON_MISSING)\n');
+    expect(spawnSync(process.execPath, [checkScript, 'validate', valOk], { encoding: 'utf-8' }).status).toBe(0);
+
+    const valBad = join(dir, 'val-bad.txt');
+    writeFileSync(valBad, 'Validation passed (BAD_CODE)\n');
+    const rBad = spawnSync(process.execPath, [checkScript, 'validate', valBad], { encoding: 'utf-8' });
+    expect(rBad.status).toBe(1);
+    expect(rBad.stdout).toContain('BAD_CODE');
+  });
+
+  test.skipIf(process.platform === 'win32')('serve.mjs answers HTTP 400 on malformed percent-encoding without crashing (#663)', async () => {
+    const serveScript = join(here, '..', 'scripts', 'plugin-e2e', 'serve.mjs');
+    const srvDir = join(dir, 'srv');
+    mkdirSync(srvDir, { recursive: true });
+    writeFileSync(join(srvDir, 'ok.json'), '{}');
+    const cert = join(dir, 'cert.pem');
+    const key = join(dir, 'key.pem');
+    const ready = join(dir, 'ready');
+    const gen = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert, '-days', '1', '-subj', '/CN=127.0.0.1'], { stdio: 'ignore' });
+    if (gen.status !== 0) return;
+
+    const child = spawn(process.execPath, [serveScript, srvDir, '127.0.0.1', '0', cert, key, ready], { stdio: 'pipe' });
+    try {
+      let port = 0;
+      for (let i = 0; i < 50; i++) {
+        try {
+          const line = readFileSync(ready, 'utf-8').trim();
+          port = Number(line.split(':')[1]);
+          if (port > 0) break;
+        } catch { /* not ready yet */ }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(port).toBeGreaterThan(0);
+      const getStatus = (path: string) =>
+        new Promise<number>((resolve, reject) => {
+          const req = request({ host: '127.0.0.1', port, path, rejectUnauthorized: false }, (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode ?? 0));
+          });
+          req.on('error', reject);
+          req.end();
+        });
+      expect(await getStatus('/%E0%A4%A')).toBe(400);
+      expect(await getStatus('/%00')).toBe(400);
+      expect(await getStatus('/ok.json')).toBe(200);
+    } finally {
+      child.kill();
+    }
   });
 });

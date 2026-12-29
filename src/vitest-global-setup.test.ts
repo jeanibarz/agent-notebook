@@ -36,11 +36,36 @@ describe('isDistStale', () => {
     expect(isDistStale(root)).toBe(true);
   });
 
-  test('current when dist/cli.js is newer than every src file', () => {
+  test('current when every compiled output is newer than its src file', () => {
     touch('src/cli.ts', 200);
     touch('src/lib/deep.ts', 150);
     touch('dist/cli.js', 100);
+    touch('dist/lib/deep.js', 100);
     expect(isDistStale(root)).toBe(false);
+  });
+
+  test('stale when src and dist share the exact same mtime (#663)', () => {
+    const now = Date.now() - 5000;
+    mkdirSync(join(root, 'src'), { recursive: true });
+    mkdirSync(join(root, 'dist'), { recursive: true });
+    writeFileSync(join(root, 'src/cli.ts'), '');
+    writeFileSync(join(root, 'dist/cli.js'), '');
+    utimesSync(join(root, 'src/cli.ts'), now / 1000, now / 1000);
+    utimesSync(join(root, 'dist/cli.js'), now / 1000, now / 1000);
+    expect(isDistStale(root)).toBe(true);
+  });
+
+  test('stale when a non-cli.js output is missing or a deleted source leaves an orphan js (#663)', () => {
+    touch('src/cli.ts', 200);
+    touch('src/lib/deep.ts', 200);
+    touch('dist/cli.js', 100);
+    expect(isDistStale(root)).toBe(true);
+
+    touch('dist/lib/deep.js', 100);
+    expect(isDistStale(root)).toBe(false);
+
+    touch('dist/removed.js', 100);
+    expect(isDistStale(root)).toBe(true);
   });
 
   test('editing only a *.test.ts file does not make dist stale (tsc excludes tests)', () => {

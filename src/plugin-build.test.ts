@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeAll, afterAll } from 'vitest';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -349,5 +349,16 @@ describe('the build refuses what it should not pack (FR-PLUGIN-001, issue #559)'
     const r = refused(copy);
     expect(r.code).toBe(1);
     expect(r.stderr).toMatch(/npm run build/);
+  });
+
+  test.skipIf(process.platform === 'win32')('a symlink inside dist/ is refused (#663)', () => {
+    const copy = layout();
+    const outside = join(tmp, 'secret.js');
+    writeFileSync(outside, 'export const leaked = 1;\n');
+    symlinkSync(outside, join(copy, 'dist', 'link.js'));
+    const r = refused(copy);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toMatch(/refusing symlink/);
+    expect(existsSync(join(copy, 'o', `${base}.zip`))).toBe(false);
   });
 });

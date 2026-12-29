@@ -19,9 +19,10 @@
 // It needs dist/ (run `npm run build` first) and imports only node:* modules:
 // it is part of neither the npm package nor the zip.
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { inflateRawSync } from 'node:zlib';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -54,27 +55,38 @@ function text(path) {
   return Buffer.from(s.replace(/\r\n/g, '\n'), 'utf-8');
 }
 
-/** The relative paths of all files under `dir`, `/`-separated. */
+/** The relative paths of all regular files under `dir`, `/`-separated; symlinks are refused. */
 function walk(dir, prefix = '') {
   const out = [];
   for (const name of readdirSync(dir)) {
     const rel = prefix + name;
-    if (statSync(join(dir, name)).isDirectory()) out.push(...walk(join(dir, name), rel + '/'));
-    else out.push(rel);
+    const full = join(dir, name);
+    const st = lstatSync(full);
+    if (st.isSymbolicLink()) fail(`refusing symlink ${JSON.stringify(rel)} in ${dir}`);
+    else if (st.isDirectory()) out.push(...walk(full, rel + '/'));
+    else if (st.isFile()) out.push(rel);
+    else fail(`refusing non-regular file ${JSON.stringify(rel)} in ${dir}`);
   }
   return out;
 }
 
+/** Error message if an archive entry name could leave its folder or cannot exist on Windows, else null. */
+export function validateEntryName(name) {
+  if (name.includes('\0')) return 'it has a NUL byte';
+  if (name.includes('\\')) return 'it has a backslash';
+  if (name.startsWith('/') || /^[A-Za-z]:/.test(name)) return 'it is an absolute path';
+  for (const seg of name.split('/')) {
+    if (seg === '' || seg === '.' || seg === '..') return `it has a "${seg}" segment`;
+    // CON, PRN, AUX, NUL, COM1-9, LPT1-9, with any extension, in any letter case.
+    if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i.test(seg)) return `"${seg}" is a reserved name on Windows`;
+  }
+  return null;
+}
+
 /** Refuse an entry name that would unpack outside its folder or cannot exist on Windows. */
 function checkName(name) {
-  const bad = (why) => fail(`refusing entry name ${JSON.stringify(name)}: ${why}`);
-  if (name.includes('\\')) bad('it has a backslash');
-  if (name.startsWith('/') || /^[A-Za-z]:/.test(name)) bad('it is an absolute path');
-  for (const seg of name.split('/')) {
-    if (seg === '' || seg === '.' || seg === '..') bad(`it has a "${seg}" segment`);
-    // CON, PRN, AUX, NUL, COM1-9, LPT1-9, with any extension, in any letter case.
-    if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i.test(seg)) bad(`"${seg}" is a reserved name on Windows`);
-  }
+  const why = validateEntryName(name);
+  if (why !== null) fail(`refusing entry name ${JSON.stringify(name)}: ${why}`);
 }
 
 // ---- the zip writer: STORE only, so there is nothing to vary ------------------------
@@ -85,10 +97,137 @@ for (let n = 0; n < 256; n++) {
   for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
   CRC_TABLE[n] = c >>> 0;
 }
-function crc32(buf) {
+export function crc32(buf) {
   let c = 0xffffffff;
   for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
+}
+
+const MAX_UNCOMPRESSED = 64 * 1024 * 1024;
+const UTF8_FATAL = new TextDecoder('utf-8', { fatal: true });
+
+/**
+ * Read a zip archive (stored and deflated entries) into a Map of entry name to Buffer,
+ * rejecting malformed EOCDs, multi-disk/zip64 headers, duplicate or unsafe names, symlinks,
+ * local/central metadata mismatches, overlapping entries, wrong sizes/CRCs, and zip bombs.
+ */
+export function readZip(buf, maxUncompressed = MAX_UNCOMPRESSED) {
+  if (buf.length < 22) throw new Error('not a zip file (no end-of-central-directory record)');
+  const minEocd = Math.max(0, buf.length - 22 - 65535);
+  let eocd = -1;
+  for (let pos = buf.length - 22; pos >= minEocd; pos--) {
+    if (buf.readUInt32LE(pos) !== 0x06054b50) continue;
+    const commentLen = buf.readUInt16LE(pos + 20);
+    if (pos + 22 + commentLen === buf.length) {
+      eocd = pos;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error('not a zip file (no end-of-central-directory record)');
+  const diskNumber = buf.readUInt16LE(eocd + 4);
+  const cdDisk = buf.readUInt16LE(eocd + 6);
+  const entriesOnDisk = buf.readUInt16LE(eocd + 8);
+  const count = buf.readUInt16LE(eocd + 10);
+  const cdSize = buf.readUInt32LE(eocd + 12);
+  const cdOffset = buf.readUInt32LE(eocd + 16);
+  if (diskNumber !== 0 || cdDisk !== 0 || entriesOnDisk !== count || count === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    throw new Error('unsupported multi-disk or zip64 archive');
+  }
+  let p = cdOffset;
+  const files = new Map();
+  const ranges = [];
+  let total = 0;
+  for (let i = 0; i < count; i++) {
+    if (p < 0 || p + 46 > buf.length) throw new Error('truncated zip central directory header');
+    if (buf.readUInt32LE(p) !== 0x02014b50) throw new Error('corrupt zip central directory');
+    const gpFlags = buf.readUInt16LE(p + 8);
+    const method = buf.readUInt16LE(p + 10);
+    const crc = buf.readUInt32LE(p + 16);
+    const csize = buf.readUInt32LE(p + 20);
+    const usize = buf.readUInt32LE(p + 24);
+    const nameLen = buf.readUInt16LE(p + 28);
+    const extraLen = buf.readUInt16LE(p + 30);
+    const commentLen = buf.readUInt16LE(p + 32);
+    const diskStart = buf.readUInt16LE(p + 34);
+    const extAttr = buf.readUInt32LE(p + 38);
+    const local = buf.readUInt32LE(p + 42);
+    const nameEnd = p + 46 + nameLen;
+    const next = nameEnd + extraLen + commentLen;
+    if (nameEnd > buf.length || next > buf.length || next > eocd) throw new Error('truncated zip central directory entry');
+    if (diskStart !== 0) throw new Error('unsupported multi-disk zip entry');
+    if (csize === 0xffffffff || usize === 0xffffffff) throw new Error('unsupported zip64 entry');
+    if ((gpFlags & 0x1) !== 0) throw new Error('unsupported encrypted zip entry');
+    if ((gpFlags & 0x8) !== 0) throw new Error('unsupported zip data descriptor flag');
+    const nameBuf = buf.subarray(p + 46, nameEnd);
+    let name;
+    try {
+      name = UTF8_FATAL.decode(nameBuf);
+    } catch {
+      throw new Error('zip entry name is not valid UTF-8');
+    }
+    const isDir = name.endsWith('/');
+    const nameErr = validateEntryName(isDir ? name.slice(0, -1) : name);
+    if (nameErr !== null) throw new Error(`refusing zip entry ${JSON.stringify(name)}: ${nameErr}`);
+    const mode = extAttr >>> 16;
+    const fileType = mode & 0o170000;
+    if (fileType === 0o120000) throw new Error(`refusing symlink zip entry ${name}`);
+    if (fileType !== 0 && fileType !== 0o100000 && !(isDir && fileType === 0o040000)) {
+      throw new Error(`refusing non-regular zip entry ${name} (mode 0o${mode.toString(8)})`);
+    }
+    if (files.has(name)) throw new Error(`duplicate zip entry ${name}`);
+    if (local < 0 || local + 30 > buf.length) throw new Error(`truncated zip local header for ${name}`);
+    if (buf.readUInt32LE(local) !== 0x04034b50) throw new Error(`corrupt zip local header for ${name}`);
+    const lFlags = buf.readUInt16LE(local + 6);
+    const lMethod = buf.readUInt16LE(local + 8);
+    const lCrc = buf.readUInt32LE(local + 14);
+    const lCsize = buf.readUInt32LE(local + 18);
+    const lUsize = buf.readUInt32LE(local + 22);
+    const lNameLen = buf.readUInt16LE(local + 26);
+    const lExtraLen = buf.readUInt16LE(local + 28);
+    const start = local + 30 + lNameLen + lExtraLen;
+    if (start < 0 || start > buf.length || start + csize > buf.length) throw new Error(`truncated zip entry ${name}`);
+    if (local >= cdOffset || start + csize > cdOffset) throw new Error(`zip entry ${name} overlaps central directory`);
+    if (!buf.subarray(local + 30, local + 30 + lNameLen).equals(nameBuf)) {
+      throw new Error(`zip local/central name mismatch for ${name}`);
+    }
+    if (lFlags !== gpFlags || lMethod !== method || lCrc !== crc || lCsize !== csize || lUsize !== usize) {
+      throw new Error(`zip local/central metadata mismatch for ${name}`);
+    }
+    const raw = buf.subarray(start, start + csize);
+    if (method !== 0 && method !== 8) throw new Error(`zip entry ${name} uses compression method ${method}`);
+    const remaining = maxUncompressed - total;
+    let data;
+    if (method === 0) {
+      if (csize !== usize) throw new Error(`zip entry ${name} stored size mismatch`);
+      if (raw.length > remaining) throw new Error(`zip entry ${name} exceeds uncompressed size limit of ${maxUncompressed} bytes`);
+      data = raw;
+    } else {
+      try {
+        data = inflateRawSync(raw, { maxOutputLength: Math.max(1, remaining) });
+      } catch (err) {
+        if (err && typeof err === 'object' && err.code === 'ERR_BUFFER_TOO_LARGE') {
+          throw new Error(`zip entry ${name} exceeds uncompressed size limit of ${maxUncompressed} bytes`);
+        }
+        throw err;
+      }
+      if (data.length > remaining) throw new Error(`zip entry ${name} exceeds uncompressed size limit of ${maxUncompressed} bytes`);
+    }
+    if (data.length !== usize) throw new Error(`zip entry ${name} uncompressed size mismatch`);
+    if (isDir && data.length !== 0) throw new Error(`zip directory entry ${name} has non-empty body`);
+    if (crc32(data) !== crc) throw new Error(`zip entry ${name} CRC-32 mismatch`);
+    ranges.push([local, start + csize]);
+    total += data.length;
+    files.set(name, data);
+    p = next;
+  }
+  if (cdOffset > eocd || cdSize > eocd - cdOffset) throw new Error('truncated zip central directory header');
+  if (p !== cdOffset + cdSize) throw new Error('corrupt zip central directory size');
+  if (cdOffset + cdSize !== eocd) throw new Error('corrupt zip central directory offset');
+  ranges.sort((a, b) => a[0] - b[0]);
+  for (let i = 1; i < ranges.length; i++) {
+    if (ranges[i][0] < ranges[i - 1][1]) throw new Error('overlapping zip entries');
+  }
+  return files;
 }
 
 const DOS_DATE_1980_01_01 = 0x21; // year 1980 (0), month 1, day 1; the time stays 00:00:00
@@ -201,4 +340,12 @@ function main(argv) {
   process.stdout.write(`${sha}  ${base}.zip\n`);
 }
 
-main(process.argv.slice(2));
+const isMain = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
+if (isMain) main(process.argv.slice(2));

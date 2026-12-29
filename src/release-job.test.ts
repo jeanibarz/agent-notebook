@@ -639,7 +639,7 @@ describe('the github-release job validates its inputs and the tag (NFR-REL-001, 
   });
 
   test('a tag or checksum of the wrong shape is refused before anything else', () => {
-    for (const tag of ['v1.2', 'v1.2.3; echo x', 'v1.2.3-Beta.1', '1.2.3', 'v1.2.3\nv1.2.4']) {
+    for (const tag of ['v1.2', 'v1.2.3; echo x', 'v1.2.3-Beta.1', '1.2.3', 'v1.2.3\nv1.2.4', 'v0.013.0', 'v1.2.3-beta.01']) {
       const r = world(GOOD).run(inputs, { TAG: tag });
       expect(r.out, tag).toContain("::error::tag '");
       expect(r.code, tag).toBe(1);

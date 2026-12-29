@@ -24,6 +24,14 @@ describe('Node-18 runtime smoke (#231)', () => {
     }
   });
 
+  test('scrubs inherited NB_* and GIT_* env vars (#663)', () => {
+    const out = execFileSync(process.execPath, [script], {
+      env: { ...process.env, NB_ENABLED: 'false', GIT_DIR: '/nonexistent-git-dir' },
+      encoding: 'utf8',
+    });
+    expect(out).toContain('smoke-node18: PASS');
+  });
+
   test('CI runs the smoke on the Node-18 leg only', () => {
     const ci = read('.github/workflows/ci.yml');
     expect(ci).toMatch(/node scripts\/smoke-node18\.mjs/);
