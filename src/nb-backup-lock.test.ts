@@ -1387,6 +1387,61 @@ echo "rc=$rc"`,
         chmodSync(roLock, 0o755);
       }
     }
+
+    // issue #697: acquire_git_lock removes a freshly created ownerless lock on wrc=3,
+    // while leaving it intact if an owner entry appeared before cleanup.
+    const acqStart = source.indexOf('acquire_git_lock() {');
+    const acqEnd = source.indexOf('# Never stage, commit or push');
+    expect(acqStart).toBeGreaterThan(0);
+    expect(acqEnd).toBeGreaterThan(acqStart);
+    const acqSnippet = source.slice(acqStart, acqEnd);
+    const lock697 = join(dir, '.lock-697');
+    const rRm = spawnSync(
+      'bash',
+      [
+        '-c',
+        `set -uo pipefail
+GIT_LOCK="${lock697}"
+GIT_LOCK_HELD=0
+GIT_LOCK_OWNER=""
+GIT_LOCK_FAIL=""
+GIT_LOCK_WAIT_S=1
+GIT_LOCK_STALE_S=95
+is_real_dir() { [ -d "$1" ] && [ ! -L "$1" ]; }
+rand_hex() { printf '0123456789abcdef'; }
+write_lock_owner() { return 3; }
+${acqSnippet}
+rc=0
+acquire_git_lock || rc=$?
+printf 'rc=%s fail=%s held=%s exists=%s' "$rc" "$GIT_LOCK_FAIL" "$GIT_LOCK_HELD" "$([ -e "$GIT_LOCK" ] && echo yes || echo no)"`,
+      ],
+      { encoding: 'utf-8' },
+    );
+    expect(rRm.stdout).toBe('rc=1 fail=unwritable held=0 exists=no');
+
+    const rKeep = spawnSync(
+      'bash',
+      [
+        '-c',
+        `set -uo pipefail
+GIT_LOCK="${lock697}"
+GIT_LOCK_HELD=0
+GIT_LOCK_OWNER=""
+GIT_LOCK_FAIL=""
+GIT_LOCK_WAIT_S=1
+GIT_LOCK_STALE_S=95
+is_real_dir() { [ -d "$1" ] && [ ! -L "$1" ]; }
+rand_hex() { printf '0123456789abcdef'; }
+write_lock_owner() { printf '999.foreign' > "$1/owner"; return 3; }
+${acqSnippet}
+rc=0
+acquire_git_lock || rc=$?
+printf 'rc=%s fail=%s held=%s exists=%s' "$rc" "$GIT_LOCK_FAIL" "$GIT_LOCK_HELD" "$([ -e "$GIT_LOCK" ] && echo yes || echo no)"`,
+      ],
+      { encoding: 'utf-8' },
+    );
+    expect(rKeep.stdout).toBe('rc=1 fail=unwritable held=0 exists=yes');
+    rmSync(lock697, { recursive: true, force: true });
   });
 
   test('tag-shadowed branch, remote.pushDefault, branch.<branch>.pushRemote, and leading-dash branch push to the right remote', () => {

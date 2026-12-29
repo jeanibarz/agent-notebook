@@ -48,6 +48,7 @@ import {
   briefArgsValid,
   closestCommand,
   extractSingleOptions,
+  findTerminatorIndex,
   helpRequest,
   KNOWN_FLAGS,
   need,
@@ -85,6 +86,7 @@ import {
 import { KNOWN_COMMANDS } from './commands.js';
 import {
   classifyError,
+  escapeDiskName,
   maxChars,
   NbError,
   notebooksDir,
@@ -112,7 +114,7 @@ function pkgVersion(): string {
 
 export async function runNbCli(
   argv: string[],
-  readStdin: () => Promise<string> = readStdinDefault,
+  readStdin: (label?: string) => Promise<string> = readStdinDefault,
 ): Promise<number> {
   const cmd = (argv[0] ?? '').trim();
   // `help` and `version` return before the main switch and its shared
@@ -142,7 +144,7 @@ export async function runNbCli(
     return 0;
   }
 
-  const termIdx = argv.findIndex((a, i) => a === '--' && i < argv.length - 1);
+  const termIdx = findTerminatorIndex(argv);
   const head = termIdx === -1 ? argv : argv.slice(0, termIdx);
   const operands = termIdx === -1 ? [] : argv.slice(termIdx + 1);
   // The shared notebook: `NB_DIR`, or the default folder. It also holds the
@@ -279,7 +281,7 @@ export async function runNbCli(
       reasonArg,
       noteArg,
       meta,
-      readStdinLine: async () => readOneLine(await readStdin()),
+      readStdinLine: async (label?: string) => readOneLine(await readStdin(label)),
       setShelf: (s) => { shelf = s; },
     });
     const queryCall = (): QueryCall => ({
@@ -367,7 +369,7 @@ export async function runNbCli(
         // stdout. The stderr line is byte-for-byte unchanged — note its bare `nb:`
         // prefix (there is no real command to name) — and exit stays 2 (distinct
         // from the 1 the handled-error catch returns).
-        const message = `unknown command "${cmd}". ${hint}Try \`nb --help\`.`;
+        const message = `unknown command "${escapeDiskName(cmd)}". ${hint}Try \`nb --help\`.`;
         if (json) {
           process.stdout.write(
             JSON.stringify({ ok: false, command: cmd, error: { class: 'unknown_subcommand', message } }) + '\n',
@@ -467,14 +469,14 @@ function readOneLine(raw: string): string {
 // against a TTY: with no pipe, reading would block forever waiting for the user,
 // so we fail fast with a message that shows the intended pipe form instead. The
 // test suite injects its own reader, so this branch is excluded from coverage.
-async function readStdinDefault(): Promise<string> {
+async function readStdinDefault(label?: string): Promise<string> {
   if (process.stdin.isTTY) {
     throw new Error(
       "lesson '-' reads from stdin, but stdin is a terminal — pipe the lesson in, " +
         "e.g. `printf '%s\\n' 'run lint first' | nb add reviewer -`",
     );
   }
-  return readBoundedStream(process.stdin);
+  return readBoundedStream(process.stdin, stdinByteBudget(), label);
 }
 /* c8 ignore stop */
 
@@ -500,6 +502,7 @@ function stdinByteBudget(): number {
 export async function readBoundedStream(
   stream: AsyncIterable<Buffer | string>,
   maxBytes: number = stdinByteBudget(),
+  label = 'a one-line lesson',
 ): Promise<string> {
   const chunks: Buffer[] = [];
   let bytes = 0;
@@ -509,7 +512,7 @@ export async function readBoundedStream(
     if (bytes > maxBytes) {
       throw new NbError(
         'too_long',
-        `stdin input exceeds the ${maxBytes}-byte limit for a one-line lesson — it was NOT read in full or stored. ` +
+        `stdin input exceeds the ${maxBytes}-byte limit for ${label} — it was NOT read in full or stored. ` +
           'Pipe exactly one short line.',
       );
     }

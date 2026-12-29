@@ -2439,13 +2439,23 @@ describe('lock ownership (issue #331)', () => {
     rmSync(lock(), { recursive: true, force: true });
   });
 
-  test('ownLock fails fast on EISDIR and direct ELOOP without returning a token=null handle (issue #674)', async () => {
-    // Planted directory at owner -> EISDIR (via EEXIST + lstatSync).
+  test('ownLock fails fast on EISDIR and direct ELOOP and retains .nb.lock without removing planted entries (issues #674, #698)', async () => {
+    // Planted directory at owner -> EISDIR (via EEXIST + lstatSync); lock and planted dir stay intact.
     fsHook.afterLockMkdir = (lockPath) => {
       mkdirSync(join(lockPath, 'owner'));
     };
     await expect(acquireLock(dir)).rejects.toMatchObject({ code: 'EISDIR' });
-    expect(existsSync(lock())).toBe(true);
+    expect(lstatSync(lock()).isDirectory()).toBe(true);
+    expect(lstatSync(join(lock(), 'owner')).isDirectory()).toBe(true);
+    rmSync(lock(), { recursive: true, force: true });
+
+    // tryAcquireLock on planted directory -> null; lock and planted dir stay intact.
+    fsHook.afterLockMkdir = (lockPath) => {
+      mkdirSync(join(lockPath, 'owner'));
+    };
+    expect(tryAcquireLock(dir)).toBeNull();
+    expect(lstatSync(lock()).isDirectory()).toBe(true);
+    expect(lstatSync(join(lock(), 'owner')).isDirectory()).toBe(true);
     rmSync(lock(), { recursive: true, force: true });
 
     // Direct ELOOP from openSync (e.g. platforms returning ELOOP for O_CREAT|O_EXCL|O_NOFOLLOW).
@@ -2453,12 +2463,14 @@ describe('lock ownership (issue #331)', () => {
       throw Object.assign(new Error('ELOOP: injected'), { code: 'ELOOP' });
     };
     expect(tryAcquireLock(dir)).toBeNull();
+    expect(lstatSync(lock()).isDirectory()).toBe(true);
     rmSync(lock(), { recursive: true, force: true });
 
     fsHook.beforeOwnerOpen = () => {
       throw Object.assign(new Error('ELOOP: injected'), { code: 'ELOOP' });
     };
     await expect(acquireLock(dir)).rejects.toMatchObject({ code: 'ELOOP' });
+    expect(lstatSync(lock()).isDirectory()).toBe(true);
     rmSync(lock(), { recursive: true, force: true });
   });
 
@@ -3969,7 +3981,7 @@ describe('usage log + stats', () => {
     const seed = Array.from({ length: RING }, (_, i) => `${new Date(i * 1000).toISOString()}\tseed\tshow\tok\t1ms`);
     writeFileSync(usage, seed.join('\n') + '\n', 'utf-8'); // at the cap, no sidecar
     const N = 12;
-    expect(N).toBeLessThan(usageRingSlack()); // the appends stay below the slack: no compaction may run
+    expect(N).toBeLessThan(usageRingSlack()); // well below the ring cap so at most one rotation occurs
     await Promise.all(
       Array.from({ length: N }, (_, i) =>
         execFileAsync(process.execPath, [CLI, 'show', 'race'], {
@@ -3977,8 +3989,11 @@ describe('usage log + stats', () => {
         }),
       ),
     );
-    const body = readFileSync(usage, 'utf-8');
-    for (let i = 0; i < N; i++) expect(body).toContain(`s377-${i}`);
+    // Under issue #576's two-generation rotation, a writer that opened the live
+    // file before another writer renamed it to `.nb-usage.log.1` appends to `.1`,
+    // which `parseUsage` still reads alongside the new live file.
+    const sessions = new Set(parseUsage(dir).map((r) => r.session));
+    for (let i = 0; i < N; i++) expect(sessions.has(`s377-${i}`), `missing s377-${i}`).toBe(true);
   }, 30_000);
 });
 

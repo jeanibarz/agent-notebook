@@ -857,6 +857,30 @@ describe('nb place own / shared through the built CLI (FR-PLACE-003)', { timeout
     expect(existsSync(join(oldDir, 'dup@acme-app.md'))).toBe(true);
   });
 
+  test('shared gives actionable recovery guidance for unresumable .old-* entries (#692)', () => {
+    const oldLong = join(projects, '.old-acme-app-999999997-0123456789abcdef');
+    mkdirSync(oldLong, { recursive: true, mode: 0o700 });
+    const longName = 'a'.repeat(126);
+    writeFileSync(join(oldLong, `${longName}.md`), '+1 too long\n');
+    const rLong = nb(['place', 'shared'], repo, { NB_PROJECT_SLUG: 'acme-app' });
+    expect(rLong.code).toBe(1);
+    expect(rLong.err).toContain('cannot finish automatically');
+    expect(rLong.err).toContain(`${longName}.md`);
+    expect(rLong.err).toContain(oldLong);
+    expect(rLong.err).not.toContain('run `nb place shared` again to finish');
+    rmSync(oldLong, { recursive: true, force: true });
+
+    const oldReadme = join(projects, '.old-acme-app-999999996-0123456789abcdef');
+    mkdirSync(oldReadme, { recursive: true, mode: 0o700 });
+    writeFileSync(join(oldReadme, 'README.md'), '# Reserved\n');
+    const rReadme = nb(['place', 'shared'], repo, { NB_PROJECT_SLUG: 'acme-app' });
+    expect(rReadme.code).toBe(1);
+    expect(rReadme.err).toContain('cannot finish automatically');
+    expect(rReadme.err).toContain('README.md');
+    expect(rReadme.err).toContain(oldReadme);
+    expect(rReadme.err).not.toContain('run `nb place shared` again to finish');
+  });
+
   test.skipIf(isWin)('a place shared killed while it waits for the folder lock is finished by the next one [timing]', async () => {
     mkdirSync(own, { recursive: true, mode: 0o700 });
     writeFileSync(join(own, 'build.md'), SHELF);

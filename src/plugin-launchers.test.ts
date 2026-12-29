@@ -48,7 +48,7 @@ describe('bin/nb never runs a program from the working directory (FR-PLUGIN-004,
   });
 
   test('it passes its arguments through unchanged', () => {
-    const r = nb(GOOD, ['list', "a b", '$x']);
+    const r = nb(GOOD, ['search', "a b", '$x']);
     expect(r.status).toBe(0);
     expect(r.stdout).not.toContain('PLANTED');
   });

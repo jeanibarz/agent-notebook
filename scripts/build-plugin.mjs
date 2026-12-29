@@ -76,11 +76,15 @@ export function validateEntryName(name) {
   if (name.includes('\\')) return 'it has a backslash';
   if (name.startsWith('/') || /^[A-Za-z]:/.test(name)) return 'it is an absolute path';
   if (name.includes(':')) return 'it has a colon';
+  if (/[<>"|?*]/.test(name)) return 'it has a character forbidden on Windows';
   if (/[\x00-\x1f\x7f]/.test(name)) return 'it has a control character';
   for (const seg of name.split('/')) {
     if (seg === '' || seg === '.' || seg === '..') return `it has a "${seg}" segment`;
-    // CON, PRN, AUX, NUL, COM1-9, LPT1-9, with any extension or trailing dots/spaces, in any letter case.
-    if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])[. ]*(\..*)?$/i.test(seg.replace(/[. ]+$/, ''))) return `"${seg}" is a reserved name on Windows`;
+    // CON, PRN, AUX, NUL, CONIN$, CONOUT$, COM1-9/COM¹-³, LPT1-9/LPT¹-³,
+    // with any extension or trailing dots/spaces, in any letter case.
+    if (/^(con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9\u00b9\u00b2\u00b3])[. ]*(\..*)?$/i.test(seg.replace(/[. ]+$/, ''))) {
+      return `"${seg}" is a reserved name on Windows`;
+    }
     if (/[. ]$/.test(seg)) return `"${seg}" ends with a dot or space`;
   }
   return null;
@@ -189,7 +193,7 @@ export function readZip(buf, maxUncompressed = MAX_UNCOMPRESSED) {
       throw new Error(`refusing non-regular zip entry ${name} (mode 0o${mode.toString(8)})`);
     }
     if (files.has(name)) throw new Error(`duplicate zip entry ${name}`);
-    const lower = cleanName.toLowerCase();
+    const lower = cleanName.normalize('NFC').toLowerCase().normalize('NFC');
     if (isDir) {
       if (explicitDirs.has(lower)) throw new Error(`duplicate zip entry ${name}`);
       if (filePaths.has(lower)) throw new Error(`zip entry ${name} collides with a file path`);

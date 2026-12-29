@@ -4066,6 +4066,7 @@ describe('nb describe (issue #70)', () => {
     const r = await run(['describe', 'patcher', '--reason', 'other']);
     expect(r.code).toBe(0);
     expect(r.err).toContain('no description set for shelf "patcher"'); // read path, nothing stored
+    expect(r.err).toContain('ignoring --reason in read mode');
   });
 
   // Issue #190: `describe <shelf> -` reads the description from stdin, the same
@@ -6364,11 +6365,42 @@ describe('CLI flag parsing, -- terminator, concurrent runNbCli context, and merg
     }
   });
 
-  test('helpRequest stops before termIdx so -- after a value flag shields --help', async () => {
-    const r = await run(['stats', '--since', '--', '--help']);
-    expect(r.code).toBe(0);
-    expect(r.out).not.toContain('usage:');
-    expect(r.err).toContain("unrecognized --since ''");
+  test('findTerminatorIndex skips accepted value-flag slots so literal -- does not split argv (issue #677)', async () => {
+    // `--` as `--since`'s value must not shield `--help`.
+    const help = await run(['stats', '--since', '--', '--help']);
+    expect(help.code).toBe(0);
+    expect(help.out).toContain('nb stats — usage:');
+
+    // A second `--` after `--since --` IS the real terminator and shields `--help`.
+    const shielded = await run(['stats', '--since', '--', '--', '--help']);
+    expect(shielded.code).toBe(0);
+    expect(shielded.out).not.toContain('usage:');
+    expect(shielded.err).toContain("unrecognized --since '--'");
+
+    // Seed enough recent `add` rows to trigger a loop anomaly so `--exit-code` exits 3.
+    const now = Date.now();
+    const rows = Array.from({ length: 20 }, (_, i) => `${new Date(now - i * 1000).toISOString()}\ts\tadd\tok\t1ms\ts1`);
+    writeFileSync(join(dir, '.nb-usage.log'), rows.join('\n') + '\n', 'utf-8');
+
+    const ctrl = await run(['stats', '--json', '--exit-code']);
+    expect(ctrl.code).toBe(3);
+
+    const r1 = await run(['stats', '--json', '--since', '--', '--exit-code']);
+    expect(r1.code).toBe(3);
+    expect(JSON.parse(r1.out)).toHaveProperty('anomalies');
+    expect(r1.err).toContain("unrecognized --since '--'");
+
+    const r2 = await run(['stats', '--since', '--', '--exit-code', '--json']);
+    expect(r2.code).toBe(3);
+    expect(JSON.parse(r2.out)).toHaveProperty('anomalies');
+    expect(r2.err).toContain("unrecognized --since '--'");
+
+    const rAdd = await run(['add', 's', 'hello', '--note', '--', '--json']);
+    expect(rAdd.code).toBe(0);
+    expect(JSON.parse(rAdd.out)).toMatchObject({ reason: 'added' });
+    expect(readFileSync(join(dir, 's.md'), 'utf-8')).toContain('hello');
+    const last = parseUsage(dir).at(-1)!;
+    expect(last.note).toBe('--');
   });
 
   test('handleMerge reports no notebook for a missing shelf', async () => {
@@ -6390,5 +6422,99 @@ describe('CLI flag parsing, -- terminator, concurrent runNbCli context, and merg
     const bad = await run(['show', '--session', '--json']);
     expect(bad.code).toBe(1);
     expect(JSON.parse(bad.out)).toMatchObject({ ok: false, error: { class: 'bad_args' } });
+  });
+
+  test('escapes closestShelf and argv controls, gates helpRequest on accepted value flags, trims stripJsonFlag, and tightens CLI edge cases (issue #682)', async () => {
+    // 1. nb stats <unknown> escapes ANSI/control chars from closestShelf disk filename.
+    writeFileSync(join(dir, 'api\x1b[31mdocs.md'), '+1\tsecret\n', 'utf-8');
+    const stNear = await run(['stats', 'api']);
+    expect(stNear.code).toBe(0);
+    expect(stNear.err).toContain('did you mean "api\\u001b[31mdocs"?');
+    expect(stNear.err).not.toContain('\x1b');
+
+    // 2. helpRequest ignores foreign VALUE_FLAGS so --help/-h still prints help.
+    for (const argv of [
+      ['show', '--limit', '--help'],
+      ['vote', 's', 'id', '+1', '--reason', '--help'],
+      ['place', '--session', '--help'],
+    ]) {
+      const h = await run(argv);
+      expect(h.code, argv.join(' ')).toBe(0);
+      expect(h.out, argv.join(' ')).toContain('usage:');
+    }
+
+    // 3. stripJsonFlag trims head[0] so literal --json in an accepted value-flag slot stays intact.
+    const trimmed = await run([' add', 's-trim', 'lesson', '--reason', '--json']);
+    expect(trimmed.code).toBe(0);
+    expect(readFileSync(join(dir, 's-trim.md'), 'utf-8')).toContain('lesson');
+    expect(parseUsage(dir).at(-1)).toMatchObject({ command: 'add', reason: 'other', note: '--json' });
+
+    // 4a. handleStats keeps post-`--` operands starting with `--`.
+    const statsLit = await run(['stats', '--json', '--', '--nonexistent']);
+    expect(statsLit.code).toBe(0);
+    expect(JSON.parse(statsLit.out).totalCalls).toBe(0);
+
+    // 4c. move --json and describe --json stay quiet on stderr (no `note: created new shelf`).
+    await run(['add', 'mv-src', 'move me']);
+    const mv = await run(['move', '--json', 'mv-src', 'mv-fresh', 'move me']);
+    expect(mv.code).toBe(0);
+    expect(mv.err).toBe('');
+    const ds = await run(['describe', '--json', 'ds-fresh', 'desc text']);
+    expect(ds.code).toBe(0);
+    expect(ds.err).toBe('');
+
+    // 4d. User argv ANSI/control chars are escaped in error/warning prose.
+    const badCmd = await run(['foo\x1b[31mbar']);
+    expect(badCmd.code).toBe(2);
+    expect(badCmd.err).toContain('unknown command "foo\\u001b[31mbar"');
+    expect(badCmd.err).not.toContain('\x1b');
+    const badOpt = await run(['show', '--bad\x1b[31mopt']);
+    expect(badOpt.code).toBe(1);
+    expect(badOpt.err).toContain('\\u001b[31m');
+    expect(badOpt.err).not.toContain('\x1b');
+    const badShell = await run(['completion', 'fish\x1b[31m']);
+    expect(badShell.code).toBe(1);
+    expect(badShell.err).toContain('fish\\u001b[31m');
+    expect(badShell.err).not.toContain('\x1b');
+    const badPlace = await run(['place', 'bad\x1b[31mact']);
+    expect(badPlace.code).toBe(1);
+    expect(badPlace.err).toContain('bad\\u001b[31mact');
+    expect(badPlace.err).not.toContain('\x1b');
+    const badSince = await run(['stats', '--since', 'bad\x1b[31mval', '--json']);
+    expect(badSince.code).toBe(0);
+    expect(badSince.err).toContain("unrecognized --since 'bad\\u001b[31mval'");
+    expect(badSince.err).not.toContain('\x1b');
+
+    // 4e. readBoundedStream uses the description label for `nb describe <shelf> -`.
+    const huge = Buffer.alloc(5000, 'a');
+    async function* chunks() { yield huge; }
+    await expect(readBoundedStream(chunks(), 4096, 'a one-line description')).rejects.toThrow(
+      /4096-byte limit for a one-line description/,
+    );
+    const descOver = spawnSync(process.execPath, [join(REPO_ROOT, 'dist', 'cli.js'), 'describe', 'alpha', '-', '--json'], {
+      input: 'a'.repeat(5000),
+      env: { ...process.env, NB_DIR: dir },
+      encoding: 'utf-8',
+    });
+    expect(descOver.status).toBe(1);
+    expect(JSON.parse(descOver.stdout).error.message).toContain('for a one-line description');
+
+    // 4f. handleShow multi-shelf meta.outcome is `no-shelf` only when every shelf is missing.
+    await run(['add', 'alpha', 'present lesson']);
+    await run(['show', 'missing-a', 'alpha']);
+    expect(parseUsage(dir).at(-1)!.outcome).toBe('');
+    await run(['show', 'missing-a', 'missing-b']);
+    expect(parseUsage(dir).at(-1)!.outcome).toBe('no-shelf');
+
+    // 4g. Extra positional args on list and duplicate --usage / extra args on path are refused.
+    const extraList = await run(['list', 'a', 'EXTRA']);
+    expect(extraList.code).toBe(1);
+    expect(extraList.err).toContain('unexpected extra argument "EXTRA" for `nb list`');
+    const dupUsage = await run(['path', '--usage', '--usage']);
+    expect(dupUsage.code).toBe(1);
+    expect(dupUsage.err).toContain('--usage given more than once');
+    const extraPath = await run(['path', 'a', 'b']);
+    expect(extraPath.code).toBe(1);
+    expect(extraPath.err).toContain('unexpected extra argument "b" for `nb path`');
   });
 });

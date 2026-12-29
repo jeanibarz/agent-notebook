@@ -553,7 +553,7 @@ describe('nb-git-wrapper commit safety guards', () => {
     expect(body).not.toMatch(/[\v\f\u2028\u2029]/);
   });
 
-  test('cliPositionals preserves --json inside --note/--reason value slots and scans left-to-right (issue #678)', () => {
+  test('cliPositionals preserves --json inside --note/--reason value slots and scans left-to-right (issue #678)', async () => {
     writeFileSync(join(nbDir, 'wrong.md'), '+1\tunrelated\n');
     let before = commitCount(nbDir);
     const rAdd = runWrapper(['add', '--note', '--json', 'alpha', 'wrong']);
@@ -584,6 +584,33 @@ describe('nb-git-wrapper commit safety guards', () => {
     const cliPositionals = new Function(`${source.slice(start, end)}\nreturn cliPositionals;`)() as (argv: string[]) => string[];
     expect(cliPositionals(['add', '--note', '--reason', 'beta', 'ltr lesson'])).toEqual(['add', 'beta', 'ltr lesson']);
     expect(cliPositionals(['add', '--note', '--json', 'alpha', 'wrong'])).toEqual(['add', 'alpha', 'wrong']);
+    expect(cliPositionals(['add', '--note', '--', 'beta', 'ltr lesson'])).toEqual(['add', 'beta', 'ltr lesson']);
+
+    // Verify isHelpRequest matches cli-args.ts helpRequest on literal -- inside value-flag slots (issue #677).
+    const helpStart = source.indexOf('/** True when argv asks for help');
+    const helpEnd = source.indexOf('/** True when `dir` holds unmerged');
+    expect(helpStart).toBeGreaterThan(0);
+    expect(helpEnd).toBeGreaterThan(helpStart);
+    const isHelpRequest = new Function(`${source.slice(start, end)}\n${source.slice(helpStart, helpEnd)}\nreturn isHelpRequest;`)() as (argv: string[]) => boolean;
+    expect(isHelpRequest(['add', 's', 't', '--note', '--', '--help'])).toBe(true);
+    expect(isHelpRequest(['add', 's', 't', '--note', '--', '--', '--help'])).toBe(false);
+    expect(isHelpRequest(['add', 's', 't', '--limit', '--help'])).toBe(true);
+
+    // Drift guard: COMMAND_VALUE_FLAGS matches KNOWN_FLAGS ∩ VALUE_FLAGS in src/cli-args.ts.
+    const cliArgsSrc = readFileSync(join(root, 'src', 'cli-args.ts'), 'utf-8');
+    const vfMatch = cliArgsSrc.match(/const VALUE_FLAGS = new Set\(\[([^\]]+)\]\);/);
+    expect(vfMatch).not.toBeNull();
+    const coreValueFlags = new Set([...vfMatch![1]!.matchAll(/'([^']+)'/g)].map((m) => m[1]!));
+    const { KNOWN_FLAGS } = await import('./cli-args.js');
+    const expected: Record<string, string[]> = {};
+    for (const [cmd, flags] of Object.entries(KNOWN_FLAGS)) {
+      const vf = flags.filter((f) => coreValueFlags.has(f)).sort();
+      if (vf.length > 0) expected[cmd] = vf;
+    }
+    const wrapperMap = new Function(`${source.slice(start, end)}\nreturn COMMAND_VALUE_FLAGS;`)() as Record<string, Set<string>>;
+    const actual: Record<string, string[]> = {};
+    for (const [cmd, s] of Object.entries(wrapperMap)) actual[cmd] = [...s].sort();
+    expect(actual).toEqual(expected);
 
     // `--json` in flag position before the shelf is still stripped, and `--json` after `--` stays literal.
     before = commitCount(nbDir);

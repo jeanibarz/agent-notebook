@@ -1,5 +1,5 @@
 import { KNOWN_COMMANDS } from './commands.js';
-import { NbError } from './notebook.js';
+import { escapeDiskName, NbError } from './notebook.js';
 import { closestMatch } from './suggest.js';
 
 /**
@@ -141,7 +141,7 @@ export function assertKnownFlags(cmd: string, head: string[]): void {
     }
     const near = closestCommand(tok, [...accepted]);
     const hint = near ? ` Did you mean \`${near}\`?` : '';
-    throw new NbError('bad_args', `unknown option "${tok}" for \`nb ${cmd}\`.${hint}`);
+    throw new NbError('bad_args', `unknown option "${escapeDiskName(tok)}" for \`nb ${cmd}\`.${hint}`);
   }
 }
 
@@ -166,6 +166,9 @@ const MAX_ARGS: Record<string, number> = {
 /** `search <query> [prefix]`: command word + query + optional prefix. */
 export const SEARCH_MAX_ARGS = 3;
 
+/** `list [prefix]` (and aliases `ls`/`shelves`/`roles`): command word + optional prefix. */
+export const LIST_MAX_ARGS = 2;
+
 export function assertOperandCount(
   cmd: string,
   args: string[],
@@ -175,7 +178,7 @@ export function assertOperandCount(
   if (max === undefined || args.length <= max) return;
   throw new NbError(
     'bad_args',
-    `unexpected extra argument "${args[max]}" for \`nb ${cmd}\` — quote multi-word text as one argument`,
+    `unexpected extra argument "${escapeDiskName(args[max]!)}" for \`nb ${cmd}\` — quote multi-word text as one argument`,
   );
 }
 
@@ -185,7 +188,7 @@ export function assertOperandCount(
  * value slot (e.g. `--reason --json`, `--session --json`).
  */
 export function stripJsonFlag(head: string[]): { json: boolean; args: string[] } {
-  const cmd = head[0] ?? '';
+  const cmd = (head[0] ?? '').trim();
   const known = Object.hasOwn(KNOWN_FLAGS, cmd) ? KNOWN_FLAGS[cmd] : undefined;
   const accepted = known ? new Set<string>(known) : undefined;
   let json = false;
@@ -205,6 +208,26 @@ export function stripJsonFlag(head: string[]): { json: boolean; args: string[] }
 }
 
 /**
+ * Find the index of the first `--` end-of-options terminator (a `--` with at
+ * least one token after it), scanning left-to-right and skipping the value slot
+ * of any flag accepted by `cmd` that takes a value (`KNOWN_FLAGS[cmd] ∩ VALUE_FLAGS`).
+ * A literal `--` passed as a value (e.g. `nb stats --json --since -- --exit-code`,
+ * `nb add s lesson --note -- --json`) is consumed as that flag's value rather
+ * than splitting `argv` (issue #677). Returns `-1` when no terminator exists.
+ */
+export function findTerminatorIndex(argv: string[]): number {
+  const cmd = (argv[0] ?? '').trim();
+  const known = Object.hasOwn(KNOWN_FLAGS, cmd) ? KNOWN_FLAGS[cmd] : undefined;
+  const accepted = known ? new Set<string>(known) : undefined;
+  for (let i = 1; i < argv.length - 1; i++) {
+    const tok = argv[i]!;
+    if (tok === '--') return i;
+    if (accepted?.has(tok) && VALUE_FLAGS.has(tok)) i++;
+  }
+  return -1;
+}
+
+/**
  * Which command's help a call asks for, or undefined when it is not a help
  * request (issue #370). `nb help <command>` and a `--help`/`-h` token after the
  * command word (before a `--` terminator, and never as a value-flag's value)
@@ -215,13 +238,14 @@ export function helpRequest(argv: string[]): string | null | undefined {
   const known = (KNOWN_COMMANDS as readonly string[]);
   if (cmd === 'help') return known.includes((argv[1] ?? '').trim()) ? argv[1]!.trim() : null;
   if (!known.includes(cmd) || cmd === 'version') return undefined;
-  // Match `cli.ts`'s `termIdx` rule so `--` inside a value-flag slot does not
-  // let tokens after `--` trigger help.
-  const termIdx = argv.findIndex((a, i) => a === '--' && i < argv.length - 1);
+  // Share `findTerminatorIndex` with `cli.ts` so `--` inside an accepted
+  // value-flag slot neither truncates option parsing nor hides `--help`.
+  const accepted = Object.hasOwn(KNOWN_FLAGS, cmd) ? new Set<string>(KNOWN_FLAGS[cmd]) : undefined;
+  const termIdx = findTerminatorIndex(argv);
   const limit = termIdx === -1 ? argv.length : termIdx;
   for (let i = 1; i < limit; i++) {
     const tok = argv[i]!;
-    if (VALUE_FLAGS.has(tok)) { i++; continue; }
+    if (accepted?.has(tok) && VALUE_FLAGS.has(tok)) { i++; continue; }
     if (tok === '--help' || tok === '-h') return cmd;
   }
   return undefined;
@@ -309,7 +333,7 @@ export function parseNonNegIntFlag(
   }
   warnDefaultedFlag(
     opts.json,
-    `nb ${opts.cmd}: unrecognized ${opts.flag} '${raw}' (use a non-negative integer); ${opts.verb} ${opts.defaultVal}\n`,
+    `nb ${opts.cmd}: unrecognized ${opts.flag} '${escapeDiskName(raw)}' (use a non-negative integer); ${opts.verb} ${opts.defaultVal}\n`,
     { command: opts.cmd, flag: opts.flag, value: raw, usedDefault: opts.defaultVal },
   );
   return { value: opts.defaultVal, explicit: false };
@@ -342,7 +366,7 @@ export function parseBriefArgs(
   rest = rest.filter((a) => a !== '--welcome');
   const extraOperand = rest.slice(1).concat(operands)[0];
   if (extraOperand !== undefined) {
-    throw new NbError('bad_args', `unexpected extra argument "${extraOperand}" for \`nb brief\``);
+    throw new NbError('bad_args', `unexpected extra argument "${escapeDiskName(extraOperand)}" for \`nb brief\``);
   }
   return {
     maxRaw: values['--max-chars'],

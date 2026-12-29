@@ -16,6 +16,7 @@ import {
   addEntry,
   DESC_KEY,
   entryId,
+  escapeDiskName,
   getDescription,
   getMetaValue,
   listShelves,
@@ -50,7 +51,7 @@ export interface EntryCall {
   reasonArg: string | undefined;
   noteArg: string | undefined;
   meta: UsageMeta;
-  readStdinLine: () => Promise<string>;
+  readStdinLine: (label?: string) => Promise<string>;
   setShelf: (shelf: string) => void;
 }
 
@@ -72,9 +73,9 @@ function requireExistingShelf(dir: string, shelf: string): void {
   if (notebookExists(dir, shelf)) return;
   const near = closestShelf(shelf, listShelves(dir));
   const hint = near
-    ? ` — did you mean "${near}"? (run \`nb list\` to see existing shelves)`
+    ? ` — did you mean "${escapeDiskName(near)}"? (run \`nb list\` to see existing shelves)`
     : ' — run `nb list` to see existing shelves';
-  throw new NbError('no_match', `no notebook for shelf "${shelf}"${hint}`);
+  throw new NbError('no_match', `no notebook for shelf "${escapeDiskName(shelf)}"${hint}`);
 }
 
 /**
@@ -175,7 +176,7 @@ export function handleShow(call: EntryCall): CommandOutcome {
   // Record a show of a shelf with no notebook file as `no-shelf` (issue #480),
   // so `nb stats` does not read it as a browse — even after a later `add` in
   // the same session creates the file. Exit stays 0 (see below).
-  if (!notebookExists(dir, shelf)) meta.outcome = 'no-shelf';
+  if (shelves.every((s) => !notebookExists(dir, s))) meta.outcome = 'no-shelf';
   if (json) {
     // One shelf → a lone ShowResult object ({ shelf, description, entries })
     // so an agent reads each entry's id/score/text/key without regex-parsing
@@ -218,7 +219,7 @@ export function handleShow(call: EntryCall): CommandOutcome {
       // a shelf whose file exists but holds no lessons. Not found is not an
       // error, so exit stays 0 (like `describe`'s read path).
       if (!notebookExists(dir, s)) {
-        process.stderr.write(`no notebook for shelf "${s}" — run \`nb list\` to see existing shelves\n`);
+        process.stderr.write(`no notebook for shelf "${escapeDiskName(s)}" — run \`nb list\` to see existing shelves\n`);
       } else {
         process.stdout.write(renderEntries(s, entries) + '\n');
         // Copy-paste vote hint (issue #223): the usage audit found ~1 in 5
@@ -270,7 +271,7 @@ export function handleStale(call: EntryCall): CommandOutcome {
   } else if (!result.exists) {
     // A never-created shelf must not read as a real empty notebook (DP-5,
     // issue #166) — mirror `show`'s stderr message; not found is exit 0.
-    process.stderr.write(`no notebook for shelf "${shelf}" — run \`nb list\` to see existing shelves\n`);
+    process.stderr.write(`no notebook for shelf "${escapeDiskName(shelf)}" — run \`nb list\` to see existing shelves\n`);
   } else if (result.total === 0) {
     process.stdout.write(`(notebook for shelf "${shelf}" has no lessons to cull)\n`);
   } else {
@@ -524,7 +525,7 @@ export async function handleMove(call: EntryCall): Promise<CommandOutcome> {
       `moved [${fmt(r.score)}] ${r.text} — "${from}" now ${plural(r.fromSize, 'line')}, "${to}" now ${plural(r.toSize, 'line')}${formatCapSideEffects(r, to)}\n`,
     );
   }
-  if (r.created) writeCreatedNote(to, r.similarShelves ?? [], r.id, true);
+  if (!json && r.created) writeCreatedNote(to, r.similarShelves ?? [], r.id, true);
 }
 
 export async function handleDescribe(call: EntryCall): Promise<CommandOutcome> {
@@ -546,7 +547,7 @@ export async function handleDescribe(call: EntryCall): Promise<CommandOutcome> {
     // `-` is distinct from the present-but-empty operand `""`, which still
     // clears — so we only reach stdin when the operand is literally `-`.
     let text = args[2]!;
-    if (text === '-') text = await readStdinLine();
+    if (text === '-') text = await readStdinLine('a one-line description');
     const r = await setDescription(dir, shelf, text);
     meta.outcome = r.desc === null ? 'desc-cleared' : 'described';
     // `--reason`/`--note` are stripped above (so they can't be mistaken
@@ -557,12 +558,16 @@ export async function handleDescribe(call: EntryCall): Promise<CommandOutcome> {
     if (json) process.stdout.write(JSON.stringify(r) + '\n');
     else if (r.desc === null) process.stdout.write(`description cleared for shelf "${shelf}"\n`);
     else process.stdout.write(`description set for shelf "${shelf}": ${r.desc}\n`);
-    if (r.created) writeCreatedNote(shelf, r.similarShelves ?? []);
+    if (!json && r.created) writeCreatedNote(shelf, r.similarShelves ?? []);
   } else {
+    if (reasonArg !== undefined || noteArg !== undefined) {
+      const ignored = [reasonArg !== undefined ? '--reason' : '', noteArg !== undefined ? '--note' : ''].filter(Boolean).join('/');
+      process.stderr.write(`nb describe: ignoring ${ignored} in read mode (pass a description to set it)\n`);
+    }
     const descRaw = getDescription(dir, shelf);
     const desc = descRaw === null ? null : stripLineControls(descRaw).trim();
     if (json) process.stdout.write(JSON.stringify({ role: shelf, shelf, desc, set: false }) + '\n');
     else if (desc) process.stdout.write(desc + '\n');
-    else process.stderr.write(`no description set for shelf "${shelf}" — set one with \`nb describe ${shelf} "<text>"\`\n`);
+    else process.stderr.write(`no description set for shelf "${escapeDiskName(shelf)}" — set one with \`nb describe ${escapeDiskName(shelf)} "<text>"\`\n`);
   }
 }

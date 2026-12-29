@@ -1143,6 +1143,12 @@ function ownLock(dir: string, lock: string, token: string): Held | null {
     if (code === 'ELOOP' || code === 'EISDIR') {
       const i = held.indexOf(entry);
       if (i >= 0) held.splice(i, 1);
+      // Intentionally leave `.nb.lock` untouched (issue #698): ELOOP/EISDIR on
+      // `ownerPath` means an unexpected symlink or directory sits there (or
+      // `.nb.lock` itself was replaced). Retaining it avoids deleting a foreign
+      // directory or planted entry and avoids an extra lstatSync on every lock
+      // acquire; stale-lock recovery handles a transient real dir once
+      // `NB_STALE_LOCK_MS` elapses while refusing symlinks.
       throw werr;
     }
     entry.token = null; // cannot prove ownership; release falls back to unconditional

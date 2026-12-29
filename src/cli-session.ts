@@ -13,7 +13,7 @@ import { confirmFirstStart, prepareSessionStart, readLayout, seenExists, writeLa
 import { BRIEF_MAX_CHARS_DEFAULT, brief, cleanSessionId, existingAbsoluteDir, placeLine, retro, setupNoteFits, setupNoteText } from './loop.js';
 import { acquireLock, escapeDiskName, NbError, releaseLock, stripControlChars } from './notebook.js';
 import { isWindowsDeviceName, placeRefusal, projectsDirOf, resolvePlace, scanProjects, type Place } from './place.js';
-import { allShelves, isGitRepo, placeOwn, placeShared, sharedName, unfinishedMoves, type PlaceMove } from './place-ops.js';
+import { allShelves, isGitRepo, isNbOwnFile, placeOwn, placeShared, sharedName, unfinishedMoves, type PlaceMove } from './place-ops.js';
 import { describeProject, projectRecordKey, resolveProject, type ProjectState } from './project.js';
 import { plural } from './render.js';
 import type { UsageMeta } from './usage.js';
@@ -244,7 +244,7 @@ export async function applyLayoutAtStart(env: NodeJS.ProcessEnv, memo: HookMemo 
  * Returns the usage-log `outcome` string; `handlePlace` assigns it to `meta.outcome`.
  */
 export async function placeDefault(p: Place, value: string | undefined, extra: string | undefined, json: boolean): Promise<string> {
-  if (extra !== undefined) throw new NbError('bad_args', `unexpected extra argument "${extra}" for \`nb place default\``);
+  if (extra !== undefined) throw new NbError('bad_args', `unexpected extra argument "${escapeDiskName(extra)}" for \`nb place default\``);
   const nbDirSet = p.kind === 'env';
   if (value === undefined) {
     const r = readLayout(p.projectsDir);
@@ -252,7 +252,7 @@ export async function placeDefault(p: Place, value: string | undefined, extra: s
     return 'default';
   }
   if (!(LAYOUT_VALUES as readonly string[]).includes(value)) {
-    throw new NbError('bad_args', `unknown choice "${value}" for \`nb place default\` (use shared, own or ask)`);
+    throw new NbError('bad_args', `unknown choice "${escapeDiskName(value)}" for \`nb place default\` (use shared, own or ask)`);
   }
   const choice = value as Layout;
   try {
@@ -524,10 +524,10 @@ export async function handlePlace(call: SessionCall): Promise<CommandOutcome> {
     return;
   }
   if (action !== undefined && action !== 'own' && action !== 'shared') {
-    throw new NbError('bad_args', `unknown action "${action}" for \`nb place\` (use \`nb place\`, \`nb place own\`, \`nb place shared\` or \`nb place default\`)`);
+    throw new NbError('bad_args', `unknown action "${escapeDiskName(action)}" for \`nb place\` (use \`nb place\`, \`nb place own\`, \`nb place shared\` or \`nb place default\`)`);
   }
   const extraOperand = args.slice(2)[0];
-  if (extraOperand !== undefined) throw new NbError('bad_args', `unexpected extra argument "${extraOperand}" for \`nb place\``);
+  if (extraOperand !== undefined) throw new NbError('bad_args', `unexpected extra argument "${escapeDiskName(extraOperand)}" for \`nb place\``);
   const p = place!;
   if (action === undefined) {
     const layout = layoutOf(p);
@@ -614,10 +614,48 @@ export async function handlePlace(call: SessionCall): Promise<CommandOutcome> {
     }
     if (!done) {
       if (json) return { code: 1, ok: false };
-      const where = escapeDiskName(r.left ?? own);
+      const rawWhere = r.left ?? own;
+      const where = escapeDiskName(rawWhere);
       // A name already taken in the shared notebook needs the user: say how to free it.
       const taken = r.kept.filter((k) => k.why === 'a shelf of that name is already there').map((k) => sharedName(k.shelf, st!.name));
-      const free = taken.length === 0 ? '' : ` First free ${taken.join(', ')} in the shared notebook: move its lessons to another shelf (\`nb move ${taken[0]} <other shelf> <id>\`, one lesson at a time) or remove the file.`;
+      const free = taken.length === 0 ? '' : ` First free ${taken.map(escapeDiskName).join(', ')} in the shared notebook: move its lessons to another shelf (\`nb move ${escapeDiskName(taken[0])} <other shelf> <id>\`, one lesson at a time) or remove the file.`;
+      // Detect entries that rerunning `nb place shared` can never move: valid shelves
+      // whose `@<project>` name is invalid/over 128 chars, or non-nb leftovers (such
+      // as a reserved `README.md`) left inside the hidden `.old-*` folder (issue #692).
+      const unresumableKept = r.kept.filter(
+        (k) =>
+          k.why.startsWith('would be too long in the shared notebook') ||
+          k.why === 'would not be a valid shelf name in the shared notebook',
+      );
+      let leftoverEntries: string[] = [];
+      if (r.left !== undefined) {
+        try {
+          leftoverEntries = readdirSync(rawWhere)
+            .filter((n) => n !== '.nb.lock' && !isNbOwnFile(n) && !r.kept.some((k) => `${k.shelf}.md` === n))
+            .sort();
+        } catch {
+          // vanished or unreadable: fall back to the message below
+        }
+      }
+      if (unresumableKept.length > 0 || leftoverEntries.length > 0) {
+        const fixes: string[] = [];
+        if (unresumableKept.length > 0) {
+          const names = unresumableKept.map((k) => `${escapeDiskName(k.shelf)}.md`).join(', ');
+          fixes.push(`move or rename ${names} out of the hidden folder ${where} into ${escapeDiskName(p.shared)} with a shorter valid name (max 128 chars before .md)`);
+        }
+        if (leftoverEntries.length > 0) {
+          const names = leftoverEntries.map(escapeDiskName).join(', ');
+          const hasReadme = leftoverEntries.some((n) => n.toLowerCase() === 'readme.md');
+          const what = hasReadme ? `reserved/non-shelf entry ${names}` : `file(s) ${names}`;
+          fixes.push(`move or remove ${what} from the hidden folder ${where}`);
+        }
+        const afterFix = r.kept.length > unresumableKept.length
+          ? ' Then run `nb place shared` again to finish.'
+          : ' Once cleared, run `nb place shared` again (or remove the empty hidden folder).';
+        throw new Error(
+          `cannot finish automatically because ${where} contains entries that \`nb place shared\` cannot move; nothing is lost. Do not delete the whole folder. ${fixes.join('; ')}.${free}${afterFix}`,
+        );
+      }
       throw new Error(
         r.kept.length > 0
           ? `${r.kept.length} shelf(s) could not be moved (listed above) and stay in ${where}; nothing is lost. Do not delete that folder; run \`nb place shared\` again to finish.${free}`
@@ -680,7 +718,7 @@ export function handleRetro(call: SessionCall): CommandOutcome {
   // No positional operand: anything left besides the command word was
   // unexpected (a stray word, or an operand after a `--` terminator).
   const extraOperand = rest.slice(1).concat(operands)[0];
-  if (extraOperand !== undefined) throw new NbError('bad_args', `unexpected extra argument "${extraOperand}" for \`nb retro\``);
+  if (extraOperand !== undefined) throw new NbError('bad_args', `unexpected extra argument "${escapeDiskName(extraOperand)}" for \`nb retro\``);
   if (sessionRaw === undefined) throw new NbError('bad_args', 'missing --session <id> (the harness session id; pass --session "" when there is none)');
   // The marker lives in the shared notebook whatever the place (issue #548), so a
   // session that changes project, or a project that gets its own notebook, is

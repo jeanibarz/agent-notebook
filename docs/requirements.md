@@ -229,8 +229,8 @@ whitespace to one space, and trim — and SHALL NOT truncate. The stripped class
 C0 controls other than the whitespace ones it normalises (tab, LF, VT `U+000B`, FF `U+000C`, CR) (so ESC `U+001B`,
 NUL `U+0000` and BEL `U+0007`); DEL (`U+007F`); C1 controls (`U+0080–U+009F`); bidi
 embedding/override/isolate marks (`U+202A–U+202E`, `U+2066–U+2069`); and invisible
-zero-width characters (`U+200B`, `U+2060`, `U+FEFF`); the soft hyphen (`U+00AD`); and the Unicode Tag block (`U+E0000–U+E007F`). It SHALL KEEP `U+200D` (ZWJ) and
-the variation selectors so emoji ZWJ sequences survive. Because stored data may
+zero-width characters (`U+200B`, `U+2060`, `U+FEFF`); the soft hyphen (`U+00AD`); and the Unicode Tag block (`U+E0000–U+E007F`). It SHALL KEEP `U+200D` (ZWJ), the plain direction marks (`U+061C`, `U+200E`, `U+200F`, per [FR-MSG-002](#fr-msg-002)), and
+the variation selectors so scripts and emoji ZWJ sequences survive. Because stored data may
 predate this rule, the render paths (`render`, `list`, `search`, `show --json`, and
 the `show`/`describe`/`list`/`search` text output) SHALL also strip these classes, so
 a line written before the rule cannot emit a raw escape either.
@@ -782,8 +782,12 @@ meaning. A *bare trailing* `--` (no token follows) SHALL NOT act as a terminator
 `vote`'s `--` downvote alias and a literal `--` operand are preserved. The per-command
 read-flags `--any`/`--limit` (`search`, `list`, `stale`) SHALL likewise be recognized
 only before the `--`, so a flag-shaped query/prefix after it is a literal operand.
-`stats` keeps its own `argv` parse ([FR-CLI-003](#fr-cli-003)) and is unaffected: its
-sole operand is a shelf name, which cannot be flag-shaped.
+Scanning for `--` SHALL skip the value slot of any accepted value-taking flag
+(`KNOWN_FLAGS[cmd] ∩ VALUE_FLAGS`), so a literal `--` passed as a flag value (e.g.
+`nb stats --json --since -- --exit-code` or `nb add s hello --note -- --json`) is
+consumed as that flag's value rather than splitting `argv` (issue #677).
+`stats` likewise honors `--` (post-`--` operands starting with `--` are treated
+literally, issue #682).
 *Proven by:* `cli.test.ts` → `describe('nb `--` end-of-options terminator (issue #277)')`.
 
 <a id="fr-cli-008"></a>
@@ -825,7 +829,15 @@ so `nb stats --exitcode || alert` (the #129 cron health-gate) silently stopped f
 [DP-5](#dp-5) "never silently mislead" violation defeated by one missing hyphen. Exempt, so
 [FR-CLI-007](#fr-cli-007) is preserved: every operand *after* a `--` terminator and a bare
 trailing `--` are literal operands, never checked as flags; a value-taking flag's value
-token (`--note --json`) is consumed, never re-examined. An unknown *command* is unaffected —
+token (`--note --json`) is consumed, never re-examined (including when the command word
+has leading/trailing whitespace in `stripJsonFlag`, and `helpRequest` skips a following
+token only for flags accepted by that command, issue #682). Error and warning prose
+escapes raw control/ANSI characters from user argv and disk filenames via
+`escapeDiskName`; `move --json` and `describe --json` suppress stderr creation notes;
+`nb describe` read mode warns on stderr when given `--reason`/`--note` (exit `0`);
+`nb show` logs `no-shelf` only when every requested shelf is missing; `readBoundedStream`
+names `a one-line description` for `nb describe <shelf> -`; and `nb list` / `nb path`
+reject extra positional arguments and duplicate `--usage` (issue #682). An unknown *command* is unaffected —
 it keeps the exit-`2` [FR-CLI-002](#fr-cli-002) path, never downgraded to this exit-`1` one.
 *Proven by:* `cli.test.ts` → `describe('nb unknown-flag rejection (issue #267)')`.
 
@@ -1013,6 +1025,11 @@ names the underlying code, rather than busy-waiting the whole acquire budget and
 then reporting a misleading 'locked' when no other process exists (issue #263).
 (The usage log is appended outside this lock — see [FR-USAGE-001](#fr-usage-001). Its rotation takes it only
 try-once, never waiting, and steals only a stale lock that is a real folder ([FR-USAGE-005](#fr-usage-005)).)
+When `mkdir(.nb.lock)` succeeds and writing `.nb.lock/owner` fails with `ELOOP` or
+`EISDIR` (a symlink or directory at `owner`), `ownLock` SHALL fail fast without
+returning a handle and intentionally retain `.nb.lock` untouched so it never removes a
+foreign directory or planted entry (issues #674, #698); `releaseOwned` and
+`removeLockDir` likewise guard against symlinked `.nb.lock` (issue #675).
 Every mutation SHALL hold one lock, except `nb place own` and `nb place shared`
 ([FR-PLACE-003](#fr-place-003)), which SHALL hold two and always take the shared notebook's
 first, then the project folder's; they SHALL wait for the second at most half the stale
@@ -1216,9 +1233,11 @@ a concurrent call (issue #576).
 - **Two generations.** Appends SHALL take no lock. When the live file would reach `usageRing` rows or
   `usageByteBudget()` bytes, the call SHALL take `.nb.lock` try-once (no wait), count the live file again, check
   it still holds the lock, and rename the live file to `.nb-usage.log.1` (dropping the older generation), then
-  append its row to a new live file. A busy lock or a failed rename SHALL be retried `usageRingSlack()` rows
-  later (by size, recorded in an optional third sidecar column). Readers SHALL read the live file first, then
-  `.1` unless it is the same file, and keep the newest `usageRing` rows. The disk therefore holds up to two
+  append its row to a new live file (a concurrent writer that already opened the pre-rotation file appends to `.1`,
+  which `parseUsage` still reads alongside the live file; issue #693). A busy lock or a failed rename SHALL be retried `usageRingSlack()` rows
+  later (by size, recorded in an optional third sidecar column, with the per-row step capped at 256 bytes so one
+  large multibyte row cannot stall rotation; issue #684). Readers SHALL read the live file first, then
+  `.1` only when the live tail read was not truncated and `.1` is not the same file (preventing a middle gap; issue #684), and keep the newest `usageRing` rows. The disk therefore holds up to two
   generations (about 2 × `usageRing` rows); removing `.nb-usage.log*` purges the log.
 - **When a row is not written.** When the live file is refused, or is still at least `usageTooLargeBytes()`
   (twice the budget) after a rotation was tried, the row SHALL not be written and the CLI SHALL print one line
@@ -2263,7 +2282,7 @@ SHALL be touched only when they are real folders of the user, never through a li
 it SHALL refuse (nothing changed), deciding it once both locks are held and before anything moves,
 when a shelf name is already in the shared notebook as a different file (compared ignoring letter case; the same file, left by a run
 that stopped between link and unlink, counts as moved), when two shelves of the folder would arrive
-under one name (letter case ignored), when a valid shelf's `@<project>` destination fails `isValidShelfName` (e.g. over 128 chars), or the folder holds anything else (`.git`, `.nb.json`, a subfolder). `placeOwn`/`linkAll` SHALL likewise refuse destination names differing only by letter case from a different file already there. If `nb place shared` finishes an earlier unfinished `.old-*` move and then stops on a blocker in the project folder, its error message SHALL report what was moved/removed instead of saying `"Nothing changed."` (issue #659). Run where no own notebook is in use, or once the folder is already gone
+under one name (letter case ignored), when a valid shelf's `@<project>` destination fails `isValidShelfName` (e.g. over 128 chars), or the folder holds anything else (`.git`, `.nb.json`, a subfolder, or reserved `README.md`, case-insensitively; issue #685). `placeOwn`/`linkAll` SHALL likewise refuse destination names differing only by letter case from a different file already there. If `nb place shared` finishes an earlier unfinished `.old-*` move and then stops on a blocker in the project folder, its error message SHALL report what was moved/removed instead of saying `"Nothing changed."` (issue #659). When `nb place shared` finishes with `done=false`, `--json` SHALL emit one JSON object and exit `1` without throwing a second error object (issue #676), and human mode SHALL give actionable move/rename recovery instructions whenever `.old-*` holds unresumable entries (>128-char/invalid `@<project>` names or non-`nb` leftovers such as reserved `README.md`) instead of advising repeated reruns (issue #692). Run where no own notebook is in use, or once the folder is already gone
 when the locks are held, it SHALL say so and exit `0`. Both commands SHALL check, before they unlink
 anything, that their locks still carry their owner token; if a stalled run's lock was taken over, every
 source stays where it is, reported, and a re-run finishes the move. `default` SHALL be refused as a project name for `nb place own`
