@@ -153,3 +153,89 @@ describe('window upper bounds and large-series safety (issue #648)', () => {
     expect(r.stdout).toContain('window 7d');
   });
 });
+
+describe('stats zero window, NaN timestamps, lastUsed, vote-reversal, and failed-search (issue #658)', () => {
+  const DAY = 86_400_000;
+
+  test('isValidWindow rejects zero windows and parseWindowMs/stats() fall back to 7d with finite rates', () => {
+    for (const zero of ['0d', '0h', '0m', '00d']) {
+      expect(isValidWindow(zero), zero).toBe(false);
+      expect(parseWindowMs(zero), zero).toBe(7 * DAY);
+    }
+    writeFileSync(join(dir, 'notes.md'), '- [+1] one durable lesson\n', 'utf-8');
+    const env: NodeJS.ProcessEnv = {};
+    for (const [k, v] of Object.entries(process.env)) if (!k.startsWith('NB_')) env[k] = v;
+    env.NB_DIR = dir;
+    const r = spawnSync(process.execPath, [cli, 'stats', '--since', '0h', '--json'], { env, encoding: 'utf-8' });
+    expect(r.status).toBe(0);
+    expect(r.stderr).toContain("unrecognized --since '0h'");
+    const rep = JSON.parse(r.stdout);
+    expect(rep.window).toBe('7d');
+    expect(rep.notebooks[0].addsPerDay).toBe(0);
+    expect(stats(dir, { now, windowMs: 0 }).window).toBe('7d');
+  });
+
+  test('went-silent is not poisoned by an unparseable timestamp on the same command', () => {
+    const old = new Date(now - 10 * DAY).toISOString();
+    const lines = [
+      `${old}\tmy-shelf\tdescribe\tok\t5ms\ts1`,
+      'not-a-date\tmy-shelf\tdescribe\tok\t5ms\ts1',
+    ];
+    expect(anomalies(lines, 'went-silent').map((a) => a.command)).toEqual(['describe']);
+  });
+
+  test('perCommand.lastUsed compares numeric timestamps instead of ISO strings', () => {
+    const whole = '2026-11-26T09:00:00Z';
+    const frac = '2026-11-26T09:00:00.500Z';
+    const lines = [
+      `${whole}\tshelf\tshow\tok\t2ms\ts1`,
+      `${frac}\tshelf\tshow\tok\t2ms\ts1`,
+    ];
+    writeFileSync(join(dir, '.nb-usage.log'), lines.join('\n') + '\n', 'utf-8');
+    const rep = stats(dir, { now, windowMs: 24 * 3600_000 });
+    expect(rep.perCommand.find((c) => c.command === 'show')?.lastUsed).toBe(frac);
+  });
+
+  test('vote-reversal keys by shelf and entry id, not entry id alone', () => {
+    const t1 = at(3 * 3600_000);
+    const t2 = at(2 * 3600_000);
+    const rows = [
+      `${t1}\tshelf-a\tvote\tok\t2ms\ts1\tdeadbe\tup`,
+      `${t2}\tshelf-b\tvote\tok\t2ms\ts2\tdeadbe\tdown`,
+    ];
+    writeFileSync(join(dir, '.nb-usage.log'), rows.join('\n') + '\n', 'utf-8');
+    expect(stats(dir, { now, windowMs: 48 * 3600_000 }).signals.filter((s) => s.kind === 'vote-reversal')).toEqual([]);
+
+    const sameShelf = [
+      `${t1}\tshelf-a\tvote\tok\t2ms\ts1\tdeadbe\tup`,
+      `${t2}\tshelf-a\tvote\tok\t2ms\ts2\tdeadbe\tdown`,
+    ];
+    writeFileSync(join(dir, '.nb-usage.log'), sameShelf.join('\n') + '\n', 'utf-8');
+    expect(stats(dir, { now, windowMs: 48 * 3600_000 }).signals.filter((s) => s.kind === 'vote-reversal')).toMatchObject([
+      { shelf: 'shelf-a', entry: 'deadbe' },
+    ]);
+  });
+
+  test('failed-search consumes lastFailedQuery on the first add and clears it on a matching search', () => {
+    const t1 = at(4 * 3600_000);
+    const t2 = at(3 * 3600_000);
+    const t3 = at(2 * 3600_000);
+    const rows = [
+      `${t1}\t-\tsearch\tok\t2ms\ts3\t\tno-match\t\t\t\tmissing query`,
+      `${t2}\tshelf-a\tadd\tok\t2ms\ts3\te1\taccepted`,
+      `${t3}\tshelf-a\tadd\tok\t2ms\ts3\te2\taccepted`,
+    ];
+    writeFileSync(join(dir, '.nb-usage.log'), rows.join('\n') + '\n', 'utf-8');
+    const fs1 = stats(dir, { now, windowMs: 48 * 3600_000 }).signals.filter((s) => s.kind === 'failed-search');
+    expect(fs1).toHaveLength(1);
+    expect(fs1[0]?.entry).toBe('e1');
+
+    const cleared = [
+      `${t1}\t-\tsearch\tok\t2ms\ts4\t\tno-match\t\t\t\tmissing query`,
+      `${t2}\t-\tsearch\tok\t2ms\ts4\te0\tmatch\t\t\t\tmissing query`,
+      `${t3}\tshelf-a\tadd\tok\t2ms\ts4\te3\taccepted`,
+    ];
+    writeFileSync(join(dir, '.nb-usage.log'), cleared.join('\n') + '\n', 'utf-8');
+    expect(stats(dir, { now, windowMs: 48 * 3600_000 }).signals.filter((s) => s.kind === 'failed-search')).toEqual([]);
+  });
+});

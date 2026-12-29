@@ -416,10 +416,10 @@ function parseValidWindowMs(raw: string | undefined): number | null {
   const m = WINDOW_RE.exec(raw.trim());
   if (!m) return null;
   const n = Number(m[1]);
-  if (!Number.isSafeInteger(n)) return null;
+  if (!Number.isSafeInteger(n) || n <= 0) return null;
   const unitMs = m[2] === 'd' ? 86_400_000 : m[2] === 'h' ? 3_600_000 : 60_000;
   const ms = n * unitMs;
-  return Number.isFinite(ms) && ms <= MAX_WINDOW_MS ? ms : null;
+  return Number.isFinite(ms) && ms > 0 && ms <= MAX_WINDOW_MS ? ms : null;
 }
 
 /**
@@ -782,22 +782,21 @@ function diagnosticSignals(recent: UsageRow[], existingShelves: ReadonlySet<stri
   //     downvoted in a DIFFERENT session → correct but mis-aimed. Needs a session
   //     on both votes; same-session reversals don't count (not "across sessions").
   {
-    const ups = new Map<string, Set<string>>(); // id → sessions it was upvoted in
-    const downs = new Map<string, Set<string>>(); // id → sessions it was downvoted in
-    const shelfOf = new Map<string, string>(); // id → shelf, for reporting
+    const ups = new Map<string, Set<string>>(); // shelf \u0000 id → sessions it was upvoted in
+    const downs = new Map<string, Set<string>>(); // shelf \u0000 id → sessions it was downvoted in
     for (const r of recent) {
       if (r.command !== 'vote' || r.session === '') continue;
       const target = r.outcome === 'up' ? ups : r.outcome === 'down' ? downs : null;
       if (!target) continue;
       for (const id of r.entries) {
-        let s = target.get(id);
-        if (!s) { s = new Set(); target.set(id, s); }
+        const k = `${r.role}\u0000${id}`;
+        let s = target.get(k);
+        if (!s) { s = new Set(); target.set(k, s); }
         s.add(r.session);
-        shelfOf.set(id, r.role);
       }
     }
-    for (const [id, upSessions] of ups) {
-      const downSessions = downs.get(id);
+    for (const [k, upSessions] of ups) {
+      const downSessions = downs.get(k);
       if (!downSessions) continue;
       // Reversal "across sessions" ⇔ some up-session differs from some down-session (O(1) on non-empty sets).
       const crossSession =
@@ -805,10 +804,13 @@ function diagnosticSignals(recent: UsageRow[], existingShelves: ReadonlySet<stri
         downSessions.size > 1 ||
         upSessions.values().next().value !== downSessions.values().next().value;
       if (!crossSession) continue;
+      const sep = k.indexOf('\u0000');
+      const shelf = k.slice(0, sep);
+      const id = k.slice(sep + 1);
       signals.push({
         kind: 'vote-reversal',
-        role: shelfOf.get(id) ?? '',
-        shelf: shelfOf.get(id) ?? '',
+        role: shelf,
+        shelf,
         entry: id,
         detail: `entry ${id} was upvoted and downvoted in different sessions — it may be correct but mis-aimed`,
       });
@@ -840,7 +842,11 @@ function diagnosticSignals(recent: UsageRow[], existingShelves: ReadonlySet<stri
       for (const r of rows) {
         if (r.command === 'search' && r.outcome === 'no-match') {
           lastFailedQuery = r.note !== '' ? r.note : '(query not recorded)';
+        } else if (r.command === 'search' && r.outcome === 'match') {
+          lastFailedQuery = null;
         } else if (r.command === 'add' && r.outcome === 'accepted' && lastFailedQuery !== null) {
+          const query = lastFailedQuery;
+          lastFailedQuery = null;
           const addId = r.entries[0] ?? '';
           const k = `${session}\u0000${addId}`;
           if (seen.has(k)) continue;
@@ -851,7 +857,7 @@ function diagnosticSignals(recent: UsageRow[], existingShelves: ReadonlySet<stri
             shelf: r.role,
             session,
             entry: addId !== '' ? addId : undefined,
-            detail: `a search for "${lastFailedQuery}" returned nothing, then a lesson was added to "${r.role}" in the same session — a coverage gap the notebook did not hold`,
+            detail: `a search for "${query}" returned nothing, then a lesson was added to "${r.role}" in the same session — a coverage gap the notebook did not hold`,
           });
         }
       }
@@ -930,7 +936,7 @@ export function stats(
   const scope = opts.shelf ?? opts.role;
   const now = opts.now ?? Date.now();
   const rawWindowMs = opts.windowMs ?? DEFAULT_WINDOW_MS;
-  const windowMs = Number.isFinite(rawWindowMs) && rawWindowMs >= 0 && rawWindowMs <= MAX_WINDOW_MS ? rawWindowMs : DEFAULT_WINDOW_MS;
+  const windowMs = Number.isFinite(rawWindowMs) && rawWindowMs > 0 && rawWindowMs <= MAX_WINDOW_MS ? rawWindowMs : DEFAULT_WINDOW_MS;
   const parsed = parseUsage(dir);
   // Parse each row's timestamp once per stats() call and reuse it across windowing,
   // loop detection, went-silent, failed-search sorting, ring coverage, and activity.
@@ -996,7 +1002,14 @@ export function stats(
       const lat = rows.map((r) => r.ms).sort((a, b) => a - b);
       const errors = rows.filter((r) => !r.ok).length;
       let lastUsed = '';
-      for (const r of rows) if (r.ts > lastUsed) lastUsed = r.ts;
+      let lastUsedMs = -Infinity;
+      for (const r of rows) {
+        const t = rowTs(r);
+        if (t > lastUsedMs) {
+          lastUsedMs = t;
+          lastUsed = r.ts;
+        }
+      }
       return {
         command,
         calls: rows.length,
@@ -1063,6 +1076,7 @@ export function stats(
     // real command that broke, so it never counts as "used historically".
     if (r.errorClass === 'unknown_subcommand') continue;
     const t = rowTs(r);
+    if (!Number.isFinite(t)) continue;
     lastSeen.set(r.command, Math.max(lastSeen.get(r.command) ?? 0, t));
   }
   // A hook that moved from `nb enabled` + `nb list` to `nb brief` / `nb retro`
@@ -1238,7 +1252,7 @@ export function stats(
     if (read.value!.conflict !== null) conflicts.push({ shelf, marker: read.value!.conflict });
     const lineCount = read.value!.entries.length;
     const adds = acceptedAdds.get(shelf) ?? 0;
-    const addsPerDay = adds / rateDays;
+    const addsPerDay = rateDays > 0 ? adds / rateDays : 0;
     notebooks.push({
       role: shelf,
       shelf,
@@ -1246,7 +1260,7 @@ export function stats(
       cap,
       adds,
       addsPerDay: Math.round(addsPerDay * 100) / 100,
-      retentionDays: lineCount >= cap && adds > 0 && retentionKnown ? Math.max(0.1, Math.round((cap / addsPerDay) * 10) / 10) : null, // floor 0.1d: never a misleading 0
+      retentionDays: lineCount >= cap && adds > 0 && addsPerDay > 0 && retentionKnown ? Math.max(0.1, Math.round((cap / addsPerDay) * 10) / 10) : null, // floor 0.1d: never a misleading 0
     });
   }
   const notebookTotals: NotebookTotals = {
