@@ -575,6 +575,32 @@ function shouldAutoCommit(argv) {
   return true;
 }
 
+/** Keep paths that exist on disk or are tracked in git's index, so a phantom-reaped
+ *  untracked source shelf (e.g. `nb move` or `nb place own`) does not fail `git add -A --`
+ *  with exit 128 and leave the destination shelf uncommitted (issue #687). */
+function filterStageablePaths(dir, paths, env) {
+  if (paths.length === 0) return [];
+  const keep = [];
+  const missing = [];
+  for (const p of paths) {
+    if (lstatOrNull(join(dir, p)) !== null) keep.push(p);
+    else missing.push(p);
+  }
+  if (missing.length > 0) {
+    const out = execFileSync('git', ['-C', dir, 'ls-files', '-z', '--', ...missing], {
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000,
+      env,
+      encoding: 'utf-8',
+    });
+    const tracked = new Set(out.split('\0').filter(Boolean));
+    for (const p of missing) {
+      if (tracked.has(p)) keep.push(p);
+    }
+  }
+  return keep;
+}
+
 /** Commit a notebook change when NB_DIR is a git repo. Best-effort, fail-open.
  *  Runs AFTER the lesson is already on disk; only the git calls are serialized. */
 async function autoCommit(dir, argv, sessionTrailer = '', paths = null) {
@@ -596,7 +622,8 @@ async function autoCommit(dir, argv, sessionTrailer = '', paths = null) {
       // Stage ONLY the shelves THIS command wrote FIRST, so a failed shelf
       // `git add` (e.g. shelf matched by .gitignore) cannot leave .gitignore and
       // stray files staged (issue #660).
-      const shelves = paths ?? changedShelfPaths(cmd, args);
+      const rawShelves = paths ?? changedShelfPaths(cmd, args);
+      const shelves = filterStageablePaths(dir, rawShelves, env);
       if (shelves.length) run(['add', '-A', '--', ...shelves]);
       // ...then stage every NON-shelf change (the seeded .gitignore, and whatever
       // a bare `git add -A` would sweep), excluding the transient lock dir/owner

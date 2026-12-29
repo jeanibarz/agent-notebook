@@ -108,7 +108,21 @@ LOCK_FILE="${LOCK_DIR}/.nb-backup.lock"
 TIMESTAMP="$(date -Iseconds 2>/dev/null || date)"
 DATESTAMP="$(date -I 2>/dev/null || date +%Y-%m-%d)"
 
-log() { printf "[%s] %s\n" "$TIMESTAMP" "$*" >> "$LOG_FILE" 2>/dev/null || true; }
+check_log_file() {
+    if [ -L "$LOG_FILE" ] || { [ -e "$LOG_FILE" ] && [ ! -f "$LOG_FILE" ]; }; then
+        echo "nb-backup: refusing to write log ${LOG_FILE} (symlink or non-regular file)" >&2
+        exit 1
+    fi
+}
+check_log_file
+
+log() {
+    if [ -L "$LOG_FILE" ] || { [ -e "$LOG_FILE" ] && [ ! -f "$LOG_FILE" ]; }; then
+        echo "nb-backup: refusing to write log ${LOG_FILE} (symlink or non-regular file)" >&2
+        return 1
+    fi
+    printf "[%s] %s\n" "$TIMESTAMP" "$*" >> "$LOG_FILE" 2>/dev/null || true
+}
 
 # Ignore patterns for this script's OWN transient files — kept in sync with the
 # git-versioning recipe (docs/harness-setup.md#git-versioning). They cover the
@@ -163,11 +177,6 @@ ensure_gitignore() {
     fi
 }
 
-# Rotate the log if >1 MB so it never grows unbounded. `wc -c` is portable.
-if [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)" -gt 1048576 ]; then
-    mv "$LOG_FILE" "${LOG_FILE}.1" 2>/dev/null || true
-fi
-
 # Single-instance lock (non-blocking). `flock` is util-linux-only; where it is
 # absent, run WITHOUT the lock rather than treating a missing command as locked.
 if command -v flock >/dev/null 2>&1; then
@@ -180,6 +189,13 @@ if command -v flock >/dev/null 2>&1; then
         log "another nb-backup run is in progress; skipping"
         exit 0
     fi
+fi
+
+# Rotate the log only while holding the single-instance lock so an overlapping
+# run that exits on flock never rotates the active run's log (#687).
+check_log_file
+if [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)" -gt 1048576 ]; then
+    mv "$LOG_FILE" "${LOG_FILE}.1" 2>/dev/null || true
 fi
 
 cd "$NB_DIR" || { log "cd failed: $NB_DIR"; exit 1; }
@@ -281,17 +297,21 @@ read_lock_owner() {
 
 # Write `<lock>/owner` exclusively (noclobber = O_CREAT|O_EXCL, no symlink follow).
 # Returns: 0 = ok, 1 = lock vanished or foreign owner present (do NOT hold),
-#          2 = other write error (caller tracks empty-owner fallback).
+#          2 = ENOSPC/EDQUOT on a real ownerless lock dir (caller tracks empty-owner fallback),
+#          3 = other write error (do NOT hold or remove lock).
 write_lock_owner() {
-    local lock="$1" token="$2" owner="$1/owner"
+    local lock="$1" token="$2" owner="$1/owner" err=""
     is_real_dir "$lock" || return 1
-    if ( set -C; printf '%s' "$token" > "$owner" ) 2>/dev/null; then
+    if err="$( ( LC_ALL=C; export LC_ALL; set -C; printf '%s' "$token" > "$owner" ) 2>&1 )"; then
         return 0
     fi
     if ! is_real_dir "$lock" || [ -e "$owner" ] || [ -L "$owner" ]; then
         return 1
     fi
-    return 2
+    case "$err" in
+        *"No space left on device"*|*"Disk quota exceeded"*|*ENOSPC*|*EDQUOT*) return 2 ;;
+    esac
+    return 3
 }
 
 remove_lock_dir() {
@@ -311,8 +331,11 @@ release_git_lock() {
     local token="$GIT_LOCK_OWNER"
     GIT_LOCK_OWNER=""
     if [ -z "$token" ]; then
-        if is_real_dir "$GIT_LOCK"; then
-            remove_lock_dir "$GIT_LOCK"
+        # Parity with nb-git-wrapper.mjs (#660, #687): never remove a lock bearing
+        # an owner file, and use rmdir (never rm -f owner) so a racing owner survives.
+        if is_real_dir "$GIT_LOCK" && [ ! -e "${GIT_LOCK}/owner" ] && [ ! -L "${GIT_LOCK}/owner" ]; then
+            rmdir "${GIT_LOCK}/reap" 2>/dev/null || true
+            rmdir "$GIT_LOCK" 2>/dev/null || true
         fi
         return 0
     fi
@@ -444,9 +467,14 @@ acquire_git_lock() {
                 GIT_LOCK_HELD=1
                 return 0
             elif [ "$wrc" -eq 2 ]; then
-                GIT_LOCK_OWNER=""
-                GIT_LOCK_HELD=1
-                return 0
+                if is_real_dir "$GIT_LOCK" && [ ! -e "${GIT_LOCK}/owner" ] && [ ! -L "${GIT_LOCK}/owner" ]; then
+                    GIT_LOCK_OWNER=""
+                    GIT_LOCK_HELD=1
+                    return 0
+                fi
+            elif [ "$wrc" -eq 3 ]; then
+                GIT_LOCK_FAIL=unwritable
+                return 1
             fi
             if [ "$waited" -ge $((GIT_LOCK_WAIT_S * 5)) ]; then
                 GIT_LOCK_FAIL=busy
@@ -540,6 +568,7 @@ if acquire_git_lock; then
         release_git_lock
         exit 1
     fi
+    check_log_file
     ensure_gitignore
     ADD_RC=0
     # Exclude the transient git lock dir/owner file (and any stale-steal debris)
@@ -556,7 +585,7 @@ if acquire_git_lock; then
         exit 1
     fi
     DIFF_RC=0
-    run_git_timed diff --cached --quiet || DIFF_RC=$?
+    run_git_timed diff --cached --quiet 2>>"$LOG_FILE" || DIFF_RC=$?
     if [ "$DIFF_RC" -ne 0 ] && [ "$DIFF_RC" -ne 1 ]; then
         log "DIFF FAILED (exit ${DIFF_RC}) — see log; commit and push skipped"
         release_git_lock
@@ -568,10 +597,12 @@ if acquire_git_lock; then
         if [ "$COMMIT_RC" -eq 0 ]; then
             log "committed straggler changes"
         elif [ "$COMMIT_RC" -eq 124 ]; then
+            run_git_meta reset -q 2>>"$LOG_FILE" || true
             log "COMMIT TIMED OUT after ${GIT_OP_TIMEOUT}s — push skipped"
             release_git_lock
             exit 1
         elif [ -z "$(run_git_meta config user.email 2>/dev/null)" ] || [ -z "$(run_git_meta config user.name 2>/dev/null)" ]; then
+            run_git_meta reset -q 2>>"$LOG_FILE" || true
             # The quick-start versioning setup is `git init` only
             # (docs/harness-setup.md#git-versioning) and never sets a commit
             # identity. On a host with no global user.email/user.name — common in
@@ -582,6 +613,7 @@ if acquire_git_lock; then
             # knows the fix, instead of a cause-less failure.
             log "COMMIT FAILED: no git identity — set user.email and user.name to enable versioning, e.g. git -C \"${NB_DIR}\" config user.email you@example.com && git -C \"${NB_DIR}\" config user.name \"Your Name\""
         else
+            run_git_meta reset -q 2>>"$LOG_FILE" || true
             log "COMMIT FAILED — see log"
         fi
     fi
@@ -599,10 +631,14 @@ if [ -z "$REMOTES" ]; then
     log "no git remote configured — commits retained locally, nothing pushed"
     exit 0
 fi
-# Resolve BRANCH after Step 1 commits using symbolic-ref so an unborn branch
-# (fresh git init) yields its real branch name instead of $'HEAD\nmain' (#650).
-if BRANCH="$(git symbolic-ref --quiet --short HEAD 2>/dev/null)" && [ -n "$BRANCH" ]; then
-    :
+# Resolve BRANCH after Step 1 commits using full symbolic-ref (stripped of
+# refs/heads/) so an unborn branch yields its real name (#650) and a tag sharing
+# the branch name cannot turn it into `heads/<branch>` (#687).
+if FULL_REF="$(git symbolic-ref --quiet HEAD 2>/dev/null)" && [ -n "$FULL_REF" ]; then
+    case "$FULL_REF" in
+        refs/heads/*) BRANCH="${FULL_REF#refs/heads/}" ;;
+        *) BRANCH="HEAD" ;;
+    esac
 else
     BRANCH="HEAD"
 fi
@@ -610,10 +646,12 @@ if [ "$BRANCH" = "HEAD" ]; then
     log "DETACHED HEAD — refusing to push HEAD; check out a branch and rerun"
     exit 1
 fi
-# Prefer the branch's configured remote, then `origin`, else the sole remote
-# when only one exists; never blindly push `origin` when it doesn't exist (#660).
-CFG_REMOTE="$(git config --get "branch.${BRANCH}.remote" 2>/dev/null || true)"
-if [ -n "$CFG_REMOTE" ] && git remote get-url "$CFG_REMOTE" >/dev/null 2>&1; then
+# Follow git's push-remote precedence: branch.<branch>.pushRemote, remote.pushDefault,
+# branch.<branch>.remote, then `origin`, else the sole remote (#660, #687).
+CFG_REMOTE="$(git config --get "branch.${BRANCH}.pushRemote" 2>/dev/null || true)"
+[ -n "$CFG_REMOTE" ] || CFG_REMOTE="$(git config --get remote.pushDefault 2>/dev/null || true)"
+[ -n "$CFG_REMOTE" ] || CFG_REMOTE="$(git config --get "branch.${BRANCH}.remote" 2>/dev/null || true)"
+if [ -n "$CFG_REMOTE" ] && git remote get-url -- "$CFG_REMOTE" >/dev/null 2>&1; then
     REMOTE="$CFG_REMOTE"
 elif git remote get-url origin >/dev/null 2>&1; then
     REMOTE="origin"
@@ -668,10 +706,11 @@ if [[ ! "$PUSH_TIMEOUT" =~ $PUSH_TIMEOUT_RE ]]; then
     log "CONFIG ERROR: NB_BACKUP_PUSH_TIMEOUT='${PUSH_TIMEOUT}' is not a valid timeout duration (expected e.g. 300 or 5m); falling back to 300"
     PUSH_TIMEOUT=300
 fi
+check_log_file
 if [ "$PUSH_TIMEOUT" != "0" ] && [ "$HAS_TIMEOUT" -eq 1 ]; then
-    push() { timeout "$PUSH_TIMEOUT" git push --quiet "$REMOTE" "$BRANCH"; }
+    push() { timeout "$PUSH_TIMEOUT" git push --quiet -- "$REMOTE" "refs/heads/${BRANCH}"; }
 else
-    push() { git push --quiet "$REMOTE" "$BRANCH"; }
+    push() { git push --quiet -- "$REMOTE" "refs/heads/${BRANCH}"; }
 fi
 
 if push 2>>"$LOG_FILE"; then

@@ -631,4 +631,25 @@ describe('nb-git-wrapper commit safety guards', () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  test('nb move phantom-reaping an untracked source shelf still commits dst.md (issue #687)', () => {
+    writeFileSync(join(nbDir, 'src.md'), '+1\tmoving untracked lesson\n');
+    const shown = execFileSync('node', [join(root, 'dist', 'cli.js'), 'show', 'src', '--json'], {
+      env: { ...process.env, NB_DIR: nbDir },
+      encoding: 'utf-8',
+    });
+    const id = (JSON.parse(shown) as { entries: { id: string }[] }).entries[0].id;
+    const before = commitCount(nbDir);
+    const r = runWrapper(['move', 'src', 'dst', id]);
+    expect(r.status).toBe(0);
+    expect(existsSync(join(nbDir, 'src.md'))).toBe(false);
+    expect(existsSync(join(nbDir, 'dst.md'))).toBe(true);
+    expect(commitCount(nbDir)).toBe(before + 1);
+    const files = execFileSync('git', ['-C', nbDir, 'show', '--name-only', '--format=', 'HEAD'], { encoding: 'utf-8' })
+      .trim()
+      .split('\n')
+      .sort();
+    expect(files).toContain('dst.md');
+    expect(files).not.toContain('src.md');
+  });
 });
