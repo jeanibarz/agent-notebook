@@ -1,6 +1,6 @@
 import { describe, test, expect, beforeAll, afterAll } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { request } from 'node:https';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -212,6 +212,63 @@ describe('hookrep.mjs counts the notice once per hook (issue #595)', () => {
     const rBad = spawnSync(process.execPath, [checkScript, 'validate', valBad], { encoding: 'utf-8' });
     expect(rBad.status).toBe(1);
     expect(rBad.stdout).toContain('BAD_CODE');
+
+    // settings-diff strips UTF-8 BOM from both snapshot files and embedded settings text (#689).
+    const beforeBom = join(dir, 'before-bom.json');
+    const afterBom = join(dir, 'after-bom.json');
+    const sPath = join(dir, 'settings.json');
+    writeFileSync(beforeBom, `\ufeff${JSON.stringify({ [sPath]: { sha256: 'a', text: '\ufeff{}' } })}`);
+    writeFileSync(afterBom, `\ufeff${JSON.stringify({ [sPath]: { sha256: 'b', text: '\ufeff{"extraKnownMarketplaces":{"mkt":{"source":{}}}}' } })}`);
+    const diffRes = spawnSync(process.execPath, [checkScript, 'settings-diff', beforeBom, afterBom, 'mkt'], { encoding: 'utf-8' });
+    expect(diffRes.status, diffRes.stdout + diffRes.stderr).toBe(0);
+    expect(diffRes.stdout).toContain('ok: settings differ only by Claude Code\'s own keys');
+  });
+
+  test.skipIf(process.platform === 'win32')('check.mjs refuses symlinks and symlink cycles in same-tree and modes (#689)', () => {
+    const checkScript = join(here, '..', 'scripts', 'plugin-e2e', 'check.mjs');
+    const staged = join(dir, 'staged-sym');
+    const installed = join(dir, 'installed-sym');
+    const outside = join(dir, 'outside.txt');
+    mkdirSync(staged, { recursive: true });
+    mkdirSync(installed, { recursive: true });
+    writeFileSync(outside, 'same');
+    writeFileSync(join(staged, 'a.txt'), 'same');
+    symlinkSync(outside, join(installed, 'a.txt'));
+    const symTree = spawnSync(process.execPath, [checkScript, 'same-tree', staged, installed], { encoding: 'utf-8' });
+    expect(symTree.status).toBe(1);
+    expect(symTree.stdout).toContain('refusing symlink');
+
+    const cycleDir = join(dir, 'cycle-sym');
+    mkdirSync(cycleDir, { recursive: true });
+    symlinkSync(cycleDir, join(cycleDir, 'self'));
+    const cycRes = spawnSync(process.execPath, [checkScript, 'same-tree', staged, cycleDir], { encoding: 'utf-8' });
+    expect(cycRes.status).toBe(1);
+    expect(cycRes.stdout).toContain('refusing symlink');
+    expect(cycRes.stderr).not.toContain('ELOOP');
+
+    const modesDir = join(dir, 'modes-sym');
+    mkdirSync(join(modesDir, 'bin'), { recursive: true });
+    mkdirSync(join(modesDir, 'dist'), { recursive: true });
+    const execTarget = join(dir, 'real-nb');
+    writeFileSync(execTarget, '#!/bin/sh\n', { mode: 0o755 });
+    symlinkSync(execTarget, join(modesDir, 'bin', 'nb'));
+    writeFileSync(join(modesDir, 'dist', 'cli.js'), '', { mode: 0o755 });
+    const modesRes = spawnSync(process.execPath, [checkScript, 'modes', modesDir], { encoding: 'utf-8' });
+    expect(modesRes.status).toBe(1);
+    expect(modesRes.stdout).toContain('symlink');
+  });
+
+  test('hookrep.mjs accepts CRLF output for newnode-first (#689)', () => {
+    const NOTE = '## Set-up note from the agent-notebook program';
+    const r = run([
+      response('node', 0, `${NOTE}\r\nwelcome body\r\n${INDEX}\r\nshelves\r\n`),
+      notFound('sh', 'sh'),
+      response('ps', 0, ''),
+      init,
+      result,
+    ], 'newnode-first');
+    expect(r.code, r.out).toBe(0);
+    expect(r.out).toContain('ok: newnode-first');
   });
 
   test.skipIf(process.platform === 'win32')('serve.mjs answers HTTP 400 on malformed percent-encoding without crashing (#663)', async () => {

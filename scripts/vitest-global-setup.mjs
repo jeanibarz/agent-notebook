@@ -3,7 +3,7 @@
 // rebuilds `dist/` only when it is missing or older than a source file, so a
 // current `dist/` (e.g. right after `npm test`'s own `pretest` build) costs nothing.
 import { execFileSync } from 'node:child_process';
-import { readdirSync, statSync } from 'node:fs';
+import { readdirSync, realpathSync, statSync } from 'node:fs';
 import { devNull } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,13 +11,21 @@ import { fileURLToPath } from 'node:url';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 // Collect relative POSIX paths -> mtimeMs for matching files under `dir`.
-function collectFiles(dir, include, prefix = '', out = new Map()) {
+function collectFiles(dir, include, prefix = '', out = new Map(), visited = new Set()) {
+  const realDir = realpathSync(dir);
+  if (visited.has(realDir)) return out;
+  visited.add(realDir);
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
     const path = join(dir, entry.name);
-    if (entry.isDirectory()) collectFiles(path, include, rel, out);
-    else if (include(entry.name)) out.set(rel, statSync(path).mtimeMs);
+    if (entry.isDirectory()) collectFiles(path, include, rel, out, visited);
+    else if (entry.isSymbolicLink()) {
+      const st = statSync(path);
+      if (st.isDirectory()) collectFiles(path, include, rel, out, visited);
+      else if (st.isFile() && include(entry.name)) out.set(rel, st.mtimeMs);
+    } else if (include(entry.name)) out.set(rel, statSync(path).mtimeMs);
   }
+  visited.delete(realDir);
   return out;
 }
 

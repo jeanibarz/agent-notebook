@@ -137,7 +137,10 @@ const INDEX = '## Your agent-notebook index';
 const NOTE = '## Set-up note from the agent-notebook program';
 const index = ran.filter((e) => String(e.stdout ?? '').startsWith(INDEX));
 // The first chat of a new home: the set-up note comes first, then the index, in the same output.
-const first = ran.filter((e) => String(e.stdout ?? '').startsWith(NOTE + '\n') && String(e.stdout ?? '').includes('\n' + INDEX));
+const first = ran.filter((e) => {
+  const lines = String(e.stdout ?? '').split(/\r?\n/);
+  return lines[0] === NOTE && lines.slice(1).some((l) => l.startsWith(INDEX));
+});
 
 if (opt.expect === 'newnode' || opt.expect === 'newnode-first') {
   if (noticeEvents.length) fail('a Node.js notice appeared in a session that has Node.js 22 or later', noticeReport);

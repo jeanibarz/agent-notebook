@@ -399,6 +399,10 @@ describe('the marketplace check compares with what main names (FR-PLUGIN-006, is
     ['0.13.0', '0.13.0-beta.2', false],
     ['0.12.9', '0.13.0-beta.1', true],
     ['0.13.0-alpha.1', '0.13.0-beta.1', true],
+    ['0.13.0-beta.9007199254740992', '0.13.0-beta.9007199254740993', true], // BigInt above MAX_SAFE_INTEGER (#689)
+    ['0.13.0-beta.9007199254740993', '0.13.0-beta.9007199254740992', false],
+    ['9007199254740992.0.0', '9007199254740993.0.0', true],
+    ['9007199254740993.0.0', '9007199254740992.0.0', false],
   ])('%s against main %s: a rollback is %s', async (v, w, lower) => {
     const { z, mainText } = setup(v, w);
     const r = await run(market(v, z), { main: mainText });
@@ -606,6 +610,9 @@ describe('the marketplace check bounds zip headers, decompression, and fetch tim
       ['7.1.8', rawZip([{ name: 'evil-link', data: Buffer.from('/etc/passwd'), mode: 0o120777 }]), 'symlink zip entry'],
       ['7.1.9', rawZip([{ name: '.claude-plugin/plugin.json', data: manifest('7.1.9') }, { name: 'package.json', data: manifest('7.1.9') }], { commentLen: 1 }), 'no end-of-central-directory'],
       ['7.1.10', rawZip([{ name: '.claude-plugin/plugin.json', data: manifest('7.1.10') }, { name: 'package.json', data: manifest('7.1.10') }], { pad: Buffer.alloc(65536) }), 'no end-of-central-directory'],
+      ['7.1.11', rawZip([{ name: '.claude-plugin/plugin.json', data: manifest('7.1.11') }, { name: 'package.json', data: manifest('7.1.11') }, { name: 'PACKAGE.JSON', data: manifest('9.9.9') }]), 'duplicate zip entry'],
+      ['7.1.12', rawZip([{ name: '.claude-plugin/plugin.json', data: manifest('7.1.12') }, { name: 'package.json', data: manifest('7.1.12') }, { name: 'a', data: Buffer.from('x') }, { name: 'a/b', data: Buffer.from('y') }]), 'collides'],
+      ['7.1.13', rawZip([{ name: '.claude-plugin/plugin.json', data: manifest('7.1.13') }, { name: 'package.json', data: manifest('7.1.13') }, { name: 'dir/', data: Buffer.alloc(0), mode: 0o100644 }]), 'non-directory zip entry'],
     ];
     for (const [v, z, msg] of cases) {
       publish(v, z);

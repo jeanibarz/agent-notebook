@@ -11,7 +11,7 @@
 //
 // Each prints what it saw. A miss prints "FAIL: ..." and exits 1; a wrong call exits 2.
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 function fail(message) {
@@ -23,25 +23,32 @@ function usage() {
   process.exit(2);
 }
 
-/** Relative `/`-separated paths of all files under `dir` ([] when it is missing). */
+/** Relative `/`-separated paths of all files under `dir` ([] when it is missing); symlinks are refused. */
 function walk(dir, prefix = '') {
   if (!existsSync(dir)) return [];
   const out = [];
   for (const name of readdirSync(dir)) {
     const rel = prefix + name;
-    if (statSync(join(dir, name)).isDirectory()) out.push(...walk(join(dir, name), rel + '/'));
+    const full = join(dir, name);
+    const st = lstatSync(full);
+    if (st.isSymbolicLink()) fail(`refusing symlink ${JSON.stringify(rel)} under ${dir}`);
+    else if (st.isDirectory()) out.push(...walk(full, rel + '/'));
     else out.push(rel);
   }
   return out.sort();
 }
 const sha = (buf) => createHash('sha256').update(buf).digest('hex');
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const parseJson = (s) => JSON.parse(s.replace(/^\uFEFF/, ''));
 
 const [cmd, ...a] = process.argv.slice(2);
 
 if (cmd === 'modes' && a.length === 1) {
   for (const f of ['bin/nb', 'dist/cli.js']) {
-    const mode = statSync(join(a[0], f)).mode & 0o777;
+    const st = lstatSync(join(a[0], f));
+    if (st.isSymbolicLink()) fail(`${f} is a symlink, expected a regular file with mode 755`);
+    if (!st.isFile()) fail(`${f} is not a regular file`);
+    const mode = st.mode & 0o777;
     console.log(`${f}: mode ${mode.toString(8)}`);
     if (mode !== 0o755) fail(`${f} has mode ${mode.toString(8)}, expected 755: the zip lost its executable bit`);
   }
@@ -86,8 +93,8 @@ if (cmd === 'modes' && a.length === 1) {
   for (const [f, v] of Object.entries(files)) console.log(`${v.sha256}  ${f}`);
   if (!Object.keys(files).length) console.log('(no settings file)');
 } else if (cmd === 'settings-diff' && a.length === 3) {
-  const before = JSON.parse(readFileSync(a[0], 'utf-8'));
-  const after = JSON.parse(readFileSync(a[1], 'utf-8'));
+  const before = parseJson(readFileSync(a[0], 'utf-8'));
+  const after = parseJson(readFileSync(a[1], 'utf-8'));
   const name = a[2];
   let ok = true;
   for (const f of [...new Set([...Object.keys(before), ...Object.keys(after)])].sort()) {
@@ -97,8 +104,8 @@ if (cmd === 'modes' && a.length === 1) {
       console.log(`unchanged  ${f}`);
       continue;
     }
-    const bj = b ? JSON.parse(b.text) : {};
-    const cj = c ? JSON.parse(c.text) : null;
+    const bj = b ? parseJson(b.text) : {};
+    const cj = c ? parseJson(c.text) : null;
     if (cj === null) {
       console.log(`REMOVED    ${f}`);
       ok = false;
@@ -132,7 +139,7 @@ if (cmd === 'modes' && a.length === 1) {
   const stored = join(dir, `${shelf}.md`);
   if (!existsSync(stored)) fail(`no shelf file ${stored}`);
   if (!readFileSync(stored, 'utf-8').includes(text)) fail(`the shelf file does not hold the lesson byte for byte: ${JSON.stringify(readFileSync(stored, 'utf-8'))}`);
-  const shown = JSON.parse(readFileSync(showFile, 'utf-8').replace(/^﻿/, ''));
+  const shown = parseJson(readFileSync(showFile, 'utf-8'));
   const texts = (shown.entries ?? []).map((e) => e.text);
   if (!texts.includes(text)) fail(`nb show --json returned ${JSON.stringify(texts)}, not the lesson ${JSON.stringify(text)}`);
   console.log(`ok: the lesson ${JSON.stringify(text)} was stored and read back byte-equal`);

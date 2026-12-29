@@ -2,7 +2,7 @@ import { describe, test, expect, beforeAll, afterAll } from 'vitest';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as zlib from 'node:zlib';
@@ -360,5 +360,72 @@ describe('the build refuses what it should not pack (FR-PLUGIN-001, issue #559)'
     expect(r.code).toBe(1);
     expect(r.stderr).toMatch(/refusing symlink/);
     expect(existsSync(join(copy, 'o', `${base}.zip`))).toBe(false);
+  });
+
+  test('validateEntryName rejects colons, control chars, trailing dots/spaces, and padded reserved names (#689)', async () => {
+    const { validateEntryName } = await import(pathToFileURL(SCRIPT).href) as { validateEntryName: (name: string) => string | null };
+    for (const bad of ['foo:bar', 'sub/C:foo', 'plugin.json.', 'plugin.json ', 'CON ', 'CON.', 'CON .txt', 'foo\nbar', 'foo\x7fbar']) {
+      expect(validateEntryName(bad), JSON.stringify(bad)).not.toBeNull();
+    }
+    expect(validateEntryName('CON ')).toMatch(/reserved name on Windows/);
+    expect(validateEntryName('plugin.json')).toBeNull();
+    expect(validateEntryName('sub/dir/file.mjs')).toBeNull();
+  });
+
+  test('readZip rejects case-insensitive dups, file/dir collisions, dir with file mode, strong encryption, and non-finite size cap (#689)', async () => {
+    const { readZip: readPluginZip } = await import(pathToFileURL(SCRIPT).href) as { readZip: (buf: Buffer, max?: number) => Map<string, Buffer> };
+    const buildRaw = (items: Array<{ name: string; data: Buffer; mode?: number; flags?: number }>): Buffer => {
+      const parts: Buffer[] = [];
+      const central: Buffer[] = [];
+      let offset = 0;
+      for (const e of items) {
+        const name = Buffer.from(e.name, 'utf-8');
+        const crc = crc32(e.data);
+        const flags = e.flags ?? 0;
+        const lh = Buffer.alloc(30);
+        lh.writeUInt32LE(0x04034b50, 0);
+        lh.writeUInt16LE(flags, 6);
+        lh.writeUInt32LE(crc, 14);
+        lh.writeUInt32LE(e.data.length, 18);
+        lh.writeUInt32LE(e.data.length, 22);
+        lh.writeUInt16LE(name.length, 26);
+        const ch = Buffer.alloc(46);
+        ch.writeUInt32LE(0x02014b50, 0);
+        ch.writeUInt16LE(flags, 8);
+        ch.writeUInt32LE(crc, 16);
+        ch.writeUInt32LE(e.data.length, 20);
+        ch.writeUInt32LE(e.data.length, 24);
+        ch.writeUInt16LE(name.length, 28);
+        if (e.mode !== undefined) ch.writeUInt32LE((e.mode << 16) >>> 0, 38);
+        ch.writeUInt32LE(offset, 42);
+        parts.push(lh, name, e.data);
+        central.push(ch, name);
+        offset += 30 + name.length + e.data.length;
+      }
+      const cd = Buffer.concat(central);
+      const end = Buffer.alloc(22);
+      end.writeUInt32LE(0x06054b50, 0);
+      end.writeUInt16LE(items.length, 8);
+      end.writeUInt16LE(items.length, 10);
+      end.writeUInt32LE(cd.length, 12);
+      end.writeUInt32LE(offset, 16);
+      return Buffer.concat([...parts, cd, end]);
+    };
+
+    const empty = Buffer.alloc(0);
+    expect(() => readPluginZip(buildRaw([{ name: 'package.json', data: Buffer.from('{}') }, { name: 'PACKAGE.JSON', data: Buffer.from('{}') }]))).toThrow(/duplicate zip entry/);
+    expect(() => readPluginZip(buildRaw([{ name: 'a', data: Buffer.from('x') }, { name: 'a/b', data: Buffer.from('y') }]))).toThrow(/collides/);
+    expect(() => readPluginZip(buildRaw([{ name: 'a/b', data: Buffer.from('y') }, { name: 'A', data: Buffer.from('x') }]))).toThrow(/collides/);
+    expect(() => readPluginZip(buildRaw([{ name: 'a', data: Buffer.from('x') }, { name: 'a/', data: empty, mode: 0o040755 }]))).toThrow(/collides/);
+    expect(() => readPluginZip(buildRaw([{ name: 'a/', data: empty, mode: 0o040755 }, { name: 'A', data: Buffer.from('x') }]))).toThrow(/collides/);
+    expect(() => readPluginZip(buildRaw([{ name: 'dir/', data: empty, mode: 0o100644 }]))).toThrow(/non-directory zip entry/);
+    expect(() => readPluginZip(buildRaw([{ name: 'a', data: Buffer.from('x'), flags: 0x0040 }]))).toThrow(/encrypted/);
+    expect(() => readPluginZip(buildRaw([{ name: 'a.txt', data: Buffer.from('x') }]), Number.NaN)).toThrow(/maxUncompressed/);
+    expect(() => readPluginZip(buildRaw([{ name: 'a.txt', data: Buffer.from('x') }]), -1)).toThrow(/maxUncompressed/);
+    expect(() => readPluginZip(buildRaw([{ name: 'a.txt', data: Buffer.from('x') }]), Number.POSITIVE_INFINITY)).toThrow(/maxUncompressed/);
+
+    // Explicit directory entry alongside its child file stays valid in either order.
+    expect([...readPluginZip(buildRaw([{ name: 'dir/', data: empty, mode: 0o040755 }, { name: 'dir/f.txt', data: Buffer.from('ok') }])).keys()]).toEqual(['dir/', 'dir/f.txt']);
+    expect([...readPluginZip(buildRaw([{ name: 'dir/f.txt', data: Buffer.from('ok') }, { name: 'dir/', data: empty, mode: 0o040755 }])).keys()]).toEqual(['dir/f.txt', 'dir/']);
   });
 });
