@@ -7522,7 +7522,10 @@ describe('score clamping, overlappingShelves filtering, META_RE/setMetaValue/get
   });
 
   test('overlappingShelves skips invalid non-shelf filenames', () => {
-    writeFileSync(join(dir, 'alpha-beta-\x1b[31mevil.md'), '+1\tbad\n', 'utf-8');
+    writeFileSync(join(dir, 'alpha-beta evil.md'), '+1\tbad\n', 'utf-8');
+    if (process.platform !== 'win32') {
+      writeFileSync(join(dir, 'alpha-beta-\x1b[31mevil.md'), '+1\tbad\n', 'utf-8');
+    }
     writeFileSync(join(dir, 'alpha-beta-good.md'), '+1\tok\n', 'utf-8');
     expect(overlappingShelves(dir, 'alpha-beta')).toEqual(['alpha-beta-good']);
   });
