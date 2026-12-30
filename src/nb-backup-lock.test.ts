@@ -422,11 +422,12 @@ describe('nb-backup.sh serializes its commit on the wrapper\'s .nb-git.lock (iss
     writeFileSync(join(dir, 'shelf.md'), 'lesson\n', 'utf-8');
     mkdirSync(gitLock()); // a live wrapper commit is in flight
     const r = spawnSync('bash', [script], { env: envWith({ NB_BACKUP_GIT_LOCK_WAIT: '1' }), encoding: 'utf-8' });
-    expect(r.status).toBe(0);
+    expect(r.status).toBe(1);
     expect(commitCount()).toBe(0); // did not commit under the holder's feet
     expect(execFileSync('git', ['-C', dir, 'diff', '--cached', '--name-only'], { encoding: 'utf-8' })).toBe(''); // nor stage
     expect(existsSync(gitLock())).toBe(true); // not ours: never released by the backup
     expect(logText()).toContain('git lock');
+    expect(logText()).toContain('BACKUP INCOMPLETE — commit failed (no git remote configured)');
   });
 
   test('waits for the holder, then commits and releases the lock cleanly', async () => {
@@ -494,11 +495,12 @@ exec "${real}" "$@"
         encoding: 'utf-8',
         timeout: 10_000,
       });
-      expect(r.status).toBe(0);
+      expect(r.status).toBe(1);
       expect(Date.now() - t0).toBeLessThan(8_000); // did not sit out the 15 s budget
       expect(commitCount()).toBe(0);
       expect(logText()).toContain('not writable');
       expect(logText()).not.toContain('busy after');
+      expect(logText()).toContain('BACKUP INCOMPLETE — commit failed (no git remote configured)');
     } finally {
       rmSync(bin, { recursive: true, force: true });
     }
@@ -508,8 +510,9 @@ exec "${real}" "$@"
     writeFileSync(join(dir, 'shelf.md'), 'lesson\n', 'utf-8');
     mkdirSync(gitLock());
     const r = spawnSync('bash', [script], { env: envWith({ NB_BACKUP_GIT_LOCK_WAIT: '1' }), encoding: 'utf-8' });
-    expect(r.status).toBe(0);
+    expect(r.status).toBe(1);
     expect(logText()).toMatch(/busy after [1-2]s;/);
+    expect(logText()).toContain('BACKUP INCOMPLETE — commit failed (no git remote configured)');
   });
 
   test('a stale lock (crashed holder) is reclaimed so the backup is never wedged', () => {
@@ -640,7 +643,7 @@ exec "${realMkdir}" "$@"
         env: envWith({ NB_BACKUP_GIT_LOCK_WAIT: '1', PATH: `${bin}:${process.env.PATH ?? ''}` }),
         encoding: 'utf-8',
       });
-      expect(r.status).toBe(0);
+      expect(r.status).toBe(1);
       expect(existsSync(swappedFlag)).toBe(true);
       expect(commitCount()).toBe(0);
       expect(existsSync(gitLock())).toBe(true);
@@ -694,7 +697,7 @@ exec "${realGit}" "$@"
     const old = new Date(Date.now() - 120_000);
     utimesSync(gitLock(), old, old); // dir aged; owner stays fresh
     const r = spawnSync('bash', [script], { env: envWith({ NB_BACKUP_GIT_LOCK_WAIT: '1' }), encoding: 'utf-8' });
-    expect(r.status).toBe(0);
+    expect(r.status).toBe(1);
     expect(commitCount()).toBe(0);
     expect(existsSync(gitLock())).toBe(true);
     expect(readFileSync(join(gitLock(), 'owner'), 'utf-8')).toBe(token);
@@ -708,7 +711,7 @@ exec "${realGit}" "$@"
       utimesSync(target, old, old);
       symlinkSync(target, gitLock(), 'dir');
       const r = spawnSync('bash', [script], { env: envWith({ NB_BACKUP_GIT_LOCK_WAIT: '1' }), encoding: 'utf-8' });
-      expect(r.status).toBe(0);
+      expect(r.status).toBe(1);
       expect(commitCount()).toBe(0);
       expect(existsSync(join(dir, '.gitignore'))).toBe(false);
       expect(lstatSync(gitLock()).isSymbolicLink()).toBe(true);
@@ -726,13 +729,13 @@ exec "${realGit}" "$@"
     mkdirSync(gitLock());
     // Case A: absent .gitignore stays absent while lock is held.
     let r = spawnSync('bash', [script], { env: envWith({ NB_BACKUP_GIT_LOCK_WAIT: '1' }), encoding: 'utf-8' });
-    expect(r.status).toBe(0);
+    expect(r.status).toBe(1);
     expect(existsSync(join(dir, '.gitignore'))).toBe(false);
 
     // Case B: partial .gitignore stays untouched while lock is held.
     writeFileSync(join(dir, '.gitignore'), 'node_modules\n', 'utf-8');
     r = spawnSync('bash', [script], { env: envWith({ NB_BACKUP_GIT_LOCK_WAIT: '1' }), encoding: 'utf-8' });
-    expect(r.status).toBe(0);
+    expect(r.status).toBe(1);
     expect(readFileSync(join(dir, '.gitignore'), 'utf-8')).toBe('node_modules\n');
 
     // Control: once lock is free, .gitignore is topped up and committed.
@@ -976,9 +979,9 @@ describe('nb-backup.sh git-identity diagnostic (issue #308)', () => {
     writeFileSync(join(dir, 'build-and-test.md'), 'first lesson\n', 'utf-8');
 
     const { status, log } = runWithoutAmbientIdentity();
-    // The run still exits 0: no remote means nothing to push. The commit failure
-    // is a logged diagnostic, not a crash.
-    expect(status).toBe(0);
+    // Commit failure is no longer silently reported as exit 0 (#725).
+    expect(status).toBe(1);
+    expect(log).toContain('BACKUP INCOMPLETE — commit failed (no git remote configured)');
     // The script's own actionable phrase fired (its full text, not a token git's
     // stderr also prints)...
     expect(log).toMatch(DIAGNOSTIC);
@@ -1131,7 +1134,7 @@ describe('nb-backup.sh security and portability edge cases (issue #660)', () => 
     // On Linux (where utimesSync leaves birthtime fresh), verify the unmocked path refuses to steal.
     if (lstatSync(lock).birthtimeMs > 0 && Date.now() - lstatSync(lock).birthtimeMs < 10_000) {
       const r0 = spawnSync('bash', [script], { env: envWith({ NB_BACKUP_GIT_LOCK_WAIT: '0' }), encoding: 'utf-8' });
-      expect(r0.status).toBe(0);
+      expect(r0.status).toBe(1);
       expect(existsSync(lock)).toBe(true);
       expect(existsSync(join(lock, 'reap'))).toBe(false);
     }
@@ -1164,7 +1167,7 @@ exec "${realStat}" "$@"
           env: envWith({ NB_BACKUP_GIT_LOCK_WAIT: '0', FAKE_BIRTH: fakeBirth, PATH: `${bin}:${process.env.PATH ?? ''}` }),
           encoding: 'utf-8',
         });
-        expect(r.status).toBe(0);
+        expect(r.status).toBe(1);
         expect(existsSync(gnuFMarker)).toBe(false);
         expect(existsSync(lock)).toBe(true);
         expect(existsSync(join(lock, 'reap'))).toBe(false);
@@ -1191,7 +1194,7 @@ exec "${realStat}" "$@"
       expect(readFileSync(join(dir, '.nb-backup.log'), 'utf-8')).toContain('symlink');
 
       unlinkSync(join(dir, '.gitignore'));
-      const crlf = ['.nb-usage.log*', '.nb.lock', '*.tmp', '.retro-*', '.nb-backup.*'].join('\r\n') + '\r\n';
+      const crlf = ['.nb-usage.log*', '.nb.lock', '*.tmp', '.retro-*', '.nb-backup.*', '.nb-digest.txt'].join('\r\n') + '\r\n';
       writeFileSync(join(dir, '.gitignore'), crlf);
       writeFileSync(join(dir, 'b.md'), 'lesson2\n');
       const rCrlf = spawnSync('bash', [script], { env: { ...process.env, NB_DIR: dir, XDG_RUNTIME_DIR: xdg }, encoding: 'utf-8' });
@@ -1340,7 +1343,7 @@ describe('nb-backup.sh remote resolution, ownerless lock parity, and log safety 
     writeFileSync(join(lock, 'owner'), '99999.deadbeefdeadbeef');
     // Extract just the helper functions from nb-backup.sh and source them in bash.
     const start = source.indexOf('is_real_dir()');
-    const end = source.indexOf('trap release_git_lock EXIT');
+    const end = source.indexOf('count_dirty_files()');
     expect(start).toBeGreaterThan(0);
     expect(end).toBeGreaterThan(start);
     const snippet = source.slice(start, end);
@@ -1549,7 +1552,7 @@ printf 'rc=%s fail=%s held=%s exists=%s' "$rc" "$GIT_LOCK_FAIL" "$GIT_LOCK_HELD"
         }
       }
 
-      // COMMIT FAILED (no git identity) exits 0 (fail-open, #308) and unstages changes.
+      // COMMIT FAILED (no git identity) exits 1 (#725) and unstages changes.
       execFileSync('git', ['-C', dir, 'config', '--unset', 'user.email']);
       execFileSync('git', ['-C', dir, 'config', '--unset', 'user.name']);
       execFileSync('git', ['-C', dir, 'config', 'user.useConfigOnly', 'true']);
@@ -1563,7 +1566,7 @@ printf 'rc=%s fail=%s held=%s exists=%s' "$rc" "$GIT_LOCK_FAIL" "$GIT_LOCK_HELD"
         };
         for (const v of ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'EMAIL', 'XDG_CONFIG_HOME']) delete noIdEnv[v];
         const rNoId = spawnSync('bash', [script], { env: noIdEnv, encoding: 'utf-8' });
-        expect(rNoId.status).toBe(0);
+        expect(rNoId.status).toBe(1);
         expect(execFileSync('git', ['-C', dir, 'diff', '--cached', '--name-only'], { encoding: 'utf-8' }).trim()).toBe('');
       } finally {
         rmSync(home, { recursive: true, force: true });
@@ -1876,6 +1879,147 @@ exec "${realPython3}" "$@"
       expect(existsSync(fbDangling)).toBe(false);
     } finally {
       rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('nb-backup.sh honest backup outcomes, status receipt, and nightly postcard (#725, #6)', () => {
+  const envWith = (nbDir: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv => {
+    const env: NodeJS.ProcessEnv = { ...process.env, NB_DIR: nbDir, ...extra };
+    delete env.XDG_RUNTIME_DIR;
+    return env;
+  };
+
+  test('stale .git/HEAD.lock: exits 1, never logs pushed OK, writes failing .nb-backup.status, pushes prior commits', () => {
+    const base = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-725-'));
+    const nb = join(base, 'nb');
+    const rem = join(base, 'rem.git');
+    try {
+      mkdirSync(nb);
+      execFileSync('git', ['init', '-q', '-b', 'main', '--bare', rem]);
+      execFileSync('git', ['init', '-q', '-b', 'main', nb]);
+      execFileSync('git', ['-C', nb, 'config', 'user.email', 't@t']);
+      execFileSync('git', ['-C', nb, 'config', 'user.name', 't']);
+      execFileSync('git', ['-C', nb, 'remote', 'add', 'origin', rem]);
+      writeFileSync(join(nb, 'init.md'), '+1\tbase\n');
+      execFileSync('git', ['-C', nb, 'add', '.']);
+      execFileSync('git', ['-C', nb, 'commit', '-qm', 'init']);
+
+      // Add a new straggler file and block commit with a stale HEAD.lock.
+      writeFileSync(join(nb, 'straggler.md'), '+1\tunsaved\n');
+      writeFileSync(join(nb, '.git', 'HEAD.lock'), 'stale\n');
+
+      const r = spawnSync('bash', [script], { env: envWith(nb), encoding: 'utf-8' });
+      const log = readFileSync(join(nb, '.nb-backup.log'), 'utf-8');
+      expect(r.status).toBe(1);
+      expect(log).toContain('COMMIT FAILED');
+      expect(log).toContain('BACKUP INCOMPLETE — commit failed (prior commits pushed)');
+      expect(log).not.toContain('pushed main OK');
+      // Prior commit reached remote, straggler stayed unstaged locally.
+      expect(execFileSync('git', ['-C', rem, 'show', 'main:init.md'], { encoding: 'utf-8' })).toBe('+1\tbase\n');
+      expect(execFileSync('git', ['-C', nb, 'diff', '--cached', '--name-only'], { encoding: 'utf-8' }).trim()).toBe('');
+
+      // Status receipt written and gitignored.
+      const status = readFileSync(join(nb, '.nb-backup.status'), 'utf-8');
+      expect(status).toMatch(/^\d{4}-\d{2}-\d{2}T\S+\tcommit_rc=[1-9]\d*\tpush_rc=0\tdirty=\d+\n$/);
+      const ignored = execFileSync('git', ['-C', nb, 'status', '--porcelain', '--ignored'], { encoding: 'utf-8' });
+      expect(ignored).toMatch(/^!! \.nb-backup\.status$/m);
+      expect(ignored).toMatch(/^!! \.nb-digest\.txt$/m);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test('COMMIT_FAILED=1 && PUSH_FAILED=1 logs both failures and writes both non-zero rcs', () => {
+    const base = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-725-both-'));
+    const nb = join(base, 'nb');
+    try {
+      mkdirSync(nb);
+      execFileSync('git', ['init', '-q', '-b', 'main', nb]);
+      execFileSync('git', ['-C', nb, 'config', 'user.email', 't@t']);
+      execFileSync('git', ['-C', nb, 'config', 'user.name', 't']);
+      execFileSync('git', ['-C', nb, 'remote', 'add', 'origin', join(base, 'missing-remote.git')]);
+      writeFileSync(join(nb, 'init.md'), '+1\tbase\n');
+      execFileSync('git', ['-C', nb, 'add', '.']);
+      execFileSync('git', ['-C', nb, 'commit', '-qm', 'init']);
+      writeFileSync(join(nb, 'straggler.md'), '+1\tunsaved\n');
+      writeFileSync(join(nb, '.git', 'HEAD.lock'), 'stale\n');
+
+      const r = spawnSync('bash', [script], { env: envWith(nb), encoding: 'utf-8' });
+      const log = readFileSync(join(nb, '.nb-backup.log'), 'utf-8');
+      expect(r.status).toBe(1);
+      expect(log).toContain('BACKUP INCOMPLETE — commit failed and push failed');
+      expect(log).not.toContain('pushed main OK');
+      const status = readFileSync(join(nb, '.nb-backup.status'), 'utf-8');
+      expect(status).toMatch(/^\d{4}-\d{2}-\d{2}T\S+\tcommit_rc=[1-9]\d*\tpush_rc=[1-9]\d*\tdirty=\d+\n$/);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test('writes safe nightly .nb-digest.txt postcard, strips control chars, honors NB_BACKUP_DIGEST=0 and symlink guard', async () => {
+    const { createHash } = await import('node:crypto');
+    const idOf = (t: string) =>
+      createHash('sha1').update(t.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim()).digest('hex').slice(0, 6);
+
+    const goodText = 'run npm run build before vitest';
+    const goodId = idOf(goodText);
+    const badText = 'old tip \x1b[31mRED\x1b[0m\x07INJECT';
+    const badId = idOf(badText);
+    const goneId = 'dead00';
+    const nowIso = new Date().toISOString();
+
+    writeFileSync(join(dir, 'build.md'), `# desc: build tips\n+3\t${goodText}\n-1\t${badText}\n`);
+    writeFileSync(
+      join(dir, '.nb-usage.log'),
+      [
+        `${nowIso}\tbuild\tadd\tok\t5ms\ts1\t${goodId}\taccepted\t\t\t\t\t\t\t\t0\t\t`,
+        `${nowIso}\tbuild\tvote\tok\t2ms\ts1\t${goodId}\tup\t\t\t\t\t\t\t\t0\t\t`,
+        `${nowIso}\tbuild\tvote\tok\t2ms\ts1\t${badId}\tdown\t\t\t\t\t\t\t\t0\t\t`,
+        `${nowIso}\tbuild\tvote\tok\t2ms\ts1\t${goneId}\tdown\t\t\t\t\t\t\t\t0\t\t`,
+        `${nowIso}\tbuild\tadd\tok\t3ms\ts1\t\tdedup-blocked\t${goodId}\t\t\t\t\t\t\t0\t\t`,
+      ].join('\n') + '\n',
+    );
+
+    // Healthy non-TTY cron run: quiet stdout, writes postcard.
+    const r = spawnSync('bash', [script], { env: envWith(dir), encoding: 'utf-8' });
+    expect(r.status).toBe(0);
+    expect(r.stdout).toBe('');
+    const digest = readFileSync(join(dir, '.nb-digest.txt'), 'utf-8');
+    expect(digest).toMatch(/^What your AI learned \(\d{4}-\d{2}-\d{2}\):/);
+    expect(digest).toContain('1 added, 3 votes (1 up, 2 down)');
+    expect(digest).toContain(`[+3] build: ${goodText}`);
+    expect(digest).toContain(`[${badId}] build: old tip RED INJECT`);
+    expect(digest).not.toContain('\x1b');
+    expect(digest).not.toContain('\x07');
+    expect(digest).toContain(`[${goneId}] (evicted/moved)`);
+    expect(digest).toContain('Near-duplicates flagged: 1.');
+    expect(digest).toContain('Backup: OK');
+    // Digest never dirties git status.
+    expect(execFileSync('git', ['-C', dir, 'status', '--porcelain'], { encoding: 'utf-8' }).trim()).toBe('');
+
+    // NB_BACKUP_PRINT_DIGEST=1 prints postcard to stdout.
+    const rPrint = spawnSync('bash', [script], { env: envWith(dir, { NB_BACKUP_PRINT_DIGEST: '1' }), encoding: 'utf-8' });
+    expect(rPrint.status).toBe(0);
+    expect(rPrint.stdout).toBe(digest);
+
+    // NB_BACKUP_DIGEST=0 skips writing postcard.
+    unlinkSync(join(dir, '.nb-digest.txt'));
+    const rOff = spawnSync('bash', [script], { env: envWith(dir, { NB_BACKUP_DIGEST: '0' }), encoding: 'utf-8' });
+    expect(rOff.status).toBe(0);
+    expect(existsSync(join(dir, '.nb-digest.txt'))).toBe(false);
+
+    // Symlinked .nb-digest.txt is never followed and never fails the backup exit code.
+    const outside = mkdtempSync(join(tmpdir(), 'agent-notebook-digest-sym-'));
+    try {
+      const victim = join(outside, 'victim.txt');
+      writeFileSync(victim, 'KEEP\n');
+      symlinkSync(victim, join(dir, '.nb-digest.txt'));
+      const rSym = spawnSync('bash', [script], { env: envWith(dir), encoding: 'utf-8' });
+      expect(rSym.status).toBe(0);
+      expect(readFileSync(victim, 'utf-8')).toBe('KEEP\n');
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
     }
   });
 });

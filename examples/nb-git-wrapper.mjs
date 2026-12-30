@@ -89,9 +89,10 @@ const MUTATING = new Set(['add', 'vote', 'merge', 'rm', 'split', 'move', 'descri
 
 // The transient runtime surface NB_DIR accumulates that must never enter history:
 // the churning usage log and its sidecar/temp files (.nb-usage.log*), the lock,
-// any *.tmp, retrospective sentinels (.retro-*), and backup logs (.nb-backup.*).
+// any *.tmp, retrospective sentinels (.retro-*), backup logs/status (.nb-backup.*),
+// and the nightly postcard (.nb-digest.txt).
 // Kept in sync with the git-versioning recipe in docs/harness-setup.md.
-const DEFAULT_GITIGNORE = ['.nb-usage.log*', '.nb.lock', '*.tmp', '.retro-*', '.nb-backup.*'];
+const DEFAULT_GITIGNORE = ['.nb-usage.log*', '.nb.lock', '*.tmp', '.retro-*', '.nb-backup.*', '.nb-digest.txt'];
 
 // Inherited GIT_* vars pin git to another repo/worktree/index and would override
 // our `-C <NB_DIR>`. If `nb` is ever invoked from inside a git hook (e.g. a
