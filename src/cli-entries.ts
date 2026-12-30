@@ -89,14 +89,16 @@ function requireExistingShelf(dir: string, shelf: string): void {
  * line, so a reader filtering on the `note: created new shelf` prefix drops it all.
  */
 function writeCreatedNote(shelf: string, sim: string[], consolidateId?: string, undescribed = false): void {
+  const safeShelf = escapeDiskName(shelf);
+  const safeSim = sim.map(escapeDiskName);
   process.stderr.write(
-    `note: created new shelf "${shelf}"` +
-      (sim.length > 0
-        ? `; existing shelves with overlapping names: ${sim.join(', ')}` +
-          (consolidateId ? ` — if it is the same subject, consolidate with: nb move ${shelf} ${sim[0]} ${consolidateId}` : '')
+    `note: created new shelf "${safeShelf}"` +
+      (safeSim.length > 0
+        ? `; existing shelves with overlapping names: ${safeSim.join(', ')}` +
+          (consolidateId ? ` — if it is the same subject, consolidate with: nb move ${safeShelf} ${safeSim[0]} ${consolidateId}` : '')
         : '') +
       (undescribed
-        ? `; it has no description, so the index shows its top lesson. Say when to open the shelf: nb describe ${shelf} "<when to open this shelf>"`
+        ? `; it has no description, so the index shows its top lesson. Say when to open the shelf: nb describe ${safeShelf} "<when to open this shelf>"`
         : '') +
       '\n',
   );

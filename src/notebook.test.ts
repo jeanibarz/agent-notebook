@@ -160,6 +160,7 @@ import {
   dedupKey,
   entryId,
   similarity,
+  overlappingShelves,
   getDescription,
   getMetaValue,
   isMetaLine,
@@ -7495,5 +7496,84 @@ describe('writeEntries byte cap, CRLFCRLF conflict markers, and listNotebooks de
     const rows = listNotebooks(dir).rows;
     expect(rows.find((r) => r.shelf === 'd')?.desc).toBe('good FAKE TAB LS PS');
     expect(rows.find((r) => r.shelf === 'vt')?.desc).toBe('keep\u000bvt\u000cff');
+  });
+});
+
+describe('score clamping, overlappingShelves filtering, META_RE/setMetaValue/getDescription, empty desc, and NaN limit (issue #708)', () => {
+  test('clamps >=1e21 and beyond-safe-integer scores without scientific-notation round-trip corruption', async () => {
+    const file = join(dir, 'score.md');
+    writeFileSync(
+      file,
+      '1000000000000000000000\tbig lesson\n-1000000000000000000000\tneg lesson\n+1\tother lesson\n',
+      'utf-8',
+    );
+    const before = readShelf(dir, 'score').entries;
+    expect(before[0]?.score).toBe(Number.MAX_SAFE_INTEGER);
+    expect(before[1]?.score).toBe(-Number.MAX_SAFE_INTEGER);
+    const res = await vote(dir, 'score', 'other lesson', 1);
+    expect(res.score).toBe(2);
+    const raw = readFileSync(file, 'utf-8');
+    expect(raw).not.toContain('e+');
+    expect(raw).toContain(`+${Number.MAX_SAFE_INTEGER}\tbig lesson`);
+    expect(raw).toContain(`-${Number.MAX_SAFE_INTEGER}\tneg lesson`);
+    // Voting +1 on MAX_SAFE_INTEGER stays clamped in plain base-10.
+    expect((await vote(dir, 'score', 'big lesson', 1)).score).toBe(Number.MAX_SAFE_INTEGER);
+    expect(readShelf(dir, 'score').entries.find((e) => e.text === 'big lesson')?.score).toBe(Number.MAX_SAFE_INTEGER);
+  });
+
+  test('overlappingShelves skips invalid non-shelf filenames', () => {
+    writeFileSync(join(dir, 'alpha-beta-\x1b[31mevil.md'), '+1\tbad\n', 'utf-8');
+    writeFileSync(join(dir, 'alpha-beta-good.md'), '+1\tok\n', 'utf-8');
+    expect(overlappingShelves(dir, 'alpha-beta')).toEqual(['alpha-beta-good']);
+  });
+
+  test('META_RE uses horizontal whitespace, setMetaValue validates key and strips CR/LF, and getDescription strips trailing CR', () => {
+    expect(isMetaLine('#\ndesc: x')).toBe(false);
+    expect(isMetaLine('#\rdesc: x')).toBe(false);
+    expect(isMetaLine('#\u2028desc: x')).toBe(false);
+    expect(isMetaLine('# desc:\nx')).toBe(false);
+    expect(getMetaValue(['# desc:\rx'], 'desc')).toBe('\rx');
+    expect(isMetaLine('#\tdesc:\thello')).toBe(true);
+
+    expect(() => setMetaValue([], 'DESC', 'x')).toThrow(/invalid metadata key/);
+    expect(() => setMetaValue([], 'bad key', 'x')).toThrow(/invalid metadata key/);
+    expect(setMetaValue([], 'desc', 'ok\n+99\tforged')).toEqual(['# desc: ok +99\tforged']);
+    expect(setMetaValue(['# desc: old'], 'desc', '  \r\n  ')).toEqual([]);
+
+    writeFileSync(join(dir, 'crlfd.md'), '# desc: hello world\r\r\n+1\tlesson\r\r\n', 'utf-8');
+    expect(getDescription(dir, 'crlfd')).toBe('hello world');
+  });
+
+  test('whitespace- or invisible-only # desc: normalizes to null and hides 0-lesson shelves (FR-LIST-004)', () => {
+    writeFileSync(join(dir, 'onlyws.md'), '# desc:    \n', 'utf-8');
+    writeFileSync(join(dir, 'onlyzw.md'), '# desc: \u200b\t\r\n', 'utf-8');
+    writeFileSync(join(dir, 'withlesson.md'), '# desc: \u200b   \n+1\tlesson\n', 'utf-8');
+    writeFileSync(join(dir, 'onlyvt.md'), '# desc: \u000b\u000c\n', 'utf-8');
+
+    expect(showJson(dir, 'onlyws').description).toBeNull();
+    expect(showJson(dir, 'onlyzw').description).toBeNull();
+    expect(showJson(dir, 'withlesson').description).toBeNull();
+    const rows = listNotebooks(dir).rows;
+    expect(rows.find((r) => r.shelf === 'onlyws')).toBeUndefined();
+    expect(rows.find((r) => r.shelf === 'onlyzw')).toBeUndefined();
+    expect(rows.find((r) => r.shelf === 'withlesson')).toMatchObject({ desc: null, auto: 'lesson' });
+    // VT/FF stays visible in listNotebooks so nb brief can escape it per FR-BRIEF-003.
+    expect(rows.find((r) => r.shelf === 'onlyvt')?.desc).toBe('\u000b\u000c');
+  });
+
+  test('listNotebooks, search, and staleCandidates treat limit: NaN as unbounded instead of []', async () => {
+    await addEntry(dir, 's1', 'needle alpha');
+    await addEntry(dir, 's2', 'needle beta');
+    const listing = listNotebooks(dir, { limit: Number.NaN });
+    expect(listing.rows).toHaveLength(2);
+    expect(listing.total).toBe(2);
+
+    const found = search(dir, 'needle', { limit: Number.NaN });
+    expect(found.groups).toHaveLength(2);
+    expect(found.total).toBe(2);
+
+    const stale = staleCandidates(dir, 's1', Number.NaN);
+    expect(stale.entries).toHaveLength(1);
+    expect(stale.total).toBe(1);
   });
 });

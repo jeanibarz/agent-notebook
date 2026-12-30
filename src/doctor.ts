@@ -174,6 +174,13 @@ export function doctor(dir: string): DoctorReport {
       seenKeys.add(key);
       if (!SCORED_LINE_RE.test(line)) {
         findings.push({ code: 'bad-score', shelf, line: n, message: 'line has no valid `<score>\\t` prefix (the score is read leniently or as 0)' });
+      } else if (!Number.isSafeInteger(Number.parseInt(line.slice(0, tab), 10))) {
+        findings.push({
+          code: 'bad-score',
+          shelf,
+          line: n,
+          message: `score exceeds safe integer range (±${Number.MAX_SAFE_INTEGER}) and will be clamped on write`,
+        });
       }
       if (text.length > maxLen) {
         findings.push({ code: 'lesson-too-long', shelf, line: n, message: `lesson is ${text.length} chars; cap is ${maxLen}` });

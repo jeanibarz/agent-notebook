@@ -154,3 +154,22 @@ describe('doctor linear CR trimming (issue #703)', () => {
     );
   });
 });
+
+describe('doctor out-of-range integer scores (issue #708)', () => {
+  test('flags scores outside safe integer range as bad-score and accepts bounds', () => {
+    writeFileSync(
+      join(dir, 'scores.md'),
+      [
+        `${Number.MAX_SAFE_INTEGER}\tmax ok`,
+        `-${Number.MAX_SAFE_INTEGER}\tmin ok`,
+        '9007199254740992\ttoo high',
+        '-9007199254740992\ttoo low',
+        '1000000000000000000000\tsci high',
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+    const bad = doctor(dir).findings.filter((f) => f.code === 'bad-score');
+    expect(bad.map((f) => f.line)).toEqual([3, 4, 5]);
+    expect(bad[0]?.message).toContain('safe integer range');
+  });
+});
