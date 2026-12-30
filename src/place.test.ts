@@ -810,6 +810,19 @@ describe('issue #706 CLI regressions (case-clash hint, non-file isNbOwnFile left
     });
     expect(asJson.status).toBe(1);
     expect(JSON.parse(asJson.stdout)).toMatchObject({ kind: 'shared', removed: false, left: oldDir });
+
+    // 0-shelf .old-* holding only a non-file .nb-usage.log dir is still surfaced by `nb place` (#706).
+    unlinkSync(join(oldDir, 'notes.md'));
+    const placeOut = spawnSync(process.execPath, [CLI, 'place'], {
+      cwd: tmp,
+      env: childEnv({ NB_PROJECT_SLUG: 'p' }),
+      encoding: 'utf-8',
+      timeout: 20_000,
+    });
+    expect(placeOut.status).toBe(0);
+    expect(placeOut.stdout).toContain('.nb-usage.log');
+    expect(placeOut.stdout).toContain('.old-p-999999-0123456789abcdef');
+    expect(placeOut.stdout).toContain('move or remove those entries');
   });
 
   test('renderPlace and nb place own match @<oldName> case-insensitively', () => {

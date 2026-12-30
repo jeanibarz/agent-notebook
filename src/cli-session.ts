@@ -334,6 +334,23 @@ export function placeJson(p: Place, layout: LayoutRead): object {
   };
 }
 
+function leftoverNonShelfEntries(dir: string, kept: readonly { shelf: string }[] = []): string[] {
+  const isRegular = (p: string): boolean => {
+    try {
+      return lstatSync(p).isFile();
+    } catch {
+      return false;
+    }
+  };
+  try {
+    return readdirSync(dir)
+      .filter((n) => n !== '.nb.lock' && !(isNbOwnFile(n) && isRegular(join(dir, n))) && !kept.some((k) => `${k.shelf}.md` === n))
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
 /** The plain `nb place` text (FR-PLACE-002). Folder names are already `[a-z0-9._-]`; paths are cleaned of control characters. */
 export function renderPlace(p: Place, layout: LayoutRead): string {
   const clean = escapeDiskName;
@@ -372,11 +389,20 @@ export function renderPlace(p: Place, layout: LayoutRead): string {
     lines.push(p.folders.length === 0 ? `project folders: none (in ${clean(p.projectsDir)})` : `project folders (${p.folders.length}): ${p.folders.join(', ')}`);
   }
   for (const u of unfinishedOf(p)) {
-    lines.push(
-      u.inProgress
-        ? `  a move of this project is in progress: ${escapeDiskName(u.dir)}`
-        : `  an earlier \`nb place shared\` stopped halfway and left ${shelfCount(u.shelves.length)} in ${escapeDiskName(u.dir)}; nothing is lost. Do not delete that folder; run \`nb place shared\` to finish.`,
-    );
+    if (u.inProgress) {
+      lines.push(`  a move of this project is in progress: ${escapeDiskName(u.dir)}`);
+    } else if (u.shelves.length > 0) {
+      lines.push(
+        `  an earlier \`nb place shared\` stopped halfway and left ${shelfCount(u.shelves.length)} in ${escapeDiskName(u.dir)}; nothing is lost. Do not delete that folder; run \`nb place shared\` to finish.`,
+      );
+    } else {
+      const extra = leftoverNonShelfEntries(u.dir);
+      lines.push(
+        extra.length > 0
+          ? `  an earlier \`nb place shared\` stopped halfway and left ${extra.map(escapeDiskName).join(', ')} in ${escapeDiskName(u.dir)}; move or remove those entries, then run \`nb place shared\` to finish.`
+          : `  an earlier \`nb place shared\` left an empty folder ${escapeDiskName(u.dir)}; run \`nb place shared\` to remove it.`,
+      );
+    }
   }
   const ll = layoutLine(layout);
   if (ll !== null) lines.push(ll);
@@ -407,7 +433,7 @@ export function unfinishedOf(p: Place): ReturnType<typeof unfinishedMoves> {
   // The same rule as `hasUnfinished`, so a folder listed here is one `nb place shared` finishes.
   if (st === null || st.name === '' || (st.source !== 'env' && st.source !== 'remote')) return [];
   try {
-    return unfinishedMoves(p.projectsDir, st.name).filter((u) => u.inProgress || u.shelves.length > 0);
+    return unfinishedMoves(p.projectsDir, st.name);
   } catch (e) {
     const code = (e as NodeJS.ErrnoException)?.code;
     if (code === 'ENOENT' || code === 'ENOTDIR') return [];
@@ -656,23 +682,7 @@ export async function handlePlace(call: SessionCall): Promise<CommandOutcome> {
           k.why.startsWith('would be too long in the shared notebook') ||
           k.why === 'would not be a valid shelf name in the shared notebook',
       );
-      let leftoverEntries: string[] = [];
-      if (r.left !== undefined) {
-        const isRegular = (p: string): boolean => {
-          try {
-            return lstatSync(p).isFile();
-          } catch {
-            return false;
-          }
-        };
-        try {
-          leftoverEntries = readdirSync(rawWhere)
-            .filter((n) => n !== '.nb.lock' && !(isNbOwnFile(n) && isRegular(join(rawWhere, n))) && !r.kept.some((k) => `${k.shelf}.md` === n))
-            .sort();
-        } catch {
-          // vanished or unreadable: fall back to the message below
-        }
-      }
+      const leftoverEntries = r.left !== undefined ? leftoverNonShelfEntries(rawWhere, r.kept) : [];
       if (unresumableKept.length > 0 || leftoverEntries.length > 0) {
         const fixes: string[] = [];
         if (unresumableKept.length > 0) {
