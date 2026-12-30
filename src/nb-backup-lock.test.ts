@@ -1738,4 +1738,114 @@ printf 'rc=%s fail=%s held=%s exists=%s' "$rc" "$GIT_LOCK_FAIL" "$GIT_LOCK_HELD"
       rmSync(base, { recursive: true, force: true });
     }
   });
+
+  test.skipIf(process.platform === 'win32' || !hasFlock)('O_NOFOLLOW lock helper blocks dangling symlink, existing symlink, and FIFO swapped after check_lock_file, with pure-bash fallback (#719)', () => {
+    const hasPython3 = spawnSync('python3', ['-I', '-c', 'import os; raise SystemExit(0 if hasattr(os, "O_NOFOLLOW") else 1)'], { stdio: 'ignore' }).status === 0;
+    const base = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-719-'));
+    try {
+      const outside = join(base, 'outside');
+      const bin = join(base, 'bin');
+      mkdirSync(outside);
+      mkdirSync(bin);
+      const lockPath = join(dir, '.nb-backup.lock');
+      const baseEnv: NodeJS.ProcessEnv = { ...process.env, NB_DIR: dir, XDG_RUNTIME_DIR: '/nonexistent' };
+
+      if (hasPython3) {
+        const realPython3 = execFileSync('bash', ['-c', 'command -v python3'], { encoding: 'utf-8' }).trim();
+        const dangling = join(outside, 'created-via-race.txt');
+        const victim = join(outside, 'victim.txt');
+        writeFileSync(victim, 'UNTOUCHED\n');
+
+        // Race simulation: plant a dangling symlink right AFTER bash's check_lock_file
+        // passed on an absent LOCK_FILE, then exec the real python3 O_NOFOLLOW opener.
+        writeFileSync(
+          join(bin, 'python3'),
+          `#!/bin/sh
+if [ ! -e "${lockPath}" ] && [ ! -L "${lockPath}" ]; then
+  ln -s "${dangling}" "${lockPath}"
+fi
+exec "${realPython3}" "$@"
+`,
+          { mode: 0o755 },
+        );
+        const rDang = spawnSync('bash', [script], {
+          env: { ...baseEnv, PATH: `${bin}:${process.env.PATH ?? ''}` },
+          encoding: 'utf-8',
+          timeout: 5000,
+        });
+        expect(rDang.status).toBe(1);
+        expect(rDang.stderr).toContain('refusing to open lock file');
+        expect(existsSync(dangling)).toBe(false);
+        unlinkSync(lockPath);
+
+        // Same race with symlink to an existing file: must never modify or truncate target.
+        writeFileSync(
+          join(bin, 'python3'),
+          `#!/bin/sh
+if [ ! -e "${lockPath}" ] && [ ! -L "${lockPath}" ]; then
+  ln -s "${victim}" "${lockPath}"
+fi
+exec "${realPython3}" "$@"
+`,
+          { mode: 0o755 },
+        );
+        const rSym = spawnSync('bash', [script], {
+          env: { ...baseEnv, PATH: `${bin}:${process.env.PATH ?? ''}` },
+          encoding: 'utf-8',
+          timeout: 5000,
+        });
+        expect(rSym.status).toBe(1);
+        expect(rSym.stderr).toContain('refusing to open lock file');
+        expect(readFileSync(victim, 'utf-8')).toBe('UNTOUCHED\n');
+        unlinkSync(lockPath);
+
+        // Same race with FIFO: must refuse promptly without hanging.
+        writeFileSync(
+          join(bin, 'python3'),
+          `#!/bin/sh
+if [ ! -e "${lockPath}" ] && [ ! -L "${lockPath}" ]; then
+  mkfifo "${lockPath}"
+fi
+exec "${realPython3}" "$@"
+`,
+          { mode: 0o755 },
+        );
+        const rFifo = spawnSync('bash', [script], {
+          env: { ...baseEnv, PATH: `${bin}:${process.env.PATH ?? ''}` },
+          encoding: 'utf-8',
+          timeout: 5000,
+        });
+        expect(rFifo.signal).toBeNull();
+        expect(rFifo.status).toBe(1);
+        expect(rFifo.stderr).toContain('refusing to open lock file');
+        unlinkSync(lockPath);
+
+        // Normal uncontended run succeeds, creates a regular 0600 lock file, and leaves lock free.
+        const rOk = spawnSync('bash', [script], { env: baseEnv, encoding: 'utf-8', timeout: 5000 });
+        expect(rOk.status).toBe(0);
+        expect(lstatSync(lockPath).isFile()).toBe(true);
+        expect(lockIsFree(lockPath)).toBe(true);
+        unlinkSync(lockPath);
+      }
+
+      // Pure-bash fallback when python3 is unavailable/unusable (e.g. macOS xcrun stub exiting 1):
+      // still acquires lock and exits 0 normally, and still refuses an existing dangling symlink.
+      writeFileSync(join(bin, 'python3'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+      const fallbackEnv: NodeJS.ProcessEnv = { ...baseEnv, PATH: `${bin}:${process.env.PATH ?? ''}` };
+      const rFbOk = spawnSync('bash', [script], { env: fallbackEnv, encoding: 'utf-8', timeout: 5000 });
+      expect(rFbOk.status).toBe(0);
+      expect(existsSync(lockPath)).toBe(true);
+      expect(lockIsFree(lockPath)).toBe(true);
+      unlinkSync(lockPath);
+
+      const fbDangling = join(outside, 'fb-missing.txt');
+      symlinkSync(fbDangling, lockPath);
+      const rFbDang = spawnSync('bash', [script], { env: fallbackEnv, encoding: 'utf-8', timeout: 5000 });
+      expect(rFbDang.status).toBe(1);
+      expect(rFbDang.stderr).toContain('refusing to open lock file');
+      expect(existsSync(fbDangling)).toBe(false);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
 });
