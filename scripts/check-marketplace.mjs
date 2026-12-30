@@ -188,6 +188,9 @@ async function main(argv) {
   else if (!rel.ok) throw new Error(`${apiUrl} answered HTTP ${rel.status}`);
   else {
     const release = await rel.json();
+    if (release === null || typeof release !== 'object' || Array.isArray(release)) {
+      throw new Error(`${apiUrl} returned an unexpected release payload`);
+    }
     if (release.draft !== false) errors.push(`release v${V} is a draft: only a published release may be named here`);
     if (release.prerelease !== V.includes('-')) errors.push(`release v${V} has prerelease=${release.prerelease} but version ${V} ${V.includes('-') ? 'has' : 'has no'} "-", so it must be ${V.includes('-')}`);
   }

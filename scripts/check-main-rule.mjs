@@ -131,6 +131,16 @@ function hasRelNext(params) {
   return false;
 }
 
+function matchesBranchPath(pathname, initPathname) {
+  if (pathname === initPathname) return true;
+  const marker = '/rules/branches/';
+  const idx = initPathname.indexOf(marker);
+  if (idx === -1) return false;
+  const prefix = initPathname.slice(0, idx + marker.length);
+  if (!pathname.startsWith(prefix)) return false;
+  return pathname.slice(prefix.length).replace(/%2f/gi, '/') === initPathname.slice(prefix.length);
+}
+
 function nextLink(header, currentUrl, initialUrl) {
   if (!header) return null;
   const init = new URL(initialUrl);
@@ -145,7 +155,8 @@ function nextLink(header, currentUrl, initialUrl) {
     } catch {
       cannotTell(`invalid Link rel="next" URL ${JSON.stringify(m[1])}.`);
     }
-    if (next.origin !== init.origin || next.pathname !== init.pathname) {
+    next.hash = '';
+    if (next.origin !== init.origin || !matchesBranchPath(next.pathname, init.pathname)) {
       cannotTell(`Link rel="next" URL ${JSON.stringify(next.href)} leaves ${init.origin}${init.pathname}.`);
     }
     return next.href;
@@ -160,11 +171,12 @@ async function readRulesPage(url, headers, retryMs) {
     let body;
     let link;
     try {
-      const res = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(30_000) });
+      const res = await fetch(url, { headers, redirect: 'manual', signal: AbortSignal.timeout(30_000) });
       if (res.status === 200) {
         body = await res.text();
         link = res.headers.get('link');
       } else {
+        await res.body?.cancel().catch(() => {});
         last = `HTTP ${res.status}`;
         // 404 (no such repository, or one this token cannot see), 401 and 403 without a
         // rate limit do not change on a retry. GitHub marks a rate limit on a 403 with no
@@ -191,10 +203,17 @@ async function readRulesPage(url, headers, retryMs) {
 /** All pages of branch rules, following bounded same-origin rel="next" links. */
 async function readRules(initialUrl, headers, retryMs) {
   const all = [];
+  const init = new URL(initialUrl);
+  const visitKey = (href) => {
+    const u = new URL(href);
+    u.hash = '';
+    u.pathname = init.pathname;
+    return u.href;
+  };
   const visited = new Set();
   let url = initialUrl;
   for (let page = 1; page <= MAX_PAGES; page++) {
-    visited.add(url);
+    visited.add(visitKey(url));
     const { data, link } = await readRulesPage(url, headers, retryMs);
     if (!Array.isArray(data) || data.some((r) => r === null || typeof r !== 'object' || typeof r.type !== 'string')) {
       cannotTell(`${url} did not answer with a list of rules that each have a type.`);
@@ -202,7 +221,7 @@ async function readRules(initialUrl, headers, retryMs) {
     all.push(...data);
     const next = nextLink(link, url, initialUrl);
     if (next === null) return all;
-    if (visited.has(next)) cannotTell(`pagination loop detected at ${next}.`);
+    if (visited.has(visitKey(next))) cannotTell(`pagination loop detected at ${next}.`);
     url = next;
   }
   return cannotTell(`could not read the rules of the branch from ${initialUrl} (exceeded ${MAX_PAGES} pages).`);

@@ -153,6 +153,34 @@ describe('check-main-rule.mjs lets a release through when main requires a pull r
       const r = await check(FAST);
       expect(r.code, link).toBe(1);
     }
+
+    // Fragment changes on identical pagination URLs still trip loop detection on page 1 (#714).
+    withReplies({ body: JSON.stringify([rule('deletion')]), headers: { link: `<${api}/repos/o/r/rules/branches/main?per_page=100#frag>; rel="next"` } });
+    const fragLoop = await check(FAST);
+    expect(fragLoop.code).toBe(2);
+    expect(fragLoop.stdout).toContain('pagination loop detected');
+    expect(seen).toHaveLength(1);
+
+    // Percent-encoded slashes (%2F) match slash-containing branch names while traversal stays blocked (#714).
+    withReplies(
+      { body: JSON.stringify([rule('deletion')]), headers: { link: `<${api}/repos/o/r/rules/branches/release%2Fv1?per_page=100&page=2>; rel="next"` } },
+      { body: JSON.stringify([rule('pull_request')]) },
+    );
+    const slashOk = await check(['--repo', 'o/r', '--branch', 'release/v1', '--retry-ms', '0']);
+    expect(slashOk.code, slashOk.stdout + slashOk.stderr).toBe(0);
+    expect(seen).toHaveLength(2);
+
+    withReplies({ body: JSON.stringify([rule('deletion')]), headers: { link: `<${api}/repos/o/r/rules/branches/release%2F..%2Fv1?per_page=100&page=2>; rel="next"` } });
+    const slashBad = await check(['--repo', 'o/r', '--branch', 'release/v1', '--retry-ms', '0']);
+    expect(slashBad.code).toBe(2);
+    expect(slashBad.stdout).toContain('leaves');
+
+    // Toggling literal `/` and `%2F` on the same query still trips loop detection on page 1 (#714).
+    withReplies({ body: JSON.stringify([rule('deletion')]), headers: { link: `<${api}/repos/o/r/rules/branches/release%2Fv1?per_page=100>; rel="next"` } });
+    const slashLoop = await check(['--repo', 'o/r', '--branch', 'release/v1', '--retry-ms', '0']);
+    expect(slashLoop.code).toBe(2);
+    expect(slashLoop.stdout).toContain('pagination loop detected');
+    expect(seen).toHaveLength(1);
   });
 });
 
@@ -218,10 +246,10 @@ describe('check-main-rule.mjs: an answer it could not read is neither ok nor a r
     expect(seen).toHaveLength(4);
   });
 
-  test('a redirect is not followed: it is asked for four times, then exit 2', async () => {
+  test('a redirect is not followed: it fails immediately without retry, then exit 2', async () => {
     withReplies({ status: 302, body: '', headers: { location: `${api}/elsewhere` } });
-    expectCannotTell(await check(FAST), 'could not read the rules of the branch');
-    expect(seen.map((s) => s.url)).toEqual(Array(4).fill('/repos/o/r/rules/branches/main?per_page=100'));
+    expectCannotTell(await check(FAST), '(HTTP 302)');
+    expect(seen.map((s) => s.url)).toEqual(['/repos/o/r/rules/branches/main?per_page=100']);
   });
 
   test('a 403 that is not a rate limit is not tried again', async () => {

@@ -420,9 +420,10 @@ describe('the build refuses what it should not pack (FR-PLUGIN-001, issue #559)'
 
     const empty = Buffer.alloc(0);
     expect(() => readPluginZip(buildRaw([{ name: 'package.json', data: Buffer.from('{}') }, { name: 'PACKAGE.JSON', data: Buffer.from('{}') }]))).toThrow(/duplicate zip entry/);
-    expect(() => readPluginZip(buildRaw([{ name: 'caf\u00e9.txt', data: Buffer.from('a') }, { name: 'cafe\u0301.txt', data: Buffer.from('b') }]))).toThrow(/duplicate zip entry/);
-    expect(() => readPluginZip(buildRaw([{ name: 'Caf\u00e9/', data: empty, mode: 0o040755 }, { name: 'cafe\u0301/f.txt', data: Buffer.from('b') }]))).not.toThrow();
-    expect(() => readPluginZip(buildRaw([{ name: 'Caf\u00e9', data: Buffer.from('a') }, { name: 'cafe\u0301/f.txt', data: Buffer.from('b') }]))).toThrow(/collides/);
+    expect(() => readPluginZip(buildRaw([{ name: 'caf\u00e9.txt', data: Buffer.from('a'), flags: 0x0800 }, { name: 'cafe\u0301.txt', data: Buffer.from('b'), flags: 0x0800 }]))).toThrow(/duplicate zip entry/);
+    expect(() => readPluginZip(buildRaw([{ name: 'Caf\u00e9/', data: empty, mode: 0o040755, flags: 0x0800 }, { name: 'cafe\u0301/f.txt', data: Buffer.from('b'), flags: 0x0800 }]))).not.toThrow();
+    expect(() => readPluginZip(buildRaw([{ name: 'Caf\u00e9', data: Buffer.from('a'), flags: 0x0800 }, { name: 'cafe\u0301/f.txt', data: Buffer.from('b'), flags: 0x0800 }]))).toThrow(/collides/);
+    expect(() => readPluginZip(buildRaw([{ name: 'caf\u00e9.txt', data: Buffer.from('a') }]))).toThrow(/without UTF-8 flag/);
     expect(() => readPluginZip(buildRaw([{ name: 'a', data: Buffer.from('x') }, { name: 'a/b', data: Buffer.from('y') }]))).toThrow(/collides/);
     expect(() => readPluginZip(buildRaw([{ name: 'a/b', data: Buffer.from('y') }, { name: 'A', data: Buffer.from('x') }]))).toThrow(/collides/);
     expect(() => readPluginZip(buildRaw([{ name: 'a', data: Buffer.from('x') }, { name: 'a/', data: empty, mode: 0o040755 }]))).toThrow(/collides/);

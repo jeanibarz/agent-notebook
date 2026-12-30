@@ -68,7 +68,9 @@ if (cmd === 'modes' && a.length === 1) {
   console.log(`ok: ${want.length} installed files equal the built ones`);
 } else if (cmd === 'installed' && a.length === 3) {
   // Not a check: prints one field of one plugin of `claude plugin list --json`, or "absent".
-  const found = JSON.parse(readFileSync(a[0], 'utf-8')).find((p) => p.id === a[1]);
+  const list = parseJson(readFileSync(a[0], 'utf-8'));
+  if (!Array.isArray(list)) fail(`expected a JSON array in ${a[0]}`);
+  const found = list.find((p) => p !== null && typeof p === 'object' && p.id === a[1]);
   console.log(found && Object.prototype.hasOwnProperty.call(found, a[2]) && found[a[2]] !== undefined ? String(found[a[2]]) : 'absent');
 } else if (cmd === 'validate' && a.length === 1) {
   const out = readFileSync(a[0], 'utf-8');
@@ -115,12 +117,13 @@ if (cmd === 'modes' && a.length === 1) {
     // and an empty record of enabled plugins. Take those out; the rest must be what was there.
     const rest = structuredClone(cj);
     const own = [];
-    if (isPlain(rest.extraKnownMarketplaces) && name in rest.extraKnownMarketplaces && !(bj.extraKnownMarketplaces && name in bj.extraKnownMarketplaces)) {
+    const ownKey = (o, k) => isPlain(o) && Object.prototype.hasOwnProperty.call(o, k);
+    if (isPlain(rest) && ownKey(rest.extraKnownMarketplaces, name) && !ownKey(isPlain(bj) ? bj.extraKnownMarketplaces : undefined, name)) {
       delete rest.extraKnownMarketplaces[name];
       own.push(`extraKnownMarketplaces.${name}`);
-      if (Object.keys(rest.extraKnownMarketplaces).length === 0 && !('extraKnownMarketplaces' in bj)) delete rest.extraKnownMarketplaces;
+      if (Object.keys(rest.extraKnownMarketplaces).length === 0 && !ownKey(bj, 'extraKnownMarketplaces')) delete rest.extraKnownMarketplaces;
     }
-    if (isPlain(rest.enabledPlugins) && Object.keys(rest.enabledPlugins).length === 0 && !('enabledPlugins' in bj)) {
+    if (isPlain(rest) && isPlain(rest.enabledPlugins) && Object.keys(rest.enabledPlugins).length === 0 && !ownKey(bj, 'enabledPlugins')) {
       delete rest.enabledPlugins;
       own.push('enabledPlugins (empty)');
     }
