@@ -97,7 +97,7 @@ import {
   setCallNoCreateDir,
   withCallContext,
 } from './notebook.js';
-import { resolvePlace, sharedWriteRefusal, type Place } from './place.js';
+import { canWriteSharedUsage, resolvePlace, sharedWriteRefusal, type Place } from './place.js';
 import { appendUsage, usageNotice, type AppendResult, type UsageMeta } from './usage.js';
 
 // Resolve the shipped package.json relative to this module (not the cwd):
@@ -217,7 +217,7 @@ export async function runNbCli(
   // call-scoped override (never `process.env`) and cleared in the `finally` below.
   // `nb status` and place-free commands never use `.nb.json`; skipping it keeps them
   // bounded and non-blocking (FR-STATUS-001) even if `.nb.json` is hostile or unreadable.
-  const nbJson = cmd === 'status' || PLACE_FREE_COMMANDS.has(cmd) ? {} : readNbJson(dir);
+  const nbJson = cmd === 'status' || PLACE_FREE_COMMANDS.has(cmd) || place?.kind === 'unknown' ? {} : readNbJson(dir);
   if (nbJson.warning !== undefined) process.stderr.write(nbJson.warning + '\n');
   setCallMaxChars(nbJson.maxChars);
   setCallNoCreateDir(place?.kind === 'own' ? dir : undefined);
@@ -411,7 +411,7 @@ export async function runNbCli(
       // An own folder removed meanwhile is never re-created by the log (issue #548,
       // #551): the row is written there without `mkdir -p`, else to the shared log.
       // `nb status` writes no usage row in any case, an error included (FR-STATUS-001, FR-USAGE-001).
-      if (cmd !== 'status' && !(ok && skipUsageRow)) {
+      if (cmd !== 'status' && !(ok && skipUsageRow) && (place === null || canWriteSharedUsage(place))) {
         const ms = Date.now() - started;
         // The notice of issue #576 is built from the final result only: at most one line a call.
         let res: AppendResult = place?.kind === 'own' ? appendUsage(dir, shelf, cmd, ok, ms, meta, { noCreate: true }) : 'no-folder';

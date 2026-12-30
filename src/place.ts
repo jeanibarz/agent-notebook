@@ -112,6 +112,22 @@ function checkOwnRealDir(p: string, uid: number | null): string | null {
 }
 
 /**
+ * Whether a call whose `place` resolved to `unknown` may still append its
+ * usage row to `place.shared` (issue #705). Returns `false` when
+ * `~/.agent-notebook` or `projects/` itself is a symlink, non-directory,
+ * foreign-owned, or unreadable — so `appendUsage`'s `mkdirSync` never follows
+ * or writes through an untrusted root — while keeping `place_unknown` rows
+ * when only git/cwd failed (`safe.directory`, removed cwd, etc.).
+ */
+export function canWriteSharedUsage(place: Place, uid: number | null = currentUid()): boolean {
+  if (place.kind !== 'unknown') return true;
+  const parentErr = checkOwnRealDir(dirname(place.projectsDir), uid);
+  if (parentErr !== null && parentErr !== 'missing') return false;
+  const projectsErr = checkOwnRealDir(place.projectsDir, uid);
+  return projectsErr === null || projectsErr === 'missing';
+}
+
+/**
  * The project folders under `projectsDir` (rules 2 and 3), sorted, and the
  * entries that have a project name but fail the check (a symlink, another
  * user's folder), with why. `error` is `'missing'` when there is no such folder,

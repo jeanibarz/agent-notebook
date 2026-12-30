@@ -23,7 +23,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { isWindowsDeviceName, placeRefusal, resolvePlace, sharedWriteRefusal, type Place } from './place.js';
+import { canWriteSharedUsage, isWindowsDeviceName, placeRefusal, resolvePlace, sharedWriteRefusal, type Place } from './place.js';
 import { setCallNoCreateDir, setLockTestHook, withLock } from './notebook.js';
 import { appendUsage } from './usage.js';
 import { runNbCli } from './cli.js';
@@ -717,5 +717,62 @@ describe('symlinked or foreign .agent-notebook parent rejected by scanProjects (
     expect(place({}, st(), tmp, 999_999).p.kind).toBe('own');
     overrideUid.set(parent, 888_888);
     expect(place({}, st(), tmp, 999_999).p).toMatchObject({ kind: 'unknown', dir: null, reason: `the folder ${parent} could not be read (owned by another user)` });
+  });
+
+  test.skipIf(isWin)('symlinked or foreign-owned ~/.agent-notebook or projects/ refuses without creating dirs or writing .nb-usage.log (issue #705)', () => {
+    // 1. Symlinked ~/.agent-notebook via built CLI.
+    const realNb = join(tmp, 'real-nb');
+    const symHome = join(tmp, 'sym-home');
+    mkdirSync(realNb, { recursive: true });
+    mkdirSync(symHome, { recursive: true });
+    symlinkSync(realNb, join(symHome, '.agent-notebook'));
+    const env = { ...process.env };
+    for (const k of Object.keys(env)) if (k.startsWith('NB_') || k.startsWith('GIT_')) delete env[k];
+    const r = spawnSync(process.execPath, [CLI, 'add', 'tips', 'nope'], {
+      cwd: tmp,
+      env: { ...env, HOME: symHome, USERPROFILE: symHome, NB_PROJECT_SLUG: 'demo', TERM: 'dumb' },
+      encoding: 'utf-8',
+      timeout: 20_000,
+    });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('could not tell which notebook this project uses');
+    expect(r.stderr).toContain('a symbolic link');
+    expect(readdirSync(realNb)).toEqual([]);
+
+    // 2. Symlinked projects/ via built CLI.
+    const realProjects = join(tmp, 'real-projects');
+    const projHome = join(tmp, 'proj-home');
+    mkdirSync(realProjects, { recursive: true });
+    mkdirSync(join(projHome, '.agent-notebook'), { recursive: true });
+    symlinkSync(realProjects, join(projHome, '.agent-notebook', 'projects'));
+    const r2 = spawnSync(process.execPath, [CLI, 'add', 'tips', 'nope'], {
+      cwd: tmp,
+      env: { ...env, HOME: projHome, USERPROFILE: projHome, NB_PROJECT_SLUG: 'demo', TERM: 'dumb' },
+      encoding: 'utf-8',
+      timeout: 20_000,
+    });
+    expect(r2.status).toBe(1);
+    expect(r2.stderr).toContain('a symbolic link');
+    expect(existsSync(join(projHome, '.agent-notebook', 'notebooks'))).toBe(false);
+
+    // 3. canWriteSharedUsage: false on symlink/foreign parent or projects/, true on git/cwd unknown.
+    const symPlace: Place = {
+      kind: 'unknown', dir: null, shared: join(symHome, '.agent-notebook', 'notebooks'),
+      projectsDir: join(symHome, '.agent-notebook', 'projects'), project: null, reason: 'sym', folders: [],
+    };
+    expect(canWriteSharedUsage(symPlace)).toBe(false);
+
+    const parent = join(home, '.agent-notebook');
+    mkdirSync(projects, { recursive: true });
+    overrideUid.set(parent, 888_888);
+    const foreignParent: Place = {
+      kind: 'unknown', dir: null, shared, projectsDir: projects, project: null, reason: 'foreign', folders: [],
+    };
+    expect(canWriteSharedUsage(foreignParent, 999_999)).toBe(false);
+    overrideUid.set(parent, 999_999);
+    overrideUid.set(projects, 888_888);
+    expect(canWriteSharedUsage(foreignParent, 999_999)).toBe(false);
+    overrideUid.set(projects, 999_999);
+    expect(canWriteSharedUsage(foreignParent, 999_999)).toBe(true);
   });
 });
