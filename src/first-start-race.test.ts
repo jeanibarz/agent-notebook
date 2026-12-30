@@ -1,12 +1,14 @@
 import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   existsSync,
+  lstatSync,
   lutimesSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -95,6 +97,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   fsHook.onMkdir = null;
   fsHook.onOpen = null;
   fsHook.onWrite = null;
@@ -201,13 +204,83 @@ describe('claimFirstStart takeover race and lock serialization (#621)', () => {
     const expired = readFirstStart(projects);
     if (expired.state !== 'pending') throw new Error('expected pending');
 
-    const old = new Date(Date.now() - FIRST_START_LOCK_STALE_MS - 5_000);
+    const now = Date.now();
+    const old = new Date(now - FIRST_START_LOCK_STALE_MS - 5_000);
     mkdirSync(lockDir(), { mode: 0o700 });
     utimesSync(lockDir(), old, old);
+    // Advance Date.now past FIRST_START_LOCK_STALE_MS so birthtimeMs is aged (utimesSync cannot back-date birthtime).
+    vi.spyOn(Date, 'now').mockReturnValue(now + FIRST_START_LOCK_STALE_MS + 5_000);
 
     expect(claimFirstStart(projects, OTHER, LATER, expired.raw)).toBe(true);
     expect(text()).toBe(formatPending(LATER, sessionHash(OTHER)));
     expect(files()).toEqual(['.first-start']);
+  });
+
+  test('stealStaleFirstStartLock refuses a replacement or fresh ownerless lock (issue #702)', () => {
+    expect(claimFirstStart(projects, SESSION, T0)).toBe(true);
+    const old = new Date(Date.now() - FIRST_START_LOCK_STALE_MS - 5_000);
+
+    // 1. Fresh ownerless lock with back-dated mtime only (simulating recycled inode/birthtimeNs).
+    mkdirSync(lockDir(), { mode: 0o700 });
+    utimesSync(lockDir(), old, old);
+    expect(confirmFirstStart(projects, SESSION)).toBe(false);
+    expect(existsSync(lockDir())).toBe(true);
+    expect(existsSync(join(lockDir(), 'reap'))).toBe(false);
+
+    // 2. Identity swap: gen-1 ownerless lock aged past staleMs is replaced by fresh gen-2 before mkdirSync(reap).
+    const now = Date.now();
+    let gen2Ino = 0n;
+    let swapped = false;
+    fsHook.onMkdir = (p) => {
+      if (!swapped && p === join(lockDir(), 'reap')) {
+        swapped = true;
+        // Keep gen-1 alive via renameSync so POSIX cannot recycle its inode.
+        renameSync(lockDir(), join(projects, '.first-start.lock.gen1'));
+        mkdirSync(lockDir(), { mode: 0o700 });
+        gen2Ino = lstatSync(lockDir(), { bigint: true }).ino;
+      }
+    };
+    vi.spyOn(Date, 'now').mockReturnValue(now + FIRST_START_LOCK_STALE_MS + 5_000);
+    expect(confirmFirstStart(projects, SESSION)).toBe(false);
+    expect(swapped).toBe(true);
+    expect(existsSync(lockDir())).toBe(true);
+    expect(lstatSync(lockDir(), { bigint: true }).ino).toBe(gen2Ino);
+    expect(existsSync(join(lockDir(), 'reap'))).toBe(false);
+    expect(text()).toBe(formatPending(T0, sessionHash(SESSION)));
+  });
+
+  test('releaseFirstStartLock yields when reap stays EEXIST across all retries (issue #702)', () => {
+    expect(claimFirstStart(projects, SESSION, T0)).toBe(true);
+    let planted = false;
+    fsHook.onMkdir = (p) => {
+      if (!planted && p === join(lockDir(), 'reap')) {
+        planted = true;
+        // Clear hook before recursive mkdirSync call so actual creates reap once.
+        fsHook.onMkdir = null;
+        mkdirSync(p, { mode: 0o700 });
+      }
+    };
+
+    expect(confirmFirstStart(projects, SESSION)).toBe(true);
+    expect(planted).toBe(true);
+    expect(existsSync(lockDir())).toBe(true);
+    expect(existsSync(join(lockDir(), 'reap'))).toBe(true);
+    expect(existsSync(join(lockDir(), 'owner'))).toBe(true);
+  });
+
+  test('removeFirstStartLockDir preserves owner when an unexpected entry sits in .first-start.lock (issue #702)', () => {
+    expect(claimFirstStart(projects, SESSION, T0)).toBe(true);
+    const old = new Date(Date.now() - FIRST_START_LOCK_STALE_MS - 5_000);
+    mkdirSync(lockDir(), { mode: 0o700 });
+    writeFileSync(join(lockDir(), 'owner'), 'dead.token');
+    writeFileSync(join(lockDir(), 'stray'), 'keep me');
+    utimesSync(join(lockDir(), 'owner'), old, old);
+    utimesSync(lockDir(), old, old);
+
+    expect(confirmFirstStart(projects, SESSION)).toBe(false);
+    expect(existsSync(join(lockDir(), 'owner'))).toBe(true);
+    expect(existsSync(join(lockDir(), 'stray'))).toBe(true);
+    expect(existsSync(join(lockDir(), 'reap'))).toBe(false);
   });
 
   test.skipIf(isWin)('a symlink at .first-start.lock is never followed or removed', () => {
