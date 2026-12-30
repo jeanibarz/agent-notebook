@@ -105,7 +105,6 @@ NB_DIR="$(CDPATH='' cd -- "$NB_DIR" && pwd)" || {
 
 LOG_FILE="${NB_DIR}/.nb-backup.log"
 STATUS_FILE="${NB_DIR}/.nb-backup.status"
-DIGEST_FILE="${NB_DIR}/.nb-digest.txt"
 STATUS_ENABLED=0
 STATUS_WRITTEN=0
 COMMIT_FAILED=0
@@ -503,27 +502,30 @@ release_git_lock() {
 }
 count_dirty_files() {
     local count=""
-    count="$(run_git_meta status --porcelain 2>/dev/null | wc -l | tr -d '[:space:]')" || true
+    # GIT_OPTIONAL_LOCKS=0 prevents `git status` from grabbing `.git/index.lock`
+    # while running outside `.nb-git.lock` (avoids racing concurrent nb commits).
+    count="$(GIT_OPTIONAL_LOCKS=0 run_git_meta status --porcelain 2>/dev/null | wc -l | tr -d '[:space:]')" || true
     case "$count" in ''|*[!0-9]*) count=0 ;; esac
     printf '%s\n' "$count"
 }
 
 write_backup_status() {
-    local commit_rc="${1:-0}" push_rc="${2:-0}" dirty=0 tmp=""
+    local commit_rc="${1:-0}" push_rc="${2:-0}" dirty=0 tmp="" status_ts=""
     if [ -L "$STATUS_FILE" ] || { [ -e "$STATUS_FILE" ] && [ ! -f "$STATUS_FILE" ]; }; then
         log "skipping status receipt: ${STATUS_FILE} is a symlink or non-regular file"
         STATUS_WRITTEN=1
         return 0
     fi
-    case "$commit_rc" in ''|*[!0-9-]*) commit_rc=1 ;; esac
-    case "$push_rc" in ''|*[!0-9-]*) push_rc=1 ;; esac
+    [[ "$commit_rc" =~ ^-?[0-9]+$ ]] || commit_rc=1
+    [[ "$push_rc" =~ ^-?[0-9]+$ ]] || push_rc=1
+    status_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || printf '%s' "$TIMESTAMP")"
     dirty="$(count_dirty_files)"
     tmp="$(mktemp "${NB_DIR}/.nb-backup.status.tmp.XXXXXX" 2>/dev/null || true)"
     if [ -z "$tmp" ]; then
         STATUS_WRITTEN=1
         return 0
     fi
-    if printf '%s\tcommit_rc=%s\tpush_rc=%s\tdirty=%s\n' "$TIMESTAMP" "$commit_rc" "$push_rc" "$dirty" > "$tmp" 2>/dev/null; then
+    if printf '%s\tcommit_rc=%s\tpush_rc=%s\tdirty=%s\n' "$status_ts" "$commit_rc" "$push_rc" "$dirty" > "$tmp" 2>/dev/null; then
         if [ -L "$STATUS_FILE" ] || { [ -e "$STATUS_FILE" ] && [ ! -f "$STATUS_FILE" ]; }; then
             rm -f "$tmp" 2>/dev/null || true
             log "skipping status receipt: ${STATUS_FILE} is a symlink or non-regular file"
