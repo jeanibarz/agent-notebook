@@ -585,6 +585,21 @@ describe('nb-git-wrapper commit safety guards', () => {
     expect(cliPositionals(['add', '--note', '--reason', 'beta', 'ltr lesson'])).toEqual(['add', 'beta', 'ltr lesson']);
     expect(cliPositionals(['add', '--note', '--json', 'alpha', 'wrong'])).toEqual(['add', 'alpha', 'wrong']);
     expect(cliPositionals(['add', '--note', '--', 'beta', 'ltr lesson'])).toEqual(['add', 'beta', 'ltr lesson']);
+    expect(cliPositionals(['add', '--desc', '--json', 'alpha', 'desc value'])).toEqual(['add', 'alpha', 'desc value']);
+    expect(cliPositionals(['add', '--desc', 'open when building', 'delta', 'lesson'])).toEqual(['add', 'delta', 'lesson']);
+    expect(cliPositionals(['add', '--desc', '--', 'delta', 'lesson'])).toEqual(['add', 'delta', 'lesson']);
+
+    // `--desc` before the shelf on `nb add` must commit the shelf file, not `--desc.md`.
+    before = commitCount(nbDir);
+    const rAddDesc = runWrapper(['add', '--desc', 'open when building', 'delta', 'desc before shelf']);
+    expect(rAddDesc.status).toBe(0);
+    expect(commitCount(nbDir)).toBe(before + 1);
+    expect(lastSubject(nbDir)).toBe('nb add delta');
+    const descFiles = execFileSync('git', ['-C', nbDir, 'show', '--name-only', '--format=', 'HEAD'], { encoding: 'utf-8' })
+      .trim()
+      .split('\n');
+    expect(descFiles).toContain('delta.md');
+    expect(descFiles).not.toContain('--desc.md');
 
     // Verify isHelpRequest matches cli-args.ts helpRequest on literal -- inside value-flag slots (issue #677).
     const helpStart = source.indexOf('/** True when argv asks for help');

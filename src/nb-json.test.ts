@@ -83,7 +83,7 @@ describe('.nb.json maxChars (RFC 0530)', () => {
 
     for (const body of ['[400]', '400', 'null']) {
       settings(body);
-      r = nb(['add', 's', 'short two']);
+      r = nb(['add', 's', 'distinct entry']);
       expect(r.status).toBe(0);
       expect(r.err).toBe(`warning: ${path}: not a JSON object; ignored\n`);
     }
@@ -105,7 +105,7 @@ describe('.nb.json maxChars (RFC 0530)', () => {
     expect(nb(['config']).out).toMatch(/^maxChars=200 +\(default\)$/m);
 
     settings('x\x1b]0;title\x07\x1b[2J');
-    r = nb(['add', 's', 'short four']);
+    r = nb(['add', 's', 'fourth tip']);
     expect(r.status).toBe(0);
     expect(r.err).toContain('invalid JSON');
     expect(r.err).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f]/); // no escape codes reach the terminal

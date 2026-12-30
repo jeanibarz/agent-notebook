@@ -1800,13 +1800,14 @@ describe('runNbCli', () => {
     await run(['add', 'patcher', 'lesson to leave untouched']);
     const id = entryId('lesson to leave untouched');
 
-    for (const delta of ['+1', '-1', '--']) {
+    for (const [delta, canon] of [['+1', '+1'], ['-1', '-1'], ['--', '-1']] as const) {
       const r = await run(['vote', id, delta]);
       expect(r.code).toBe(1);
       expect(r.err).toBe(
-        `nb vote: missing <+1|-1> argument ("${id}" looks like an entry id; <shelf> must come first) — usage: nb vote <shelf> <id[,id...]|query> +1|-1\n`,
+        `nb vote: missing <+1|-1> argument ("${id}" looks like an entry id; <shelf> must come first) — usage: nb vote <shelf> <id[,id...]|query> +1|-1\n  found on: \`nb vote patcher ${id} ${canon}\`\n`,
       );
       expect(parseUsage(dir).at(-1)!.errorClass).toBe('bad_args');
+      expect(parseUsage(dir).at(-1)!.role).toBe('-');
     }
 
     // Upper-case hex ids still get the shelf-less hint (case-insensitive match).
@@ -1814,9 +1815,10 @@ describe('runNbCli', () => {
     const ru = await run(['vote', upper, '+1']);
     expect(ru.code).toBe(1);
     expect(ru.err).toBe(
-      `nb vote: missing <+1|-1> argument ("${upper}" looks like an entry id; <shelf> must come first) — usage: nb vote <shelf> <id[,id...]|query> +1|-1\n`,
+      `nb vote: missing <+1|-1> argument ("${upper}" looks like an entry id; <shelf> must come first) — usage: nb vote <shelf> <id[,id...]|query> +1|-1\n  found on: \`nb vote patcher ${upper} +1\`\n`,
     );
     expect(parseUsage(dir).at(-1)!.errorClass).toBe('bad_args');
+    expect(parseUsage(dir).at(-1)!.role).toBe('-');
 
     // A hex-looking first arg with a non-delta second arg must not trigger the hint.
     const nonDelta = await run(['vote', id, 'foo']);
@@ -2215,7 +2217,7 @@ describe('runNbCli', () => {
     // list is the acceptance criterion: cap, char cap, near-dup threshold, usage
     // ring + slack, lock timings, and the stats anomaly/readout thresholds.
     const DEFAULTS: Array<[string, string]> = [
-      ['maxLines', '50'], ['maxChars', '200'], ['nearThreshold', '0.5'],
+      ['maxLines', '50'], ['maxChars', '200'], ['nearThreshold', '0.42'],
       ['usageRing', '5000'], ['usageRingSlack', '312'], ['staleLockMs', '10000'],
       ['lockGraceMs', '2000'], ['loopN', '10'], ['loopWindowSec', '120'],
       ['silentHours', '48'], ['errMin', '5'], ['addBurstN', '15'], ['errRate', '0.3'],
@@ -3419,9 +3421,13 @@ describe('runNbCli', () => {
       const r = await run(['add', 'patcher', 'run lint before claiming complete']);
       expect(r.code).toBe(0);
       expect(r.out).toContain('added —'); // the lesson WAS stored (stdout, pipe-clean)
-      expect(r.err).toContain('resembles'); // the advisory went to stderr
+      expect(r.err).toContain('looks similar to'); // the advisory went to stderr
       expect(r.err).toContain(nearId);
+      expect(r.err).toContain('shared:');
+      expect(r.err).toContain('just word overlap, may be different');
       expect(r.err).toContain('nb merge');
+      expect(r.err).toContain('--reason duplicate');
+      expect(r.err).toContain('Different rule? Keep both');
       // The accepted row carries the resemblance as the measurable near-dup
       // signal — read it NOW, before any later command appends its own row.
       const row = parseUsage(dir).at(-1)!;
@@ -3442,7 +3448,7 @@ describe('runNbCli', () => {
       const nearId = entryId('always run the linter before you commit');
       const r = await run(['add', 's', 'always run the linter before each commit']);
       expect(r.code).toBe(0);
-      expect(r.err).toContain('resembles a lesson this add evicted');
+      expect(r.err).toContain('looks similar to a lesson this add evicted');
       expect(r.err).not.toContain('nb merge');
       expect(parseUsage(dir).at(-1)!.collided).toBe(nearId);
       await run(['vote', 's', 'always run the linter before each commit', '+1']);
@@ -3459,7 +3465,7 @@ describe('runNbCli', () => {
       const j = await run(['add', 'patcher', 'run lint before claiming complete', '--json']);
       expect(JSON.parse(j.out).nearId).toBe(entryId('run lint before claiming done'));
       const far = await run(['add', 'patcher', 'rotate the TLS certificate yearly']);
-      expect(far.err).not.toContain('resembles');
+      expect(far.err).not.toContain('looks similar to');
       delete process.env.NB_NEAR_DUP;
     });
 
@@ -5963,27 +5969,39 @@ describe('merge, split, move and the stats inventory pluralise "line" (issue #46
   test('merge: "1 line" when the merge leaves one, "2 lines" when it leaves two', async () => {
     await run(['add', 'patcher', 'alpha lesson one']);
     await run(['add', 'patcher', 'beta lesson two']);
+    const idA = entryId('alpha lesson one');
+    const idB = entryId('beta lesson two');
+    const idM1 = entryId('merged lesson alpha+beta');
     const one = await run(['merge', 'patcher', 'alpha', 'beta', 'merged lesson alpha+beta']);
     expect(one.code).toBe(0);
-    expect(one.out).toBe('merged two entries into one — 1 line\n');
+    expect(one.out).toBe(`merged two entries into one (${idA} [+1], ${idB} [+1] → ${idM1}) — 1 line\n`);
 
     await run(['add', 'patcher', 'gamma lesson three']);
     await run(['add', 'patcher', 'delta lesson four']);
+    const idC = entryId('gamma lesson three');
+    const idD = entryId('delta lesson four');
+    const idM2 = entryId('merged lesson gamma+delta');
     const two = await run(['merge', 'patcher', 'gamma', 'delta', 'merged lesson gamma+delta']);
-    expect(two.out).toBe('merged two entries into one — 2 lines\n');
+    expect(two.out).toBe(`merged two entries into one (${idC} [+1], ${idD} [+1] → ${idM2}) — 2 lines\n`);
   });
 
   test('split: "2 lines" on a one-lesson shelf, "1 line" when a cap of 1 evicts a half', async () => {
     await run(['add', 'patcher', 'build then test the change']);
+    const src1 = entryId('build then test the change');
+    const a1 = entryId('build the change');
+    const b1 = entryId('test the change after building');
     const two = await run(['split', 'patcher', 'build', 'build the change', 'test the change after building']);
     expect(two.code).toBe(0);
-    expect(two.out).toBe('split one entry into two — 2 lines\n');
+    expect(two.out).toBe(`split one entry into two (replaced ${src1} [+1] → ${a1}, ${b1}) — 2 lines\n`);
 
     process.env.NB_MAX_LINES = '1';
     await run(['add', 'solo', 'lint then format the change']);
+    const src2 = entryId('lint then format the change');
+    const a2 = entryId('lint the change');
+    const b2 = entryId('format the change after linting');
     const one = await run(['split', 'solo', 'lint', 'lint the change', 'format the change after linting']);
     expect(one.code).toBe(0);
-    expect(one.out).toMatch(/^split one entry into two — 1 line \(evicted/);
+    expect(one.out).toMatch(new RegExp(`^split one entry into two \\(replaced ${src2} \\[\\+1\\] → ${a2}, ${b2}\\) — 1 line \\(evicted`));
   });
 
   test('move: each count carries its own unit, singular and plural', async () => {
@@ -6006,7 +6024,7 @@ describe('merge, split, move and the stats inventory pluralise "line" (issue #46
     await run(['add', 'to', 'prefer execfilesync array args']); // dedup-equal
     const m = await run(['move', 'from', 'to', 'execFileSync']);
     expect(m.code).toBe(0);
-    expect(m.out).toBe('skipped (a near-duplicate already lives in "to") — "from" unchanged, "to" still 1 line\n');
+    expect(m.out).toBe('skipped (an exact duplicate already lives in "to") — "from" unchanged, "to" still 1 line\n');
   });
 
   test('stats inventory: "1 line" for one lesson (plural is pinned by the issue #40 test)', async () => {
@@ -6591,5 +6609,249 @@ describe('CLI flag parsing, -- terminator, concurrent runNbCli context, and merg
     expect(zw.code).toBe(0);
     expect(JSON.parse(ws.out)).toEqual({ role: 'ws', shelf: 'ws', desc: null, set: false });
     expect(JSON.parse(zw.out)).toEqual({ role: 'zw', shelf: 'zw', desc: null, set: false });
+  });
+});
+
+describe('PR 2: honest duplicate spotting, smart mistake recovery, and automatic notebook labels', () => {
+  test('unknown verb synonyms suggest the right command (exit 2) without misleading edit-distance hits', async () => {
+    for (const [verb, expected] of [
+      ['remove', 'rm'],
+      ['del', 'rm'],
+      ['delete', 'rm'],
+      ['cat', 'show'],
+      ['read', 'show'],
+      ['grep', 'search'],
+      ['mv', 'move'],
+      ['upvote', 'vote'],
+      ['create', 'add'],
+    ] as const) {
+      const r = await run([verb]);
+      expect(r.code, verb).toBe(2);
+      expect(r.err, verb).toContain(`Did you mean \`${expected}\`?`);
+    }
+  });
+
+  test('show and stale surface @project fallback and glued <shelf><6-hex> hints without redirecting', async () => {
+    await run(['add', 'api@proj-a', 'lesson a']);
+    await run(['add', 'api@proj-b', 'lesson b']);
+    await run(['add', 'build', 'lesson c']);
+    const id = entryId('lesson c');
+
+    const bare = await run(['show', 'api']);
+    expect(bare.code).toBe(0);
+    expect(bare.out).toBe('');
+    expect(bare.err).toContain('"api@proj-a"');
+    expect(bare.err).toContain('"api@proj-b"');
+
+    const proj = await run(['stale', 'build@other']);
+    expect(proj.code).toBe(0);
+    expect(proj.err).toContain('did you mean "build"?');
+
+    const glued = await run(['show', `build${id}`]);
+    expect(glued.code).toBe(0);
+    expect(glued.err).toContain(`nb show build ${id}`);
+  });
+
+  test('cross-shelf ID locator finds colliding shelves on error without redirecting and logs shelf="-" on bogus vote', async () => {
+    await run(['add', 'alpha', 'shared lesson text']);
+    await run(['add', 'beta', 'shared lesson text']);
+    await run(['add', 'gamma', 'other lesson text']);
+    const id = entryId('shared lesson text');
+    const gammaId = entryId('other lesson text');
+
+    // Single vote miss across shelves lists ALL colliding matches.
+    const miss = await run(['vote', 'gamma', id, '+1']);
+    expect(miss.code).toBe(1);
+    expect(miss.err).toContain(`nb vote alpha ${id} +1`);
+    expect(miss.err).toContain(`nb vote beta ${id} +1`);
+
+    // Batch partial miss reports where the missed ID lives.
+    const batch = await run(['vote', 'gamma', `${gammaId},${id}`, '+1']);
+    expect(batch.code).toBe(0);
+    expect(batch.err).toContain(`nb vote alpha ${id} +1`);
+    expect(batch.err).toContain(`nb vote beta ${id} +1`);
+
+    // Direction-first vote logs shelf="-" for words AND symbolic deltas (+1, -1, ++, --).
+    for (const dirTok of ['up', 'down', '+1', '-1', '++']) {
+      const dirFirst = await run(['vote', dirTok, 'gamma', gammaId]);
+      expect(dirFirst.code, dirTok).toBe(1);
+      expect(dirFirst.err, dirTok).toContain('direction goes last');
+      expect(parseUsage(dir).at(-1)!.role, dirTok).toBe('-');
+    }
+    const dashDashFirst = await run(['vote', '--', '--', 'gamma', gammaId]);
+    expect(dashDashFirst.code).toBe(1);
+    expect(dashDashFirst.err).toContain('direction goes last');
+    expect(parseUsage(dir).at(-1)!.role).toBe('-');
+
+    // Glued shelf+id in vote logs shelf="-".
+    const glued = await run(['vote', `gamma${gammaId}`, '+1']);
+    expect(glued.code).toBe(1);
+    expect(glued.err).toContain(`nb vote gamma ${gammaId}`);
+    expect(parseUsage(dir).at(-1)!.role).toBe('-');
+
+    // 6-hex id in <shelf> slot caught across rm/merge/split/move too.
+    for (const argv of [
+      ['rm', id, 'x'],
+      ['merge', id, gammaId, 'y'],
+      ['split', id, 'x', 'a', 'b'],
+      ['move', id, 'gamma', 'x'],
+    ]) {
+      const r = await run(argv);
+      expect(r.code, argv[0]).toBe(1);
+      expect(r.err, argv[0]).toContain('looks like an entry id; <shelf> must come first');
+      expect(r.err, argv[0]).toContain('alpha');
+      expect(parseUsage(dir).at(-1)!.role).toBe('-');
+    }
+  });
+
+  test('space-separated batch IDs suggest comma-separated syntax', async () => {
+    await run(['add', 's', 'first tip']);
+    await run(['add', 's', 'second tip']);
+    const id1 = entryId('first tip');
+    const id2 = entryId('second tip');
+    const r = await run(['vote', 's', id1, id2, '+1']);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain(`separate multiple ids with commas, not spaces — usage: nb vote s ${id1},${id2} +1`);
+  });
+
+  test('stray short flags fail before show prints output, while preserving -, -1, -h, -v, and post--- literals', async () => {
+    await run(['add', 's', 'should not print']);
+    const bad = await run(['show', 's', '-n', '5']);
+    expect(bad.code).toBe(1);
+    expect(bad.out).toBe(''); // refused BEFORE printing any shelf output
+    expect(bad.err).toContain('unknown short option "-n"');
+
+    const lim = await run(['show', 's', '--limit', '5']);
+    expect(lim.code).toBe(1);
+    expect(lim.err).toContain('nb stale <shelf> --limit N');
+    expect(lim.err).toContain('nb search --limit N');
+
+    // Post-`--` literal starting with `-x` is preserved.
+    const post = await run(['add', 's', '--', '-x']);
+    expect(post.code).toBe(0);
+    // Multi-word lesson text starting with `-<letter>` is not a short flag.
+    const dashProse = await run(['add', 's', '-e exits on error']);
+    expect(dashProse.code).toBe(0);
+    // Negative delta `-1` is preserved.
+    expect((await run(['vote', 's', 'should not print', '-1'])).code).toBe(0);
+    // `-v` is preserved by assertKnownFlags (unlike stray `-n`); `show` then passes `-v` to `assertSafeShelf`,
+    // while `-h` is intercepted earlier by `helpRequest`.
+    const vOk = await run(['show', 's', '-v']);
+    expect(vOk.err).not.toContain('unknown short option');
+    expect(vOk.code).toBe(1);
+    expect((await run(['show', 's', '-h'])).code).toBe(0);
+    expect((await run(['add', 's', '-v'])).code).toBe(0);
+  });
+
+  test('rm receipt includes id, score, POSIX single-quoted text, and score>=3 warning', async () => {
+    await run(['add', 's', "don't skip build"]);
+    const id = entryId("don't skip build");
+    await run(['vote', 's', id, '+1']);
+    await run(['vote', 's', id, '+1']); // score +3
+    const rm3 = await run(['rm', 's', id]);
+    expect(rm3.code).toBe(0);
+    expect(rm3.out).toBe(
+      `removed — ${id} [+3] 'don'\\''t skip build' (re-adding resets score to +1; git history keeps the original score)\n`,
+    );
+
+    await run(['add', 's', 'low score tip']);
+    const lowId = entryId('low score tip');
+    const rm1 = await run(['rm', 's', lowId]);
+    expect(rm1.code).toBe(0);
+    expect(rm1.out).toBe(`removed — ${lowId} [+1] 'low score tip'\n`);
+    expect(rm1.out).not.toContain('git history');
+  });
+
+  test('handleVote warns on repeated IDs in a batch selector while still double-voting', async () => {
+    await run(['add', 's', 'repeatable tip']);
+    const id = entryId('repeatable tip');
+    const r = await run(['vote', 's', `${id},${id}`, '+1']);
+    expect(r.code).toBe(0);
+    expect(r.err).toContain(`warning: selector repeats id ${id} — it will be voted multiple times`);
+    expect(JSON.parse((await run(['show', 's', '--json'])).out).entries[0].score).toBe(3);
+  });
+
+  test('nb list and nb brief display inherited base-shelf # desc: as (inherited)', async () => {
+    await run(['describe', 'build', 'build and test gotchas']);
+    await run(['add', 'build@acme', 'run tsc before vitest']);
+
+    const list = await run(['list']);
+    expect(list.code).toBe(0);
+    expect(list.out).toContain('build and test gotchas — in acme  (inherited)');
+
+    process.env.NB_PROJECT_SLUG = 'acme';
+    const brief = await run(['brief']);
+    delete process.env.NB_PROJECT_SLUG;
+    expect(brief.code).toBe(0);
+    expect(brief.out).toContain('build and test gotchas — in acme  (inherited)');
+  });
+
+  test('nb add --desc sets description atomically, refuses conflicts, and handles flag-shaped values', async () => {
+    const ok = await run(['add', 'newdesc', 'first tip', '--desc', '--json']);
+    expect(ok.code).toBe(0);
+    expect(ok.err).not.toContain('it has no description');
+    expect((await run(['describe', 'newdesc'])).out.trim()).toBe('--json');
+
+    const conflict = await run(['add', 'newdesc', 'second tip', '--desc', 'overwrite attempt']);
+    expect(conflict.code).toBe(1);
+    expect(conflict.err).toContain('already has a description');
+    expect((await run(['show', 'newdesc'])).out).not.toContain('second tip');
+  });
+
+  test('nb add nudges for nb describe on existing undescribed shelves with >= 5 entries (not on show or inherited)', async () => {
+    for (let i = 1; i <= 4; i++) {
+      const r = await run(['add', 'undesc', `unique entry number ${i}`]);
+      expect(r.err).not.toContain('note: shelf "undesc" has no description');
+    }
+    const fifth = await run(['add', 'undesc', 'completely different fifth entry']);
+    expect(fifth.code).toBe(0);
+    expect(fifth.err).toContain('note: shelf "undesc" has no description — say when to open it: nb describe undesc "<when to open this shelf>"');
+
+    // Read-only `nb show` never nags.
+    const sh = await run(['show', 'undesc']);
+    expect(sh.err).not.toContain('has no description');
+
+    // Inherited base-shelf `# desc:` suppresses the nudge.
+    await run(['describe', 'base', 'shared trigger']);
+    for (let i = 1; i <= 5; i++) {
+      const r = await run(['add', 'base@repo', `distinct item ${String.fromCharCode(64 + i)} ${i * 100}`]);
+      expect(r.err).not.toContain('note: shelf "base@repo" has no description');
+    }
+
+    // An unreadable bare base shelf (directory named badbase.md) never fails an already-committed add.
+    const badBaseDir = join(dir, 'badbase.md');
+    const { mkdirSync } = await import('node:fs');
+    mkdirSync(badBaseDir);
+    for (let i = 1; i <= 5; i++) {
+      const r = await run(['add', 'badbase@repo', `safe entry ${String.fromCharCode(70 + i)} ${i * 200}`]);
+      expect(r.code).toBe(0);
+    }
+    expect((await run(['show', 'badbase@repo'])).out).toContain('safe entry');
+  });
+
+  test('handleMerge cross-shelf locator distinguishes single-ID vs both-ID shelves and escapes caller args', async () => {
+    await run(['add', 'src', 'only source lesson']);
+    await run(['add', 'alpha', 'first remote lesson']);
+    await run(['add', 'beta', 'second remote lesson']);
+    await run(['add', 'both', 'shared first entry']);
+    const idA = entryId('first remote lesson');
+    const idB = entryId('second remote lesson');
+
+    // A on alpha, B on beta: label which ID matched each shelf; never suggest merging on a shelf missing the other ID.
+    const splitMiss = await run(['merge', 'src', idA, idB, 'merged\x1b[31mtext']);
+    expect(splitMiss.code).toBe(1);
+    expect(splitMiss.err).toContain(`found ${idA} on: "alpha"`);
+    expect(splitMiss.err).toContain(`found ${idB} on: "beta"`);
+    expect(splitMiss.err).not.toContain('nb merge alpha');
+    expect(splitMiss.err).not.toContain('nb merge beta');
+
+    // Both A and B on same shelf `both`: single escaped `nb merge both ...` suggestion, no duplicate lines or raw ESC.
+    await run(['add', 'both', 'first remote lesson']);
+    await run(['add', 'both', 'second remote lesson']);
+    const bothMiss = await run(['merge', 'src', idA, idB, 'merged\x1b[31mtext']);
+    expect(bothMiss.code).toBe(1);
+    expect(bothMiss.err).toContain(`found on: \`nb merge both ${idA} ${idB} "merged\\u001b[31mtext"\``);
+    expect(bothMiss.err).not.toContain('\x1b');
+    expect(bothMiss.err.match(/nb merge both/g)).toHaveLength(1);
   });
 });

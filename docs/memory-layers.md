@@ -128,7 +128,7 @@ nb list
 `duplicate` is a reason code for `nb merge`, not for `nb rm`, so a duplicate
 removed with `rm` is recorded as `--reason obsolete` plus a free-text
 `--note duplicate`. If you instead try to move the second copy, `nb move` does
-nothing: it prints `skipped (a near-duplicate already lives in …)`, leaves both
+nothing: it prints `skipped (an exact duplicate already lives in …)`, leaves both
 shelves unchanged, and still **exits 0**, so a script must read the message, not
 the exit code.
 

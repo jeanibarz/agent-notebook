@@ -531,10 +531,11 @@ function layeredBody(
     else hadGlobal = true;
     // Truncate by code points BEFORE `clean(...)` so neither emoji surrogate pairs
     // nor `\uXXXX` escape tokens produced by `clean` are ever split mid-sequence.
-    const rawDesc = String(r.desc || r.auto || '');
+    const rawDesc = String(r.desc || r.inheritedDesc || r.auto || '');
     const cps = [...rawDesc];
     const shortDesc = cps.length > 100 ? cps.slice(0, 100).join('') : rawDesc;
-    const text = '  ' + clean(r.shelf) + '  ' + r.lessons + '  ' + clean(shortDesc) + (!r.desc && r.auto ? '  (auto)' : '');
+    const tag = r.desc ? '' : r.inheritedDesc ? '  (inherited)' : r.auto ? '  (auto)' : '';
+    const text = '  ' + clean(r.shelf) + '  ' + r.lessons + '  ' + clean(shortDesc) + tag;
     prepared.push({ layer, text, len: text.length + 1 });
   }
   const unread = listing.total - listing.rows.length;

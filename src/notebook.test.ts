@@ -518,6 +518,97 @@ describe('near-duplicate advisory (FR-ADD-008)', () => {
     expect(r.nearId).toBeUndefined(); // below the (very high) bar ⇒ no advisory
     delete process.env.NB_NEAR_DUP;
   });
+
+  test('strips leading boilerplate prefixes for similarity only, leaving dedupKey and entryId intact', () => {
+    expect(dedupKey('TRAP: run vitest')).toBe('trap run vitest');
+    expect(entryId('TRAP: run vitest')).not.toBe(entryId('run vitest'));
+    expect(similarity('TRAP: run vitest before push', 'GOTCHA: run vitest before push')).toBe(1);
+    expect(similarity('[ci] NOTE: cache npm deps', 'WARN: cache npm deps')).toBe(1);
+    expect(similarity('works: pin node 20', 'bug: pin node 20')).toBe(1);
+    // Prefix-only strings never spike to 1.0 after stripping.
+    expect(similarity('TRAP:', 'NOTE:')).toBe(0);
+    expect(similarity('[tag]', '[other]')).toBe(0);
+  });
+
+  test('shelf-local IDF downweights shared boilerplate only when shelf has >= 10 entries and guards zero weight', async () => {
+    // 10 entries sharing the boilerplate prefix "always run npm build before".
+    for (let i = 0; i < 10; i++) {
+      await addEntry(dir, 'idf10', `always run npm build before step${i} target${i}`);
+    }
+    const rUnrelated = await addEntry(dir, 'idf10', 'always run npm build before deploying containers');
+    expect(rUnrelated.added).toBe(true);
+    expect(rUnrelated.nearId).toBeUndefined(); // boilerplate words have df=10 → idf=0
+
+    // Two entries sharing rare words still trigger above default 0.42.
+    await addEntry(dir, 'idf10', 'always run npm build before checking vitest snapshots');
+    const rRelated = await addEntry(dir, 'idf10', 'always run npm build before checking vitest coverage');
+    expect(rRelated.added).toBe(true);
+    expect(rRelated.nearId).toBe(entryId('always run npm build before checking vitest snapshots'));
+
+    // Guard zero-weight union (all tokens ubiquitous across >= 10 entries): no NaN / false 1.0 spike.
+    for (let i = 0; i < 10; i++) {
+      await addEntry(dir, 'allcommon', `alpha beta gamma delta ${i}`);
+    }
+    const rZero = await addEntry(dir, 'allcommon', 'delta gamma beta alpha');
+    expect(rZero.added).toBe(true);
+    expect(rZero.nearId).toBeUndefined();
+  });
+
+  test('addEntry opts.desc sets description atomically and refuses conflict or over-length before writing', async () => {
+    const created = await addEntry(dir, 'withdesc', 'first lesson', { desc: 'open when testing' });
+    expect(created.added).toBe(true);
+    expect(getDescription(dir, 'withdesc')).toBe('open when testing');
+
+    // Conflict on existing description: refused BEFORE writing lesson.
+    await expect(addEntry(dir, 'withdesc', 'second lesson', { desc: 'new desc' })).rejects.toThrow(/already has a description/);
+    expect(readEntries(dir, 'withdesc')).toHaveLength(1);
+    expect(getDescription(dir, 'withdesc')).toBe('open when testing');
+
+    // Over-length desc on new shelf: refused BEFORE creating shelf or writing lesson.
+    await expect(addEntry(dir, 'toolongdesc', 'lesson', { desc: 'x'.repeat(201) })).rejects.toThrow(/max is/);
+    expect(notebookExists(dir, 'toolongdesc')).toBe(false);
+
+    // Empty desc refused.
+    await expect(addEntry(dir, 'emptydesc', 'lesson', { desc: '   ' })).rejects.toThrow(/must not be empty/);
+    expect(notebookExists(dir, 'emptydesc')).toBe(false);
+  });
+
+  test('listNotebooks inherits bare base-shelf # desc: read-only for <base>@<slug> without modifying files', async () => {
+    await setDescription(dir, 'build', 'how to build and test');
+    await addEntry(dir, 'build@my-repo', 'run npm ci first');
+    await addEntry(dir, 'build@other', 'own desc lesson');
+    await setDescription(dir, 'build@other', 'custom repo desc');
+    // Empty phantom <base>@<slug> stays hidden despite base having a # desc:.
+    writeFileSync(join(dir, 'build@empty.md'), '', 'utf-8');
+
+    const listing = listNotebooks(dir, { prefix: 'build@' });
+    const myRepo = listing.rows.find((r) => r.shelf === 'build@my-repo')!;
+    expect(myRepo.desc).toBeNull();
+    expect(myRepo.inheritedDesc).toBe('how to build and test — in my-repo');
+    expect(getDescription(dir, 'build@my-repo')).toBeNull(); // zero file writes
+
+    const other = listing.rows.find((r) => r.shelf === 'build@other')!;
+    expect(other.desc).toBe('custom repo desc');
+    expect(other.inheritedDesc).toBeUndefined();
+
+    expect(listing.rows.find((r) => r.shelf === 'build@empty')).toBeUndefined();
+  });
+
+  test('listHint includes the shelf name when more than 10 entries exist', async () => {
+    for (let i = 0; i < 12; i++) await addEntry(dir, 'many', `lesson item ${i}`);
+    await expect(vote(dir, 'many', 'nonexistent-selector', 1)).rejects.toThrow(/run `nb show many`/);
+  });
+
+  test('merge and split return original source scores', async () => {
+    await addEntry(dir, 'ms', 'alpha one');
+    await addEntry(dir, 'ms', 'beta two');
+    await vote(dir, 'ms', 'alpha', 1);
+    const mr = await merge(dir, 'ms', 'alpha', 'beta', 'combined alpha beta');
+    expect(mr.sourceScores).toEqual([2, 1]);
+
+    const sr = await split(dir, 'ms', 'combined', 'part a', 'part b');
+    expect(sr.sourceScore).toBe(2);
+  });
 });
 
 describe('caps', () => {
@@ -7170,7 +7261,7 @@ describe('env-tunable clamps (boundary + garbage)', () => {
   });
 
   describe('clampRate-backed rate (nearThreshold)', () => {
-    // nearThreshold reads NB_NEAR_DUP through clampRate → [0, 1], default 0.5
+    // nearThreshold reads NB_NEAR_DUP through clampRate → [0, 1], default 0.42
     // (notebook.ts). clampRate uses Number(), so fractional and signed values
     // parse, unlike the parseInt path above.
     test('below 0 clamps up to 0', () => {
@@ -7183,10 +7274,10 @@ describe('env-tunable clamps (boundary + garbage)', () => {
       expect(nearThreshold()).toBe(1);
     });
 
-    test('a non-numeric value falls back to the default (0.5), never NaN', () => {
+    test('a non-numeric value falls back to the default (0.42), never NaN', () => {
       process.env.NB_NEAR_DUP = 'abc';
       const v = nearThreshold();
-      expect(v).toBe(0.5);
+      expect(v).toBe(0.42);
       expect(Number.isNaN(v)).toBe(false);
     });
 

@@ -333,23 +333,31 @@ library `addEntry` or a non-dash quoted argument. *(See [DP-5](#dp-5).)*
 
 <a id="fr-add-008"></a>
 **FR-ADD-008 (Should).** An accepted add whose lesson is *not* an exact-normal-form
-duplicate ([FR-ADD-003](#fr-add-003)) but whose trigram-Jaccard `similarity` to an
-existing entry is ≥ the near-duplicate threshold (`NB_NEAR_DUP`, default `0.5`;
+duplicate ([FR-ADD-003](#fr-add-003)) but whose lexical `similarity` to an
+existing entry is ≥ the near-duplicate threshold (`NB_NEAR_DUP`, default `0.42`;
 `0` disables the advisory) SHALL still be stored, and SHALL additionally surface a
 **non-blocking advisory** that names the resembling entry (the most similar; ties
-resolved to the earliest in storage order) and suggests a `merge`. The advisory SHALL NOT block, reject,
+resolved to the earliest in storage order) and suggests a `merge` while stating that
+it is word overlap and may be different. Leading boilerplate prefixes (`[tag]`,
+`TRAP:`, `GOTCHA:`, `WORKS:`, `NOTE:`, `WARN:`, `BUG:`, case-insensitive) are
+stripped for similarity scoring only (`dedupKey` and `entryId` stay untouched); on
+shelves with ≥ 10 entries, shelf-local IDF downweighting (`log((N + 1) / (df + 1))`)
+is used with empty/zero-weight guards. The advisory SHALL NOT block, reject,
 reorder, or otherwise alter the add — a fuzzy match must never cause a silent loss
 ([DP-5](#dp-5)). The resembling entry's id SHALL be recorded in the usage log's
 `collided` field on the (still `accepted`) row, so an accept-with-resemblance is a
 measurable near-duplicate / paraphrase-miss signal, distinct from a hard
 `dedup-blocked`. The check SHALL be deterministic, offline, and dependency-free — a
 lexical overlap, not embeddings or semantic ranking ([NG-001](#ng-001)). *(On the CLI
-the advisory goes to stderr so stdout stays pipe-clean; `--json` carries `nearId`.)*
+the advisory goes to stderr with shared content words so stdout stays pipe-clean;
+`--json` carries `nearId` without adding extra fields.)*
 When the resembling entry is the very one this add evicts from a full shelf, the result
 SHALL carry `nearEvicted: true`, the CLI SHALL print a note that does not suggest an
 `nb merge` naming the (no longer present) id, and the usage log's `collided` field SHALL
 still record that id.
 *Proven by:* `notebook.test.ts` → `describe('near-duplicate advisory (FR-ADD-008)')`;
+`notebook.test.ts` → "strips leading boilerplate prefixes for similarity only, leaving dedupKey and entryId intact"
+and "shelf-local IDF downweights shared boilerplate only when shelf has >= 10 entries and guards zero weight";
 `cli.test.ts` → "a resembling add still stores the lesson, warns on stderr, and logs the
 accepted row with the near-match id (FR-ADD-008)" and "a resembling add --json carries nearId; a
 dissimilar add does not warn"; `notebook.test.ts` → "an evicted near-match is flagged
@@ -362,10 +370,23 @@ prints no nb merge suggestion but still logs the id".
 |---|---|---|---|
 | empty notebook | `"lesson"` | `added` | yes, score +1 |
 | contains `dedupKey`-equal line | exact-normal-form duplicate | `duplicate` | no |
-| contains a trigram-similar line (≥ `NB_NEAR_DUP`) | same lesson reworded | `added` + advisory | yes, score +1 |
+| contains a similar line (trigram, or shelf-local IDF when ≥ 10 entries; ≥ `NB_NEAR_DUP`) | same lesson reworded | `added` + advisory | yes, score +1 |
 | `maxChars=30` | 50-char lesson | `too-long` | no |
 | full, mixed scores, newcomer not lowest | new lesson | `added` | yes, lowest evicted |
 | full, every entry outranks newcomer | new lesson | `added` | yes — lowest evicted, stalest survivor aged and moved to the end |
+
+<a id="fr-add-009"></a>
+**FR-ADD-009 (Should).** `nb add <shelf> "<lesson>" --desc "<text>"` (and `addEntry`'s
+optional `opts.desc`) SHALL validate `--desc` as non-empty and `<= maxChars()`, refuse
+with exit `1` (`bad_args` / `too_long`) **before** writing the lesson if the shelf already
+has a non-empty `# desc:`, and otherwise write the description atomically alongside the
+lesson. When adding to an existing undescribed shelf with `>= 5` entries (and no inherited
+base-shelf `# desc:`), the CLI SHALL emit a non-blocking 1-line stderr nudge to run
+`nb describe`; read-only `nb show` SHALL NOT emit it. An unreadable base-shelf file SHALL
+NOT fail the already-committed `add`.
+*Proven by:* `notebook.test.ts` → "addEntry opts.desc sets description atomically and refuses conflict or over-length before writing";
+`cli.test.ts` → "nb add --desc sets description atomically, refuses conflicts, and handles flag-shaped values"
+and "nb add nudges for nb describe on existing undescribed shelves with >= 5 entries (not on show or inherited)".
 
 ### 4.3 `vote`
 
@@ -419,6 +440,11 @@ when none), and the CLI SHALL name each one with its score on the human line and
 `--json`, because the merged entry does not inherit the absorbed entry's score.
 *Proven by:* `notebook.test.ts` → the `merge` test that drops a third dedup-equal entry and "a merge with no third match reports nothing absorbed (issue #454)"; `cli.test.ts` → "merge names a third lesson it absorbed, with its score, in text and --json (issue #454)".
 
+In addition, `merge` returns `sourceScores` (original scores aligned with `sources`), and
+human CLI output includes both original IDs/scores alongside the merged ID.
+*Proven by:* `notebook.test.ts` → "merge and split return original source scores";
+`cli.test.ts` → "merge: \"1 line\" when the merge leaves one, \"2 lines\" when it leaves two".
+
 ### 4.6 `split`
 
 <a id="fr-split-001"></a>
@@ -440,11 +466,20 @@ equals a *surviving* entry's. A half MAY equal the entry being split, since that
 is removed. Over-long halves are rejected, never truncated ([DP-5](#dp-5)).
 *Proven by:* `notebook.test.ts` → `describe('split')` and `cli.test.ts` → `describe('split (issue #68)')`.
 
+`split` also returns `sourceScore` (the replaced entry's original score), and human CLI
+output echoes the replaced ID, original score, and both produced IDs.
+*Proven by:* `notebook.test.ts` → "merge and split return original source scores";
+`cli.test.ts` → "split: \"2 lines\" on a one-lesson shelf, \"1 line\" when a cap of 1 evicts a half".
+
 ### 4.7 `rm`
 
 <a id="fr-rm-001"></a>
 **FR-RM-001 (Must).** `remove(dir, shelf, selector)` SHALL delete the uniquely
-selected entry and return its text and score. An empty notebook SHALL throw.
+selected entry and return its text and score. An empty notebook SHALL throw. On the CLI,
+human output prints a return-slip receipt containing the entry ID, score, and POSIX
+single-quoted text; when `score >= 3`, it also notes that re-adding resets score to `+1`
+while git history keeps the original score.
+*Proven by:* `cli.test.ts` → "rm receipt includes id, score, POSIX single-quoted text, and score>=3 warning".
 
 ### 4.7a `move`
 
@@ -617,8 +652,14 @@ Part of epic [#73](https://github.com/jeanibarz/agent-notebook/issues/73) (Phase
 **FR-LIST-003 (Should).** When a notebook has no `# desc:` description, `list` SHALL
 fall back to its **top-scored lesson** (the `render`/`ordered` top row) as the
 displayed trigger, marked `(auto)`; the `NotebookSummary.auto` field carries that
-text and `desc` is `null`. A notebook WITH a description SHALL show it verbatim and
-unmarked.
+text and `desc` is `null`. For a project shelf `<base>@<slug>` with `desc: null` whose
+bare `<base>` shelf in the same store has an explicit `# desc:`, `listNotebooks` SHALL
+populate read-only `inheritedDesc` (`<baseDesc> — in <slug>`, zero file writes, keeping
+`desc: null` truthful and still hiding empty phantoms), and `nb list` / `nb brief` SHALL
+display it marked `(inherited)` instead of `(auto)`. A notebook WITH a description SHALL
+show it verbatim and unmarked.
+*Proven by:* `notebook.test.ts` → "listNotebooks inherits bare base-shelf # desc: read-only for <base>@<slug> without modifying files";
+`cli.test.ts` → "nb list and nb brief display inherited base-shelf # desc: as (inherited)".
 
 <a id="fr-list-004"></a>
 **FR-LIST-004 (Should).** `listNotebooks` SHALL HIDE a notebook that has zero lessons
@@ -842,7 +883,16 @@ escapes raw control/ANSI characters from user argv and disk filenames via
 names `a one-line description` for `nb describe <shelf> -`; and `nb list` / `nb path`
 reject extra positional arguments and duplicate `--usage` (issue #682). An unknown *command* is unaffected —
 it keeps the exit-`2` [FR-CLI-002](#fr-cli-002) path, never downgraded to this exit-`1` one.
-*Proven by:* `cli.test.ts` → `describe('nb unknown-flag rejection (issue #267)')`.
+For common guessed command verbs, `closestCommand` checks the static `COMMAND_SYNONYMS`
+map (`read`/`cat`/`open`/`view` → `show`, `grep`/`find`/`query` → `search`,
+`remove`/`del`/`delete` → `rm`, `mv` → `move`, `upvote`/`downvote` → `vote`,
+`create`/`new` → `add`) before edit distance. When `nb show` rejects `--limit`, it
+redirects callers to `nb stale <shelf> --limit N` / `nb search --limit N`.
+Stray single-token short flags matching `/^-[a-zA-Z]\S*$/` before `--` (except `-h`, `-v`, `-`, and `-1`) are also rejected as `bad_args` (exit `1`) with a hint to place `--` before literal operands starting with `-`; multi-word lesson text containing spaces (e.g. `"-e exits on error"`) is unaffected.
+*Proven by:* `cli.test.ts` → `describe('nb unknown-flag rejection (issue #267)')`;
+`suggest.test.ts` → `describe('command synonyms (PR 2 #4 / 7G)')`;
+`cli.test.ts` → "unknown verb synonyms suggest the right command (exit 2) without misleading edit-distance hits"
+and "stray short flags fail before show prints output, while preserving -, -1, -h, -v, and post--- literals".
 
 <a id="fr-cli-010"></a>
 **FR-CLI-010 (Should).** `nb completion <bash|zsh>` SHALL print a static, offline,
@@ -3002,7 +3052,7 @@ to the default (integer vars also fall back on a non-numeric string).
 | `NB_SESSION` | _(unset → blank)_ | — | Session id a caller/hook sets; recorded per usage row ([FR-USAGE-002](#fr-usage-002)) to group a session's calls. |
 | `NB_MAX_LINES` | 50 | 1–5000 | `maxLines` — entries per notebook (a deliberately tight default so eviction pressure stays meaningful and a notebook keeps only what earns its place; raise it for a shelf that genuinely needs more). |
 | `NB_MAX_CHARS` | 200 | 20–2000 | `maxChars` — characters per lesson. A `maxChars` in the folder's `.nb.json` wins over it ([FR-CONFIG-003](#fr-config-003)). |
-| `NB_NEAR_DUP` | 0.5 | 0–1 | `nearThreshold` — trigram-Jaccard similarity at/above which an accepted `add` prints a non-blocking merge advisory ([FR-ADD-008](#fr-add-008)); `0` disables it. |
+| `NB_NEAR_DUP` | 0.42 | 0–1 | `nearThreshold` — lexical similarity at/above which an accepted `add` prints a non-blocking merge advisory ([FR-ADD-008](#fr-add-008)); `0` disables it. |
 | `NB_USAGE_RING` | 5000 | 100–100000 | `usageRing` — rows in the usage log. |
 | `NB_LOOP_N` | 10 | 2–1000 | Loop anomaly: call count threshold. |
 | `NB_LOOP_WINDOW_S` | 120 | 5–86400 | Loop anomaly: window (seconds). |

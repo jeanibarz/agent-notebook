@@ -29,7 +29,7 @@ For developers who run AI agents and want them to carry a few durable lessons ac
 usage:
   nb show   <shelf>... [--json]            print one or more notebooks (highest-scored first; --json emits {shelf,description,entries} — a lone object for one shelf, an array for several; each entry carries a dedup key)
   nb stale  <shelf> [--limit N] [--json]   list cull candidates to downvote/rm, most disposable first (lowest score, then stalest; default ${STALE_DEFAULT_LIMIT})
-  nb add    <shelf> "<lesson>"             add a lesson (exact dup skipped; a near-dup still adds but warns; rejected if too long, never truncated)
+  nb add    <shelf> "<lesson>" [--desc "<text>"]  add a lesson (exact dup skipped; a near-dup still adds but warns; rejected if too long, never truncated; --desc sets description only if absent)
   nb add    <shelf> -                      read the lesson from stdin (one line; multi-line is refused)
   nb vote   <shelf> <id|query> +1|-1       upvote/downvote an entry you used
   nb vote   <shelf> <id1,id2,…> +1|-1      batch: vote several ids at once with one delta (one lock, one write)
@@ -75,8 +75,8 @@ notes:
   - \`nb move <from> <to> <id|query>\` relocates one entry to another shelf WITH ITS
     SCORE INTACT — the score-preserving consolidation \`add\`+\`rm\` cannot do (\`add\`
     resets to +1). It refuses, writing nothing, if source and target are the same
-    shelf, the selector is absent/ambiguous, or the target already holds a
-    near-duplicate; the moved entry is admitted like a newcomer, so a full target
+    shelf, the selector is absent/ambiguous, or the target already holds an
+    exact duplicate; the moved entry is admitted like a newcomer, so a full target
     ages/evicts its stalest OTHER line, never the lesson you moved.
   - \`nb vote <shelf> <id1,id2,…> +1|-1\` votes SEVERAL entries with one delta in a
     single call — the end-of-session retro promoting/demoting a handful of lessons

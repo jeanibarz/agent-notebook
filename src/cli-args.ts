@@ -1,6 +1,6 @@
 import { KNOWN_COMMANDS } from './commands.js';
 import { escapeDiskName, NbError } from './notebook.js';
-import { closestMatch } from './suggest.js';
+import { closestMatch, synonymCommand } from './suggest.js';
 
 /**
  * Default row cap for `nb list` when `--limit` is not given. The index is meant
@@ -54,6 +54,10 @@ export function closestCommand(
   input: string,
   commands: readonly string[] = KNOWN_COMMANDS,
 ): string | undefined {
+  if (commands === KNOWN_COMMANDS) {
+    const syn = synonymCommand(input);
+    if (syn !== undefined && commands.includes(syn)) return syn;
+  }
   return closestMatch(input, commands);
 }
 
@@ -75,7 +79,7 @@ export function closestCommand(
 export const KNOWN_FLAGS: Record<string, readonly string[]> = {
   show: [],
   stale: ['--limit'],
-  add: ['--reason', '--note'],
+  add: ['--reason', '--note', '--desc'],
   vote: [],
   merge: ['--reason', '--note'],
   split: ['--reason', '--note'],
@@ -108,7 +112,7 @@ export const KNOWN_FLAGS: Record<string, readonly string[]> = {
  * literal `--json` value in an accepted value-flag slot is likewise kept by
  * `stripJsonFlag` instead of being stripped as the global flag (issue #655).
  */
-const VALUE_FLAGS = new Set(['--reason', '--note', '--limit', '--since', '--session', '--work-dir', '--hook', '--max-chars']);
+const VALUE_FLAGS = new Set(['--reason', '--note', '--desc', '--limit', '--since', '--session', '--work-dir', '--hook', '--max-chars']);
 
 /**
  * Refuse an unknown or misplaced long option rather than silently swallowing it
@@ -132,12 +136,25 @@ export function assertKnownFlags(cmd: string, head: string[]): void {
   accepted.add('--json'); // parsed globally for every command (see `json` below)
   for (let i = 1; i < head.length; i++) {
     const tok = head[i];
-    // A literal operand or positional (incl. a bare `--`, and short tokens like
-    // the `-` stdin sentinel or a `-1` vote delta): never a long option.
-    if (tok === '--' || !tok.startsWith('--')) continue;
+    // A literal operand or positional (incl. a bare `--`, the `-` stdin sentinel,
+    // a `-1` vote delta, and `-h`/`-v`): never an unknown option.
+    if (tok === '--' || tok === '-' || tok === '-h' || tok === '-v') continue;
+    if (/^-[a-zA-Z]\S*$/.test(tok)) {
+      throw new NbError(
+        'bad_args',
+        `unknown short option "${escapeDiskName(tok)}" for \`nb ${cmd}\` (use \`--\` before a literal operand starting with "-")`,
+      );
+    }
+    if (!tok.startsWith('--')) continue;
     if (accepted.has(tok)) {
       if (VALUE_FLAGS.has(tok)) i++; // skip its value token (may be flag-shaped)
       continue;
+    }
+    if (cmd === 'show' && tok === '--limit') {
+      throw new NbError(
+        'bad_args',
+        `unknown option "--limit" for \`nb show\`. Try \`nb stale <shelf> --limit N\` or \`nb search --limit N\`.`,
+      );
     }
     const near = closestCommand(tok, [...accepted]);
     const hint = near ? ` Did you mean \`${near}\`?` : '';
@@ -176,6 +193,20 @@ export function assertOperandCount(
   max: number | undefined = Object.hasOwn(MAX_ARGS, cmd) ? MAX_ARGS[cmd] : undefined,
 ): void {
   if (max === undefined || args.length <= max) return;
+  if (cmd === 'vote' && args.length > 4) {
+    const middle = args.slice(2, args.length - 1);
+    const tail = args[args.length - 1]!;
+    if (
+      middle.length >= 2 &&
+      middle.every((m) => /^[0-9a-f]+$/i.test(m)) &&
+      tryParseDelta(tail) !== null
+    ) {
+      throw new NbError(
+        'bad_args',
+        `separate multiple ids with commas, not spaces — usage: nb vote ${escapeDiskName(args[1]!)} ${middle.map(escapeDiskName).join(',')} ${escapeDiskName(tail)}`,
+      );
+    }
+  }
   throw new NbError(
     'bad_args',
     `unexpected extra argument "${escapeDiskName(args[max]!)}" for \`nb ${cmd}\` — quote multi-word text as one argument`,

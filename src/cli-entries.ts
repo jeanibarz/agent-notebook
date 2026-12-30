@@ -39,7 +39,7 @@ import {
   type Entry,
 } from './notebook.js';
 import { fmt, plural, renderConflict } from './render.js';
-import { closestShelf } from './suggest.js';
+import { shelfSuggestions } from './suggest.js';
 import { formatEvictedUsage, normalizeReason, type UsageMeta } from './usage.js';
 
 export interface EntryCall {
@@ -50,32 +50,155 @@ export interface EntryCall {
   json: boolean;
   reasonArg: string | undefined;
   noteArg: string | undefined;
+  descArg?: string | undefined;
   meta: UsageMeta;
   readStdinLine: (label?: string) => Promise<string>;
   setShelf: (shelf: string) => void;
 }
 
+const SIX_HEX_RE = /^[0-9a-f]{6}$/i;
+const SIM_PREFIX_RE = /^(?:\[[^\]\n]{1,32}\]|(?:trap|gotcha|works|note|warn|bug)\s*:)\s*/i;
+const STOP_WORDS = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'your', 'have',
+  'been', 'are', 'was', 'were', 'will', 'can', 'not', 'but', 'all', 'any',
+  'out', 'use', 'via', 'you', 'its', 'has', 'had', 'did', 'does', 'than',
+  'then', 'when', 'where', 'which', 'who', 'how', 'why', 'one', 'two', 'off',
+  'per', 'before', 'after', 'only', 'also', 'must', 'should', 'always', 'never',
+]);
+
+function posixQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+function stripSimPrefixLocal(text: string): string {
+  let cur = text.trimStart();
+  for (let i = 0; i < 4; i++) {
+    const m = SIM_PREFIX_RE.exec(cur);
+    if (!m) break;
+    const rest = cur.slice(m[0].length).trimStart();
+    if (rest === '') break;
+    cur = rest;
+  }
+  return cur;
+}
+
+function contentTokens(text: string): string[] {
+  const raw = stripSimPrefixLocal(text).toLowerCase().match(/[a-z0-9]+/g) ?? [];
+  return [...new Set(raw.filter((w) => w.length >= 2 && !STOP_WORDS.has(w)))];
+}
+
+function sharedContentWords(
+  lesson: string,
+  nearText: string,
+  existingEntries: readonly Entry[],
+  max = 5,
+): string[] {
+  const setA = new Set(contentTokens(lesson));
+  const shared = contentTokens(nearText).filter((w) => setA.has(w));
+  if (shared.length === 0) return [];
+  const df = new Map<string, number>();
+  for (const e of existingEntries) {
+    for (const w of contentTokens(e.text)) df.set(w, (df.get(w) ?? 0) + 1);
+  }
+  shared.sort(
+    (a, b) =>
+      (df.get(a) ?? 0) - (df.get(b) ?? 0) ||
+      b.length - a.length ||
+      (a < b ? -1 : a > b ? 1 : 0),
+  );
+  return shared.slice(0, max).map((w) => stripLineControls(w));
+}
+
+function shelfMissingHint(dir: string, shelf: string, cmd: string): { hint: string; glued: boolean } {
+  const sug = shelfSuggestions(shelf, listShelves(dir));
+  if (!sug) return { hint: ' — run `nb list` to see existing shelves', glued: false };
+  if (sug.kind === 'glued') {
+    const p = escapeDiskName(sug.prefix);
+    const h = escapeDiskName(sug.hex);
+    return {
+      hint: ` — looks like shelf "${p}" and id "${h}" glued together; try: nb ${cmd} ${p} ${h} (run \`nb list\` to see existing shelves)`,
+      glued: true,
+    };
+  }
+  if (sug.kind === 'projects') {
+    const list = sug.suggestions.map((x) => `"${escapeDiskName(x)}"`).join(', ');
+    return { hint: ` — did you mean ${list}? (run \`nb list\` to see existing shelves)`, glued: false };
+  }
+  return {
+    hint: ` — did you mean "${escapeDiskName(sug.suggestions[0]!)}"? (run \`nb list\` to see existing shelves)`,
+    glued: false,
+  };
+}
+
 /**
- * Guard a mutation (`vote`/`split`/`rm`/`move`) that names a shelf: if the shelf
- * was never created, the op cannot run, but letting the core selector/empty
- * throw call it an *empty* notebook mislabels a typo — and so sends an agent to
- * seed a brand-new lesson onto the wrong (nonexistent) shelf, silently
- * fragmenting memory across typo shelves (issue #200). Mirror `show`'s
- * exists-vs-empty split (issue #166): say `no notebook for shelf "X"` and,
- * unlike the generic empty-state error, point at the nearest existing shelf when
- * one is close (did-you-mean). A shelf whose file exists but holds no lessons is
- * NOT intercepted here — it still reaches the core "is empty" throw, so the #166
- * distinction is preserved. Advisory only; keeps the `no_match` class (exit 1).
- * An unsafe shelf name still throws `bad_args` first (via `notebookExists` →
- * `shelfFile` → `assertSafeShelf`), exactly as the core call would.
+ * Scan other `.md` shelves in `dir` ONLY (capped at 500 files) for an exact
+ * 6-hex entry id. Returns ALL matching shelves (handles colliding IDs).
+ * Purely advisory — never redirects reads or writes (DP-5).
  */
-function requireExistingShelf(dir: string, shelf: string): void {
+const CROSS_SHELF_CAP = 500;
+function findIdShelves(dir: string, id: string, excludeShelf?: string, cap = CROSS_SHELF_CAP): string[] {
+  if (!SIX_HEX_RE.test(id)) return [];
+  const target = id.toLowerCase();
+  const matches: string[] = [];
+  for (const s of listShelves(dir).slice(0, cap)) {
+    if (s === excludeShelf) continue;
+    try {
+      const { entries } = readShelf(dir, s);
+      if (entries.some((e) => entryId(e.text) === target)) matches.push(s);
+    } catch {
+      // Skip invalid/unreadable shelves during advisory scan.
+    }
+  }
+  return matches;
+}
+
+function idLocatorSuffix(matches: readonly string[], buildCmd: (safeShelf: string) => string): string {
+  if (matches.length === 0) return '';
+  return `\n  found on: ${matches.map((m) => `\`${buildCmd(escapeDiskName(m))}\``).join(', ')}`;
+}
+
+function isVoteDirectionWord(s: string): boolean {
+  return tryParseDelta(s) !== null || /^(?:up|down)$/i.test(s.trim());
+}
+
+function rejectIdInShelfSlot(
+  call: EntryCall,
+  shelf: string,
+  usage: string,
+  buildCmd: (safeShelf: string, id: string) => string,
+): void {
+  if (notebookExists(call.dir, shelf) || !SIX_HEX_RE.test(shelf)) return;
+  call.setShelf('-');
+  const matches = findIdShelves(call.dir, shelf);
+  throw new NbError(
+    'bad_args',
+    `"${escapeDiskName(shelf)}" looks like an entry id; <shelf> must come first — ${usage}${idLocatorSuffix(matches, (m) => buildCmd(m, shelf))}`,
+  );
+}
+
+function requireExistingShelf(dir: string, shelf: string, cmd = 'vote', setShelf?: (s: string) => void): void {
   if (notebookExists(dir, shelf)) return;
-  const near = closestShelf(shelf, listShelves(dir));
-  const hint = near
-    ? ` — did you mean "${escapeDiskName(near)}"? (run \`nb list\` to see existing shelves)`
-    : ' — run `nb list` to see existing shelves';
+  const { hint, glued } = shelfMissingHint(dir, shelf, cmd);
+  if (glued && setShelf) setShelf('-');
   throw new NbError('no_match', `no notebook for shelf "${escapeDiskName(shelf)}"${hint}`);
+}
+
+function hasEffectiveDesc(dir: string, shelf: string): boolean {
+  try {
+    const raw = getDescription(dir, shelf);
+    if (raw !== null && stripLineControls(raw).trim() !== '') return true;
+    const at = shelf.lastIndexOf('@');
+    if (at > 0 && at < shelf.length - 1) {
+      const base = shelf.slice(0, at);
+      if (notebookExists(dir, base)) {
+        const baseRaw = getDescription(dir, base);
+        if (baseRaw !== null && stripLineControls(baseRaw).trim() !== '') return true;
+      }
+    }
+  } catch {
+    // Post-write advisory check only: an unreadable/hostile base shelf must never fail an already-committed add.
+  }
+  return false;
 }
 
 /**
@@ -221,7 +344,7 @@ export function handleShow(call: EntryCall): CommandOutcome {
       // a shelf whose file exists but holds no lessons. Not found is not an
       // error, so exit stays 0 (like `describe`'s read path).
       if (!notebookExists(dir, s)) {
-        process.stderr.write(`no notebook for shelf "${escapeDiskName(s)}" — run \`nb list\` to see existing shelves\n`);
+        process.stderr.write(`no notebook for shelf "${escapeDiskName(s)}"${shelfMissingHint(dir, s, 'show').hint}\n`);
       } else {
         process.stdout.write(renderEntries(s, entries) + '\n');
         // Copy-paste vote hint (issue #223): the usage audit found ~1 in 5
@@ -273,7 +396,7 @@ export function handleStale(call: EntryCall): CommandOutcome {
   } else if (!result.exists) {
     // A never-created shelf must not read as a real empty notebook (DP-5,
     // issue #166) — mirror `show`'s stderr message; not found is exit 0.
-    process.stderr.write(`no notebook for shelf "${escapeDiskName(shelf)}" — run \`nb list\` to see existing shelves\n`);
+    process.stderr.write(`no notebook for shelf "${escapeDiskName(shelf)}"${shelfMissingHint(dir, shelf, 'stale').hint}\n`);
   } else if (result.total === 0) {
     process.stdout.write(`(notebook for shelf "${shelf}" has no lessons to cull)\n`);
   } else {
@@ -296,7 +419,7 @@ export function handleStale(call: EntryCall): CommandOutcome {
 }
 
 export async function handleAdd(call: EntryCall): Promise<CommandOutcome> {
-  const { dir, args, json, reasonArg, noteArg, meta, readStdinLine, setShelf } = call;
+  const { dir, args, json, reasonArg, noteArg, descArg, meta, readStdinLine, setShelf } = call;
   const shelf = need(args[1], 'shelf');
   setShelf(shelf);
   // A lesson operand of `-` means "read the lesson from stdin" so a
@@ -309,7 +432,7 @@ export async function handleAdd(call: EntryCall): Promise<CommandOutcome> {
   // unchanged `addEntry`, so caps, dedup, and eviction behave identically.
   let lesson = need(args[2], 'lesson');
   if (lesson === '-') lesson = await readStdinLine();
-  const r = await addEntry(dir, shelf, lesson);
+  const r = await addEntry(dir, shelf, lesson, descArg !== undefined ? { desc: descArg } : undefined);
   // Record which entry was touched and how it landed BEFORE the output
   // branch below, which can `throw`/`return` on 'too-long' — the finally
   // still logs, so meta must already be set.
@@ -349,17 +472,36 @@ export async function handleAdd(call: EntryCall): Promise<CommandOutcome> {
     if (r.nearId && r.nearEvicted) {
       // The resembling lesson is the one this add just evicted, so it is no
       // longer on the shelf: a `nb merge` naming it would fail (issue #451).
-      process.stderr.write(`note: resembles a lesson this add evicted: "${r.nearText}"\n`);
-    } else if (r.nearId) {
       process.stderr.write(
-        `note: resembles ${r.nearId} "${r.nearText}" — if that is the same lesson reworded, ` +
-          `consolidate with: nb merge ${shelf} ${r.nearId} ${r.id} "<combined>"\n`,
+        `note: looks similar to a lesson this add evicted: "${stripLineControls(r.nearText ?? '')}" (just word overlap, may be different).\n`,
+      );
+    } else if (r.nearId) {
+      let existingEntries: Entry[] = [];
+      try {
+        existingEntries = readShelf(dir, shelf).entries;
+      } catch {
+        existingEntries = [];
+      }
+      const shared = sharedContentWords(lesson, r.nearText ?? '', existingEntries);
+      const sharedPart = shared.length > 0 ? `shared: ${shared.join(', ')} — ` : '';
+      const safeShelf = escapeDiskName(shelf);
+      process.stderr.write(
+        `note: looks similar to ${r.nearId} "${stripLineControls(r.nearText ?? '')}" (${sharedPart}just word overlap, may be different).\n` +
+          `  Same point? nb merge ${safeShelf} ${r.nearId} ${r.id} "<combined>" --reason duplicate\n` +
+          `  Different rule? Keep both — your new tip was already saved.\n`,
       );
     }
     // Non-blocking new-shelf advisory (issue #354): the one outcome of
     // `add` the agent is not otherwise told about. stderr, so stdout stays
     // pipe-clean; the exit code is unchanged.
-    if (r.created) writeCreatedNote(shelf, r.similarShelves ?? [], r.id, true);
+    if (r.created) {
+      writeCreatedNote(shelf, r.similarShelves ?? [], r.id, descArg === undefined);
+    } else if (descArg === undefined && r.size >= 5 && !hasEffectiveDesc(dir, shelf)) {
+      const safeShelf = escapeDiskName(shelf);
+      process.stderr.write(
+        `note: shelf "${safeShelf}" has no description — say when to open it: nb describe ${safeShelf} "<when to open this shelf>"\n`,
+      );
+    }
   }
 }
 
@@ -367,18 +509,47 @@ export async function handleVote(call: EntryCall): Promise<CommandOutcome> {
   const { dir, args, json, meta, setShelf } = call;
   const shelf = need(args[1], 'shelf');
   setShelf(shelf);
+  if (isVoteDirectionWord(shelf)) {
+    let exists = false;
+    try {
+      exists = notebookExists(dir, shelf);
+    } catch {
+      // Non-shelf direction tokens like "+1", "-1", "++", "--" fail assertSafeShelf.
+      exists = false;
+    }
+    if (!exists) {
+      setShelf('-');
+      throw new NbError('bad_args', `direction goes last — ${VOTE_USAGE}`);
+    }
+  }
   const selector = need(args[2], 'id|query');
   const rawDelta = args[3];
   if (rawDelta == null || rawDelta === '') {
     // Catch the common shelf-less invocation (`nb vote <id> +1`) without
-    // guessing a shelf across notebooks: point callers at the full usage.
-    const hint = args.length === 3 && /^[0-9a-f]{6}$/i.test(shelf) && tryParseDelta(selector) !== null
-      ? ` ("${shelf}" looks like an entry id; <shelf> must come first)`
-      : '';
-    throw new NbError('bad_args', `missing <+1|-1> argument${hint} — ${VOTE_USAGE}`);
+    // guessing a shelf across notebooks: point callers at the full usage and
+    // any shelf inside `dir` that actually holds that 6-hex id.
+    if (args.length === 3 && !notebookExists(dir, shelf) && SIX_HEX_RE.test(shelf) && tryParseDelta(selector) !== null) {
+      setShelf('-');
+      const canonSign = tryParseDelta(selector)! > 0 ? '+1' : '-1';
+      const matches = findIdShelves(dir, shelf);
+      throw new NbError(
+        'bad_args',
+        `missing <+1|-1> argument ("${escapeDiskName(shelf)}" looks like an entry id; <shelf> must come first) — ${VOTE_USAGE}${idLocatorSuffix(matches, (m) => `nb vote ${m} ${escapeDiskName(shelf)} ${canonSign}`)}`,
+      );
+    }
+    if (!notebookExists(dir, shelf)) {
+      const { hint, glued } = shelfMissingHint(dir, shelf, 'vote');
+      if (glued) {
+        setShelf('-');
+        throw new NbError('no_match', `no notebook for shelf "${escapeDiskName(shelf)}"${hint}`);
+      }
+    }
+    throw new NbError('bad_args', `missing <+1|-1> argument — ${VOTE_USAGE}`);
   }
   const delta = parseDelta(rawDelta);
-  requireExistingShelf(dir, shelf);
+  const canonDelta = delta > 0 ? '+1' : '-1';
+  rejectIdInShelfSlot(call, shelf, VOTE_USAGE, (m, id) => `nb vote ${m} ${escapeDiskName(id)} ${canonDelta}`);
+  requireExistingShelf(dir, shelf, 'vote', setShelf);
   // Batch form: a comma-separated list of ≥2 BARE HEX ids votes them all
   // with one delta, one lock, one write — the end-of-session retro
   // promoting several lessons at once (N calls → 1). It is id-only on
@@ -389,6 +560,16 @@ export async function handleVote(call: EntryCall): Promise<CommandOutcome> {
   const ids = parseVoteIdList(selector);
   if (ids) {
     const sign = delta > 0 ? '+1' : '-1';
+    const seenIds = new Set<string>();
+    const dupedIds = new Set<string>();
+    for (const id of ids) {
+      const low = id.toLowerCase();
+      if (seenIds.has(low)) dupedIds.add(low);
+      seenIds.add(low);
+    }
+    for (const id of dupedIds) {
+      process.stderr.write(`warning: selector repeats id ${id} — it will be voted multiple times\n`);
+    }
     const results = await voteMany(dir, shelf, ids, delta);
     const landed = results.filter((r) => r.id !== undefined);
     const failed = results.filter((r) => r.error !== undefined);
@@ -400,6 +581,12 @@ export async function handleVote(call: EntryCall): Promise<CommandOutcome> {
       // that landed; the first line of each selector's error is enough.
       for (const r of failed) {
         process.stderr.write(`✗ ${r.selector}: ${(r.error as string).split('\n')[0]}\n`);
+        if (SIX_HEX_RE.test(r.selector)) {
+          const matches = findIdShelves(dir, r.selector, shelf);
+          if (matches.length > 0) {
+            process.stderr.write(`  found ${r.selector} on: ${matches.map((m) => `\`nb vote ${escapeDiskName(m)} ${r.selector} ${sign}\``).join(', ')}\n`);
+          }
+        }
       }
     }
     if (landed.length === 0) {
@@ -428,7 +615,20 @@ export async function handleVote(call: EntryCall): Promise<CommandOutcome> {
     // Any per-id failures were already reported on stderr above.
     return;
   }
-  const r = await vote(dir, shelf, selector, delta);
+  let r;
+  try {
+    r = await vote(dir, shelf, selector, delta);
+  } catch (err) {
+    if (err instanceof NbError && err.errorClass === 'no_match' && SIX_HEX_RE.test(selector.trim())) {
+      const id = selector.trim();
+      const sign = delta > 0 ? '+1' : '-1';
+      const matches = findIdShelves(dir, id, shelf);
+      if (matches.length > 0) {
+        throw new NbError('no_match', `${err.message}${idLocatorSuffix(matches, (m) => `nb vote ${m} ${id} ${sign}`)}`);
+      }
+    }
+    throw err;
+  }
   meta.entries = [entryId(r.text)];
   meta.outcome = delta > 0 ? 'up' : 'down';
   if (json) process.stdout.write(JSON.stringify(r) + '\n');
@@ -439,11 +639,47 @@ export async function handleMerge(call: EntryCall): Promise<CommandOutcome> {
   const { dir, args, json, reasonArg, noteArg, meta, setShelf } = call;
   const shelf = need(args[1], 'shelf');
   setShelf(shelf);
+  rejectIdInShelfSlot(call, shelf, 'usage: nb merge <shelf> <idA> <idB> "<merged>"', (m, id) =>
+    `nb merge ${m} ${escapeDiskName(id)} ${escapeDiskName(args[2] ?? '<idB>')} "${escapeDiskName(args[3] ?? '<merged>')}"`,
+  );
   const a = need(args[2], 'idA');
   const b = need(args[3], 'idB');
   const merged = need(args[4], 'merged lesson');
-  requireExistingShelf(dir, shelf);
-  const r = await merge(dir, shelf, a, b, merged);
+  requireExistingShelf(dir, shelf, 'merge', setShelf);
+  let r;
+  try {
+    r = await merge(dir, shelf, a, b, merged);
+  } catch (err) {
+    if (err instanceof NbError && err.errorClass === 'no_match') {
+      const aTrim = a.trim();
+      const bTrim = b.trim();
+      const matchesA = SIX_HEX_RE.test(aTrim) ? findIdShelves(dir, aTrim, shelf) : [];
+      const matchesB =
+        SIX_HEX_RE.test(bTrim) && bTrim.toLowerCase() !== aTrim.toLowerCase()
+          ? findIdShelves(dir, bTrim, shelf)
+          : [];
+      const setB = new Set(matchesB);
+      const both = matchesA.filter((m) => setB.has(m));
+      const bothSet = new Set(both);
+      const onlyA = matchesA.filter((m) => !bothSet.has(m));
+      const onlyB = matchesB.filter((m) => !bothSet.has(m));
+      const safeA = escapeDiskName(aTrim);
+      const safeB = escapeDiskName(bTrim);
+      const safeMerged = escapeDiskName(merged);
+      const lines: string[] = [];
+      if (both.length > 0) {
+        lines.push(idLocatorSuffix(both, (m) => `nb merge ${m} ${safeA} ${safeB} "${safeMerged}"`));
+      }
+      if (onlyA.length > 0) {
+        lines.push(`\n  found ${safeA} on: ${onlyA.map((m) => `"${escapeDiskName(m)}"`).join(', ')}`);
+      }
+      if (onlyB.length > 0) {
+        lines.push(`\n  found ${safeB} on: ${onlyB.map((m) => `"${escapeDiskName(m)}"`).join(', ')}`);
+      }
+      if (lines.length > 0) throw new NbError('no_match', `${err.message}${lines.join('')}`);
+    }
+    throw err;
+  }
   meta.entries = [...(r.sources ?? []), ...(r.id ? [r.id] : [])];
   meta.outcome = 'merged';
   recordEvictionUsage(meta, r);
@@ -451,7 +687,10 @@ export async function handleMerge(call: EntryCall): Promise<CommandOutcome> {
   recordReasonUsage(meta, 'merge', reasonArg, noteArg);
   if (json) process.stdout.write(JSON.stringify(r) + '\n');
   else {
-    process.stdout.write(`merged two entries into one — ${plural(r.size, 'line')}${formatCapSideEffects(r)}`);
+    const receipt = r.sources && r.sourceScores
+      ? ` (${r.sources[0]} [${fmt(r.sourceScores[0])}], ${r.sources[1]} [${fmt(r.sourceScores[1])}] → ${r.id})`
+      : '';
+    process.stdout.write(`merged two entries into one${receipt} — ${plural(r.size, 'line')}${formatCapSideEffects(r)}`);
     // A third lesson identical to the merged text was dropped; say so, with
     // the score it held (the merged entry does not inherit it — issue #454).
     for (const ab of r.absorbed) {
@@ -465,11 +704,29 @@ export async function handleSplit(call: EntryCall): Promise<CommandOutcome> {
   const { dir, args, json, reasonArg, noteArg, meta, setShelf } = call;
   const shelf = need(args[1], 'shelf');
   setShelf(shelf);
+  rejectIdInShelfSlot(call, shelf, 'usage: nb split <shelf> <id|query> "<a>" "<b>"', (m, id) =>
+    `nb split ${m} ${escapeDiskName(id)} "${escapeDiskName(args[2] ?? '<a>')}" "${escapeDiskName(args[3] ?? '<b>')}"`,
+  );
   const selector = need(args[2], 'id|query');
   const lessonA = need(args[3], 'lessonA');
   const lessonB = need(args[4], 'lessonB');
-  requireExistingShelf(dir, shelf);
-  const r = await split(dir, shelf, selector, lessonA, lessonB);
+  requireExistingShelf(dir, shelf, 'split', setShelf);
+  let r;
+  try {
+    r = await split(dir, shelf, selector, lessonA, lessonB);
+  } catch (err) {
+    if (err instanceof NbError && err.errorClass === 'no_match' && SIX_HEX_RE.test(selector.trim())) {
+      const id = selector.trim();
+      const matches = findIdShelves(dir, id, shelf);
+      if (matches.length > 0) {
+        throw new NbError(
+          'no_match',
+          `${err.message}${idLocatorSuffix(matches, (m) => `nb split ${m} ${escapeDiskName(id)} "${escapeDiskName(lessonA)}" "${escapeDiskName(lessonB)}"`)}`,
+        );
+      }
+    }
+    throw err;
+  }
   // Log the source + both produced ids, the outcome, and the reason/note —
   // the reason lives in the usage log only, never in the notebook.
   meta.entries = [r.source, ...r.ids];
@@ -478,7 +735,8 @@ export async function handleSplit(call: EntryCall): Promise<CommandOutcome> {
   recordReasonUsage(meta, 'split', reasonArg, noteArg);
   if (json) process.stdout.write(JSON.stringify(r) + '\n');
   else {
-    process.stdout.write(`split one entry into two — ${plural(r.size, 'line')}${formatCapSideEffects(r)}\n`);
+    const receipt = r.sourceScore !== undefined ? ` (replaced ${r.source} [${fmt(r.sourceScore)}] → ${r.ids[0]}, ${r.ids[1]})` : '';
+    process.stdout.write(`split one entry into two${receipt} — ${plural(r.size, 'line')}${formatCapSideEffects(r)}\n`);
   }
 }
 
@@ -486,31 +744,66 @@ export async function handleRm(call: EntryCall): Promise<CommandOutcome> {
   const { dir, args, json, reasonArg, noteArg, meta, setShelf } = call;
   const shelf = need(args[1], 'shelf');
   setShelf(shelf);
+  rejectIdInShelfSlot(call, shelf, 'usage: nb rm <shelf> <id|query>', (m, id) => `nb rm ${m} ${id}`);
   const selector = need(args[2], 'id|query');
-  requireExistingShelf(dir, shelf);
-  const r = await remove(dir, shelf, selector);
-  meta.entries = [entryId(r.text)];
+  requireExistingShelf(dir, shelf, 'rm', setShelf);
+  let r;
+  try {
+    r = await remove(dir, shelf, selector);
+  } catch (err) {
+    if (err instanceof NbError && err.errorClass === 'no_match' && SIX_HEX_RE.test(selector.trim())) {
+      const id = selector.trim();
+      const matches = findIdShelves(dir, id, shelf);
+      if (matches.length > 0) {
+        throw new NbError('no_match', `${err.message}${idLocatorSuffix(matches, (m) => `nb rm ${m} ${id}`)}`);
+      }
+    }
+    throw err;
+  }
+  const id = entryId(r.text);
+  meta.entries = [id];
   meta.outcome = 'removed';
   // Reason lives in the usage log only (rm enum: wrong · obsolete · other).
   recordReasonUsage(meta, 'rm', reasonArg, noteArg);
   if (json) process.stdout.write(JSON.stringify(r) + '\n');
-  else process.stdout.write(`removed — [${fmt(r.score)}] ${r.text}\n`);
+  else {
+    const scoreNote = r.score >= 3 ? ' (re-adding resets score to +1; git history keeps the original score)' : '';
+    process.stdout.write(`removed — ${id} [${fmt(r.score)}] ${posixQuote(r.text)}${scoreNote}\n`);
+  }
 }
 
 export async function handleMove(call: EntryCall): Promise<CommandOutcome> {
   const { dir, args, json, reasonArg, noteArg, meta, setShelf } = call;
   const from = need(args[1], 'from-shelf');
+  setShelf(from);
+  rejectIdInShelfSlot(call, from, 'usage: nb move <from-shelf> <to-shelf> <id|query>', (m, id) =>
+    `nb move ${m} ${escapeDiskName(args[2] ?? '<to-shelf>')} ${escapeDiskName(id)}`,
+  );
   const to = need(args[2], 'to-shelf');
   const selector = need(args[3], 'id|query');
   // Usage log: attribute the call to the SOURCE shelf (the one the entry
   // leaves); the moved id is in `meta.entries`, so a reader sees which
   // lesson relocated even though the op spans two shelves.
-  setShelf(from);
   // Only the SOURCE is guarded: `move` auto-creates the target like `add`,
   // so a never-created target is intentional, but a never-created source is
   // the same typo the core would mislabel "is empty" (issue #200).
-  requireExistingShelf(dir, from);
-  const r = await move(dir, from, to, selector);
+  requireExistingShelf(dir, from, 'move', setShelf);
+  let r;
+  try {
+    r = await move(dir, from, to, selector);
+  } catch (err) {
+    if (err instanceof NbError && err.errorClass === 'no_match' && SIX_HEX_RE.test(selector.trim())) {
+      const id = selector.trim();
+      const matches = findIdShelves(dir, id, from);
+      if (matches.length > 0) {
+        throw new NbError(
+          'no_match',
+          `${err.message}${idLocatorSuffix(matches, (m) => `nb move ${m} ${escapeDiskName(to)} ${escapeDiskName(id)}`)}`,
+        );
+      }
+    }
+    throw err;
+  }
   meta.entries = [r.id];
   meta.outcome = r.reason === 'moved' ? 'moved' : 'move-blocked';
   if (r.collidedId) meta.collided = r.collidedId;
@@ -520,7 +813,7 @@ export async function handleMove(call: EntryCall): Promise<CommandOutcome> {
   if (json) process.stdout.write(JSON.stringify(r) + '\n');
   else if (r.reason === 'duplicate') {
     process.stdout.write(
-      `skipped (a near-duplicate already lives in "${to}") — "${from}" unchanged, "${to}" still ${plural(r.toSize, 'line')}\n`,
+      `skipped (an exact duplicate already lives in "${to}") — "${from}" unchanged, "${to}" still ${plural(r.toSize, 'line')}\n`,
     );
   } else {
     process.stdout.write(
