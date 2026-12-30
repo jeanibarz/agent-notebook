@@ -212,7 +212,7 @@ script_path, bash_bin, lock_path, log_path, timestamp = sys.argv[1:6]
 rest = sys.argv[6:]
 def write_log(msg):
     try:
-        lfd = os.open(log_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        lfd = os.open(log_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     except OSError:
         return
     try:

@@ -1820,10 +1820,40 @@ exec "${realPython3}" "$@"
         expect(rFifo.stderr).toContain('refusing to open lock file');
         unlinkSync(lockPath);
 
+        // Same race with dangling LOCK_FILE AND readerless FIFO swapped at LOG_FILE:
+        // write_log must use O_NONBLOCK so it fails open instead of hanging on open.
+        const logPath = join(dir, '.nb-backup.log');
+        const logDangling = join(outside, 'created-via-log-race.txt');
+        writeFileSync(
+          join(bin, 'python3'),
+          `#!/bin/sh
+if [ ! -e "${lockPath}" ] && [ ! -L "${lockPath}" ]; then
+  ln -s "${logDangling}" "${lockPath}"
+  rm -f "${logPath}"
+  mkfifo "${logPath}"
+fi
+exec "${realPython3}" "$@"
+`,
+          { mode: 0o755 },
+        );
+        const rLogFifo = spawnSync('bash', [script], {
+          env: { ...baseEnv, PATH: `${bin}:${process.env.PATH ?? ''}` },
+          encoding: 'utf-8',
+          timeout: 5000,
+        });
+        expect(rLogFifo.signal).toBeNull();
+        expect(rLogFifo.status).toBe(1);
+        expect(rLogFifo.stderr).toContain('refusing to open lock file');
+        expect(existsSync(logDangling)).toBe(false);
+        unlinkSync(lockPath);
+        unlinkSync(logPath);
+
         // Normal uncontended run succeeds, creates a regular 0600 lock file, and leaves lock free.
         const rOk = spawnSync('bash', [script], { env: baseEnv, encoding: 'utf-8', timeout: 5000 });
         expect(rOk.status).toBe(0);
-        expect(lstatSync(lockPath).isFile()).toBe(true);
+        const st = lstatSync(lockPath);
+        expect(st.isFile()).toBe(true);
+        expect(st.mode & 0o077).toBe(0);
         expect(lockIsFree(lockPath)).toBe(true);
         unlinkSync(lockPath);
       }
