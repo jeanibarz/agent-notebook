@@ -190,6 +190,8 @@ describe('check-release.mjs refuses each disagreement with its own marker (issue
   test("the skill's version stamp, and a placeholder left in it", () => {
     const stale = zipWith((f) => textEntry(f, 'skills/agent-notebook/SKILL.md', (s) => s.replaceAll(V, '0.0.5')));
     expectRefusal(check(['--tag', `v${V}`, '--zip', stale]), 'zip skills/agent-notebook/SKILL.md does not name version');
+    const embedded = zipWith((f) => textEntry(f, 'skills/agent-notebook/SKILL.md', (s) => s.replaceAll(V, `99${V}99`)));
+    expectRefusal(check(['--tag', `v${V}`, '--zip', embedded]), 'zip skills/agent-notebook/SKILL.md does not name version');
     const open = zipWith((f) => textEntry(f, 'skills/agent-notebook/SKILL.md', (s) => s + '\n{{VERSION}}\n'));
     expectRefusal(check(['--tag', `v${V}`, '--zip', open]), 'zip skills/agent-notebook/SKILL.md still has a {{placeholder}}');
   });

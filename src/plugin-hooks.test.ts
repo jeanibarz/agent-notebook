@@ -183,6 +183,7 @@ describe('the skill and the manifest (FR-PLUGIN-003, issue #559)', () => {
     expect(skill).toContain('"${CLAUDE_PLUGIN_ROOT}/bin/nb"');
     expect(skill).toContain('& "${CLAUDE_PLUGIN_ROOT}\\bin\\nb.cmd"');
     expect(skill).toContain(`$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new(); 'the lesson' | & "\${CLAUDE_PLUGIN_ROOT}\\bin\\nb.cmd" add <name> -`);
+    expect(skill).toContain('`nb vote <name> <id1,id2,...> +1`');
     for (const path of ['/Library/Application Support/ClaudeCode/managed-settings.json', '/etc/claude-code/managed-settings.json', 'C:\\Program Files\\ClaudeCode\\managed-settings.json']) expect(skill).toContain(path);
   });
 

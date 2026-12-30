@@ -222,6 +222,35 @@ describe('hookrep.mjs counts the notice once per hook (issue #595)', () => {
     const diffRes = spawnSync(process.execPath, [checkScript, 'settings-diff', beforeBom, afterBom, 'mkt'], { encoding: 'utf-8' });
     expect(diffRes.status, diffRes.stdout + diffRes.stderr).toBe(0);
     expect(diffRes.stdout).toContain('ok: settings differ only by Claude Code\'s own keys');
+
+    // settings-diff avoids prototype lookups (toString) and handles non-plain before values (#714).
+    const beforeEmpty = join(dir, 'before-empty.json');
+    const afterEmptyMkt = join(dir, 'after-empty-mkt.json');
+    writeFileSync(beforeEmpty, JSON.stringify({ [sPath]: { sha256: 'a', text: '{}' } }));
+    writeFileSync(afterEmptyMkt, JSON.stringify({ [sPath]: { sha256: 'b', text: '{"extraKnownMarketplaces":{}}' } }));
+    const protoDiff = spawnSync(process.execPath, [checkScript, 'settings-diff', beforeEmpty, afterEmptyMkt, 'toString'], { encoding: 'utf-8' });
+    expect(protoDiff.status).toBe(1);
+
+    const beforeBad = join(dir, 'before-bad.json');
+    const afterAddMkt = join(dir, 'after-add-mkt.json');
+    writeFileSync(beforeBad, JSON.stringify({ [sPath]: { sha256: 'a', text: '{"extraKnownMarketplaces":"oops"}' } }));
+    writeFileSync(afterAddMkt, JSON.stringify({ [sPath]: { sha256: 'b', text: '{"extraKnownMarketplaces":{"nb":{"source":{}}}}' } }));
+    const badBeforeDiff = spawnSync(process.execPath, [checkScript, 'settings-diff', beforeBad, afterAddMkt, 'nb'], { encoding: 'utf-8' });
+    expect(badBeforeDiff.status).toBe(1);
+    expect(badBeforeDiff.stderr).not.toContain('TypeError');
+
+    // installed strips UTF-8 BOM and fails cleanly on non-array JSON (#714).
+    const instBom = join(dir, 'inst-bom.json');
+    writeFileSync(instBom, `\ufeff${JSON.stringify([{ id: 'nb', version: '1.0.0' }])}`);
+    const instBomRes = spawnSync(process.execPath, [checkScript, 'installed', instBom, 'nb', 'version'], { encoding: 'utf-8' });
+    expect(instBomRes.status, instBomRes.stderr).toBe(0);
+    expect(instBomRes.stdout.trim()).toBe('1.0.0');
+
+    const instNull = join(dir, 'inst-null.json');
+    writeFileSync(instNull, 'null');
+    const instNullRes = spawnSync(process.execPath, [checkScript, 'installed', instNull, 'nb', 'version'], { encoding: 'utf-8' });
+    expect(instNullRes.status).toBe(1);
+    expect(instNullRes.stderr).not.toContain('TypeError');
   });
 
   test.skipIf(process.platform === 'win32')('check.mjs refuses symlinks and symlink cycles in same-tree and modes (#689)', () => {

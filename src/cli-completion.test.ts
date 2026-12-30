@@ -132,4 +132,16 @@ describe('bash completion @-splitting and ambient IFS (issue #662)', () => {
     expect(out).toContain(`cmds=${KNOWN_COMMANDS.length}\n`);
     expect(out).toContain('shelves=2\n');
   });
+
+  testBash('prefix matching stays case-sensitive under shopt -s nocasematch (#713)', () => {
+    execFileSync(process.execPath, [CLI, 'add', 'Alpha@main', 'upper'], { env: { ...process.env, NB_DIR: dir } });
+
+    const out = runBash([
+      'shopt -s nocasematch',
+      'COMP_WORDBREAKS="\\"\\\'@><=;|&(:"',
+      'COMP_WORDS=(nb show "alpha" "@" "m"); COMP_CWORD=4; _nb_complete; printf "match=%s\\n" "${COMPREPLY[*]}"',
+      'COMP_WORDS=(nb show "Alpha" "@" "m"); COMP_CWORD=4; _nb_complete; printf "exact=%s\\n" "${COMPREPLY[*]}"',
+    ].join('\n'));
+    expect(out.trim().split('\n')).toEqual(['match=', 'exact=main']);
+  });
 });

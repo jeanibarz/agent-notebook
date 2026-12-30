@@ -50,6 +50,11 @@ function insidePlugin() {
   return rel.split(path.sep)[0] !== '..' && !path.isAbsolute(rel);
 }
 
+// On Windows path.isAbsolute() accepts drive-relative `\foo` and `/foo`; require a drive letter.
+function isLocalAbsolute(p) {
+  return process.platform === 'win32' ? /^[A-Za-z]:[\\/]/.test(p) : path.isAbsolute(p);
+}
+
 var major = parseInt(String(process.versions.node).split('.')[0], 10);
 if (!(major >= MIN_NODE)) {
   process.stderr.write('nb-hook-entry: Node.js ' + process.versions.node + ' is older than ' + MIN_NODE + '\n');
@@ -59,7 +64,7 @@ if (!(major >= MIN_NODE)) {
   if (managed !== -1) {
     process.argv.splice(managed, 1);
     delete process.env.NB_BIN;
-  } else if (insidePlugin() && process.env.NB_BIN && !path.isAbsolute(process.env.NB_BIN.trim())) {
+  } else if (insidePlugin() && process.env.NB_BIN && !isLocalAbsolute(process.env.NB_BIN.trim())) {
     delete process.env.NB_BIN;
   }
   var adapter = require('url').pathToFileURL(path.join(__dirname, 'nb-claude-hook.mjs')).href;

@@ -207,6 +207,25 @@ describe('which nb the entry lets the adapter run (issue #559)', () => {
     const abs = fakeNb(join(tmp, 'abs'), 'ABSOLUTE-NB');
     expect(run(ENTRY, ['session-start'], { cwd: proj, env: { NB_BIN: abs, CLAUDE_PLUGIN_ROOT: root } }).out).toBe('ABSOLUTE-NB\n');
   });
+
+  test('isLocalAbsolute requires a drive letter on win32 so drive-relative paths are refused (#713)', () => {
+    const fnMatch = /function isLocalAbsolute\(p\) \{[\s\S]*?\n\}/.exec(SOURCE);
+    expect(fnMatch).not.toBeNull();
+    const check = (platform: string, p: string) =>
+      new Function('process', 'path', 'input', `${fnMatch![0]}\nreturn isLocalAbsolute(input);`)(
+        { platform },
+        { isAbsolute: (v: string) => v.startsWith('/') || v.startsWith('\\') },
+        p,
+      ) as boolean;
+    expect(check('win32', '\\evil\\nb.exe')).toBe(false);
+    expect(check('win32', '/Users/alice/.claude')).toBe(false);
+    expect(check('win32', '\\\\host\\share\\nb.exe')).toBe(false);
+    expect(check('win32', 'C:foo\\nb.exe')).toBe(false);
+    expect(check('win32', 'C:\\ok\\nb.exe')).toBe(true);
+    expect(check('win32', 'C:/ok/nb.exe')).toBe(true);
+    expect(check('linux', '/usr/bin/nb')).toBe(true);
+    expect(check('linux', 'tools/nb')).toBe(false);
+  });
 });
 
 describe('the entry stays readable by an old Node.js (issue #559)', () => {

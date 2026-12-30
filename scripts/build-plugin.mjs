@@ -172,6 +172,11 @@ export function readZip(buf, maxUncompressed = MAX_UNCOMPRESSED) {
     if ((gpFlags & 0x41) !== 0) throw new Error('unsupported encrypted zip entry');
     if ((gpFlags & 0x8) !== 0) throw new Error('unsupported zip data descriptor flag');
     const nameBuf = buf.subarray(p + 46, nameEnd);
+    if ((gpFlags & UTF8_FLAG) === 0) {
+      for (const byte of nameBuf) {
+        if (byte >= 0x80) throw new Error('zip entry name has non-ASCII bytes without UTF-8 flag (bit 11)');
+      }
+    }
     let name;
     try {
       name = UTF8_FATAL.decode(nameBuf);

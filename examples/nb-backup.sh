@@ -60,6 +60,7 @@ set -uo pipefail
 unset GIT_ALTERNATE_OBJECT_DIRECTORIES \
     GIT_CEILING_DIRECTORIES \
     GIT_COMMON_DIR \
+    GIT_CONFIG \
     GIT_CONFIG_COUNT \
     GIT_CONFIG_PARAMETERS \
     GIT_DIR \
@@ -177,12 +178,33 @@ ensure_gitignore() {
     fi
 }
 
+check_lock_file() {
+    if [ -L "$LOCK_FILE" ] || { [ -e "$LOCK_FILE" ] && [ ! -f "$LOCK_FILE" ]; }; then
+        log "cannot open lock file ${LOCK_FILE} (symlink or non-regular file)"
+        echo "nb-backup: refusing to open lock file ${LOCK_FILE} (symlink or non-regular file)" >&2
+        exit 1
+    fi
+}
+
 # Single-instance lock (non-blocking). `flock` is util-linux-only; where it is
 # absent, run WITHOUT the lock rather than treating a missing command as locked.
 if command -v flock >/dev/null 2>&1; then
-    if ! exec 9>"$LOCK_FILE"; then
+    check_lock_file
+    if [ ! -e "$LOCK_FILE" ] && [ ! -L "$LOCK_FILE" ]; then
+        ( set -C; : > "$LOCK_FILE" ) 2>/dev/null || true
+        check_lock_file
+    fi
+    # Open O_RDWR (no O_TRUNC) so a check-then-open symlink/FIFO race cannot
+    # truncate a target file or block forever, then re-verify path and fd (#704).
+    if ! exec 9<>"$LOCK_FILE"; then
         log "cannot open lock file ${LOCK_FILE}"
         echo "nb-backup: cannot open lock file ${LOCK_FILE}" >&2
+        exit 1
+    fi
+    if [ -L "$LOCK_FILE" ] || { [ -e "$LOCK_FILE" ] && [ ! -f "$LOCK_FILE" ]; } || { [ -e /dev/fd/9 ] && [ ! -f /dev/fd/9 ]; }; then
+        exec 9>&-
+        log "cannot open lock file ${LOCK_FILE} (symlink or non-regular file)"
+        echo "nb-backup: refusing to open lock file ${LOCK_FILE} (symlink or non-regular file)" >&2
         exit 1
     fi
     if ! flock -n 9; then
@@ -288,7 +310,7 @@ lock_birthtime() {
 read_lock_owner() {
     local owner="$1/owner" val=""
     is_real_file "$owner" || return 1
-    IFS= read -r val < "$owner" 2>/dev/null || [ -n "$val" ] || return 1
+    { IFS= read -r val < "$owner"; } 2>/dev/null || [ -n "$val" ] || return 1
     val="${val#"${val%%[![:space:]]*}"}"
     val="${val%"${val##*[![:space:]]}"}"
     [ -n "$val" ] || return 1
@@ -656,7 +678,7 @@ fi
 CFG_REMOTE="$(git config --get "branch.${BRANCH}.pushRemote" 2>/dev/null || true)"
 [ -n "$CFG_REMOTE" ] || CFG_REMOTE="$(git config --get remote.pushDefault 2>/dev/null || true)"
 [ -n "$CFG_REMOTE" ] || CFG_REMOTE="$(git config --get "branch.${BRANCH}.remote" 2>/dev/null || true)"
-if [ -n "$CFG_REMOTE" ] && git remote get-url -- "$CFG_REMOTE" >/dev/null 2>&1; then
+if [ -n "$CFG_REMOTE" ]; then
     REMOTE="$CFG_REMOTE"
 elif git remote get-url origin >/dev/null 2>&1; then
     REMOTE="origin"

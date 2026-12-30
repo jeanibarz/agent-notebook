@@ -52,4 +52,5 @@ esac
 case $here in
   -*) here=./$here ;;
 esac
+here=$(CDPATH= cd -P -- "$here" 2>/dev/null && pwd -P) || here=$here
 exec node "${here%/}/../dist/cli.js" "$@"

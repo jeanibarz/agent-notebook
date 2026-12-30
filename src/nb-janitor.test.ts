@@ -1124,4 +1124,42 @@ describe('nb-janitor strict args, GIT_* scrubbing, and §§1/3/7 edge fixes (iss
     expect(r.lessonDups).toEqual([]);
     expect(r.undescribed.computed).toBe(false);
   });
+
+  test('does not splice .nb-usage.log.1 across a truncated live log and detects CRLFCRLF conflict markers in §§3 and 8 (#712)', () => {
+    // 1. Live log exceeds 1 MiB budget at NB_USAGE_RING=100; dropping the partial first line
+    // shrinks `used` below budget, so `.nb-usage.log.1` must NOT be spliced in across the gap.
+    writeFileSync(join(dir, 's.md'), '1\talpha\n', 'utf-8');
+    writeFileSync(join(dir, '.nb-usage.log.1'), `${TS}\ts\tvote\tok\t1ms\ts1\te1\tup\t\t\n`, 'utf-8');
+    const bigRow = `${TS}\ts\tadd\tok\t1ms\ts1\te1\taccepted\t\t\t${'x'.repeat(120_000)}\n`;
+    writeFileSync(join(dir, '.nb-usage.log'), bigRow.repeat(10), 'utf-8');
+
+    const r1 = JSON.parse(
+      execFileSync('node', [janitor, '--json', '--days', '30'], {
+        env: { ...process.env, NB_DIR: dir, NB_USAGE_RING: '100' },
+        encoding: 'utf-8',
+      }),
+    ) as { usageWindow: { rows: number }; curation: { windowUpvotes: number } };
+    expect(r1.usageWindow.rows).toBe(8);
+    expect(r1.curation.windowUpvotes).toBe(0);
+
+    // 2. Bare CRLFCRLF conflict markers (`=======\r\r\n`) block both §3 and §8.
+    writeFileSync(join(dir, 'dup.md'), '+5\talpha shared lesson one\r\r\n+5\talpha shared lesson two\r\r\n=======\r\r\n', 'utf-8');
+    writeFileSync(join(dir, 'gamma.md'), '+1\tgamma shared lesson one\r\r\n=======\r\r\n', 'utf-8');
+    writeFileSync(join(dir, 'gamma@proj.md'), '+5\tgamma shared lesson two\n', 'utf-8');
+    writeFileSync(join(dir, 'gamma@other.md'), '+5\tgamma shared lesson two\n', 'utf-8');
+    const r2 = JSON.parse(
+      execFileSync('node', [janitor, '--json', '--days', '30'], {
+        env: { ...process.env, NB_DIR: dir },
+        encoding: 'utf-8',
+      }),
+    ) as {
+      lessonDups: unknown[];
+      crossShelfDups: Array<{ base: string; blocked: string | null; commands: string[] }>;
+    };
+    expect(r2.lessonDups).toEqual([]);
+    const gamma = r2.crossShelfDups.find((g) => g.base === 'gamma');
+    expect(gamma).toBeDefined();
+    expect(gamma!.blocked).toBe('conflict');
+    expect(gamma!.commands).toEqual([]);
+  });
 });

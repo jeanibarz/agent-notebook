@@ -643,4 +643,24 @@ describe('the marketplace check bounds zip headers, decompression, and fetch tim
       await new Promise<void>((res) => s204.close(() => res()));
     }
   });
+
+  test('release endpoint returning JSON null fails cleanly as exit 2 without TypeError (#714)', async () => {
+    const z = pluginZip('7.2.1');
+    const sNull = createServer((req, res) => {
+      req.resume();
+      res.setHeader('connection', 'close');
+      res.statusCode = 200;
+      res.end('null');
+    });
+    await new Promise<void>((res) => sNull.listen(0, '127.0.0.1', res));
+    try {
+      const bNull = `http://127.0.0.1:${(sNull.address() as AddressInfo).port}`;
+      const r2 = await run(market('7.2.1', z), { args: ['--api', bNull, '--download-base', bNull] });
+      expect(r2.code).toBe(2);
+      expect(r2.err).toContain('unexpected release payload');
+      expect(r2.err).not.toContain('TypeError');
+    } finally {
+      await new Promise<void>((res) => sNull.close(() => res()));
+    }
+  });
 });

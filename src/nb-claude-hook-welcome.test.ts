@@ -256,10 +256,15 @@ describe('which CLAUDE_CONFIG_DIR values are never opened, under POSIX and Windo
     });
     test(`${name} rules: a plain absolute local path that the rules know is not refused`, () => {
       const refused = make(pm.isAbsolute);
-      for (const v of localValues.filter((x) => pm.isAbsolute(x) && win32.isAbsolute(x))) expect(refused(v), JSON.stringify(v)).toBe(false);
-      expect(localValues.some((x) => pm.isAbsolute(x) && win32.isAbsolute(x))).toBe(true);
+      const valid = localValues.filter((x) => (name === 'win32' ? /^[A-Za-z]:[\\/]/.test(x) : pm.isAbsolute(x) && win32.isAbsolute(x)));
+      for (const v of valid) expect(refused(v), JSON.stringify(v)).toBe(false);
+      expect(valid.length).toBeGreaterThan(0);
     });
   }
+  test('win32 rules refuse drive-relative single-slash paths (#713)', () => {
+    const refused = make(win32.isAbsolute);
+    for (const v of ['\\evil\\nb.exe', '/Users/alice/.claude']) expect(refused(v), JSON.stringify(v)).toBe(true);
+  });
 });
 
 describe('the could-not-load line is worded for the plugin (FR-PLUGIN-003)', () => {

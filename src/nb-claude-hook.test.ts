@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeEach, afterEach } from 'vitest';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, posix, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -852,5 +852,38 @@ describe('bounded stdin reader and Windows .cmd/.bat shim resolution (#629)', ()
     expect(offMissingAdapter.code).toBe(0);
     expect(offMissingAdapter.out).toBe('');
     expect(offMissingAdapter.err).toContain('nb-claude-hook.mjs is missing');
+  });
+
+  testSh('symlinked .sh trampolines resolve adapter and non-home-expanded NB_DIR resolves against hook cwd (#713)', () => {
+    shelf('build', 1);
+    const symBin = join(tmp, 'sym-hooks');
+    mkdirSync(symBin);
+    for (const shName of ['nb-session-start.sh', 'nb-subagent-start.sh', 'nb-retrospective.sh']) {
+      symlinkSync(join(HOOKS, shName), join(symBin, shName));
+      const rSym = done(spawnSync('/bin/sh', [join(symBin, shName)], {
+        cwd: tmp,
+        env: childEnv({ PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, NB_BIN: join(root, 'dist', 'cli.js') }),
+        input: JSON.stringify({ session_id: `sym-${shName}` }),
+        encoding: 'utf-8',
+      }));
+      expect(rSym.code, shName).toBe(0);
+      expect(rSym.err, shName).not.toContain('nb-claude-hook.mjs is missing');
+      if (shName !== 'nb-retrospective.sh') expect(rSym.out, shName).toContain('  build  1  ');
+    }
+
+    const dump = join(tmp, 'dump-nb-dir.mjs');
+    writeFileSync(dump, 'process.stdout.write(JSON.stringify({ nbDir: process.env.NB_DIR }) + "\\n");\n');
+    const hookCwd = join(tmp, 'hook-cwd');
+    mkdirSync(hookCwd);
+    for (const val of ['~literal', '~user/notes']) {
+      const rTilde = done(spawnSync(process.execPath, [ADAPTER, 'session-start'], {
+        cwd: hookCwd,
+        env: childEnv({ NB_BIN: dump, NB_DIR: val }),
+        input: '{}',
+        encoding: 'utf-8',
+      }));
+      expect(rTilde.code, val).toBe(0);
+      expect(JSON.parse(rTilde.out).nbDir, val).toBe(join(hookCwd, val));
+    }
   });
 });

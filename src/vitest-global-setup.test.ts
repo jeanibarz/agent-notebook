@@ -103,6 +103,10 @@ describe('isDistStale', () => {
     // Cycle back to src/ must terminate without ELOOP or infinite recursion.
     symlinkSync(join(root, 'src'), join(root, 'src', 'loop'));
     expect(isDistStale(root)).toBe(false);
+
+    // Dangling symlink on an excluded file (*.test.ts / *.d.ts) must not mark dist stale (#714).
+    symlinkSync(join(root, 'does-not-exist.ts'), join(root, 'src', 'broken.test.ts'));
+    expect(isDistStale(root)).toBe(false);
   });
 });
 

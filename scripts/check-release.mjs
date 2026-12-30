@@ -81,7 +81,10 @@ function main(argv) {
     differ('zip package.json version', zpkg.version, version);
     differ('zip package.json engines.node', zpkg.engines?.node, pkg.engines?.node);
     const skill = need('skills/agent-notebook/SKILL.md').toString('utf-8');
-    if (!skill.includes(version)) errors.push(`::error::zip skills/agent-notebook/SKILL.md does not name version ${JSON.stringify(version)}`);
+    const escapedVersion = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (!new RegExp(`(?<![0-9A-Za-z.-])${escapedVersion}(?![0-9A-Za-z.-])`).test(skill)) {
+      errors.push(`::error::zip skills/agent-notebook/SKILL.md does not name version ${JSON.stringify(version)}`);
+    }
     if (skill.includes('{{')) errors.push('::error::zip skills/agent-notebook/SKILL.md still has a {{placeholder}}');
     const zentry = need('examples/hooks/claude-code/nb-hook-entry.cjs').toString('utf-8');
     differ('zip nb-hook-entry.cjs MIN_NODE', /^var MIN_NODE = (\d+);$/m.exec(zentry)?.[1], major(zpkg.engines?.node));

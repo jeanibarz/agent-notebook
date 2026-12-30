@@ -15,13 +15,44 @@ unset IFS
 PATH=${p:-/nonexistent}
 set +f
 export PATH
-case $0 in
-  */*) here=${0%/*}; [ -n "$here" ] || here=/ ;;
+self=$0
+case $self in
+  -*) self=./$self ;;
+esac
+i=0
+while [ -L "$self" ] && [ "$i" -lt 20 ]; do
+  if command -v readlink >/dev/null 2>&1; then
+    link=$(readlink "$self" 2>/dev/null) || break
+  elif [ -x /usr/bin/readlink ]; then
+    link=$(/usr/bin/readlink "$self" 2>/dev/null) || break
+  elif [ -x /bin/readlink ]; then
+    link=$(/bin/readlink "$self" 2>/dev/null) || break
+  else
+    break
+  fi
+  case $link in
+    /*) self=$link ;;
+    *)
+      case $self in
+        */*) dir=${self%/*}; [ -n "$dir" ] || dir=/ ;;
+        *) dir=. ;;
+      esac
+      self=${dir%/}/$link
+      ;;
+  esac
+  case $self in
+    -*) self=./$self ;;
+  esac
+  i=$((i + 1))
+done
+case $self in
+  */*) here=${self%/*}; [ -n "$here" ] || here=/ ;;
   *) here=. ;;
 esac
 case $here in
   -*) here=./$here ;;
 esac
+here=$(CDPATH= cd -P -- "$here" 2>/dev/null && pwd -P) || here=$here
 adapter="${here%/}/nb-claude-hook.mjs"
 why=''
 command -v node >/dev/null 2>&1 || why='node was not found'

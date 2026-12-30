@@ -20,7 +20,13 @@ function collectFiles(dir, include, prefix = '', out = new Map(), visited = new 
     const path = join(dir, entry.name);
     if (entry.isDirectory()) collectFiles(path, include, rel, out, visited);
     else if (entry.isSymbolicLink()) {
-      const st = statSync(path);
+      let st;
+      try {
+        st = statSync(path);
+      } catch (err) {
+        if (err?.code === 'ENOENT' && !include(entry.name)) continue;
+        throw err;
+      }
       if (st.isDirectory()) collectFiles(path, include, rel, out, visited);
       else if (st.isFile() && include(entry.name)) out.set(rel, st.mtimeMs);
     } else if (include(entry.name)) out.set(rel, statSync(path).mtimeMs);
