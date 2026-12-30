@@ -6529,4 +6529,12 @@ describe('CLI flag parsing, -- terminator, concurrent runNbCli context, and merg
     expect(r.err).not.toContain('evil');
     expect(r.err).not.toContain('\x1b');
   });
+
+  test('nb stats header collapses raw newline in shelf operand (#709)', async () => {
+    const r = await run(['stats', 'foo\nFORGED']);
+    expect(r.code).toBe(0);
+    const firstLine = r.out.split('\n')[0]!;
+    expect(firstLine).toContain('shelf foo FORGED,');
+    expect(r.out).not.toContain('\nFORGED');
+  });
 });

@@ -463,6 +463,14 @@ describe('nb brief validation, trimming and Unicode safety', () => {
     expect(r.out).toContain('`nb list --limit 1002` shows all');
     expect(r.out).not.toContain('`nb list --limit 1000`');
   });
+
+  test('flat nb brief truncates description by code points before escaping so \\u000b is never split (#709)', () => {
+    shelf('vt', 1, `${'a'.repeat(77)}\x0bb`);
+    const r = nb(['brief']);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain(`${'a'.repeat(77)}\\u000bb`);
+    expect(r.out).not.toMatch(/\\u[0-9a-f]{0,3}…/i);
+  });
 });
 
 describe('git spawn memoization on brief and retro hot paths (issue #628)', () => {

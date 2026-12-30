@@ -29,7 +29,7 @@
 import { lstatSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { notebooksDir } from './notebook.js';
+import { escapeDiskName, notebooksDir } from './notebook.js';
 import { cleanProjectName, resolveProject, type ProjectState } from './project.js';
 
 export type PlaceKind = 'env' | 'own' | 'shared' | 'unknown';
@@ -253,7 +253,7 @@ export const OWN_NAME_MAX = 64;
  */
 export function placeRefusal(place: Place, st: ProjectState | null, action: 'own' | 'shared'): string | null {
   if (place.kind === 'env') {
-    return `NB_DIR is set (${place.dir}), so project folders are not used. To use them, unset NB_DIR, or set NB_DIR for this project only.`;
+    return `NB_DIR is set (${escapeDiskName(place.dir!)}), so project folders are not used. To use them, unset NB_DIR, or set NB_DIR for this project only.`;
   }
   if (place.kind === 'unknown') return `could not tell which notebook this project uses (${place.reason}).`;
   if (action === 'shared') return null; // not in an own notebook: nothing to move back, the caller says so
@@ -279,9 +279,9 @@ export function placeRefusal(place: Place, st: ProjectState | null, action: 'own
     if (code !== 'ENOENT' && code !== 'ENOTDIR') throw e;
   }
   const twin = names.find((n) => n !== st.name && n.toLowerCase() === st.name);
-  if (twin !== undefined) return `${join(place.projectsDir, JSON.stringify(twin).slice(1, -1))} differs from "${st.name}" only in letter case; rename or remove it first.`;
+  if (twin !== undefined) return `${escapeDiskName(join(place.projectsDir, twin))} differs from "${st.name}" only in letter case; rename or remove it first.`;
   if (names.includes(st.name)) {
-    return `${join(place.projectsDir, st.name)} exists but is not usable as a project folder (a symbolic link, a file, or another user's folder).`;
+    return `${escapeDiskName(join(place.projectsDir, st.name))} exists but is not usable as a project folder (a symbolic link, a file, or another user's folder).`;
   }
   return null;
 }

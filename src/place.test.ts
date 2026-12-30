@@ -838,4 +838,43 @@ describe('issue #706 CLI regressions (case-clash hint, non-file isNbOwnFile left
     expect(placeRes.status).toBe(0);
     expect(placeRes.stdout).toContain('1 shelf ending in @oldfolder');
   });
+
+  test.skipIf(isWin)('placeRefusal, renderPlace, and brief placeLine escape ANSI and line breaks from NB_DIR/HOME (#709)', () => {
+    const badNbDir = join(tmp, 'a\x1b[31mRED\x1b[0m\nbad');
+    const refused = spawnSync(process.execPath, [CLI, 'place', 'shared'], {
+      cwd: tmp,
+      env: childEnv({ NB_DIR: badNbDir }),
+      encoding: 'utf-8',
+      timeout: 20_000,
+    });
+    expect(refused.status).toBe(1);
+    expect(refused.stderr).not.toContain('\x1b');
+    expect(refused.stderr).not.toContain('\nbad');
+    expect(refused.stderr).toContain('\\u001b[31mRED\\u001b[0m\\u000abad');
+
+    const shown = spawnSync(process.execPath, [CLI, 'place'], {
+      cwd: tmp,
+      env: childEnv({ NB_DIR: badNbDir }),
+      encoding: 'utf-8',
+      timeout: 20_000,
+    });
+    expect(shown.status).toBe(0);
+    expect(shown.stdout).not.toContain('\x1b');
+    expect(shown.stdout).not.toContain('\nbad');
+    expect(shown.stdout).toContain('\\u001b[31mRED\\u001b[0m\\u000abad');
+
+    const nlHome = join(tmp, 'home\nFORGED_LINE');
+    const ownDir = join(nlHome, '.agent-notebook', 'projects', 'acme-app');
+    mkdirSync(ownDir, { recursive: true });
+    writeFileSync(join(ownDir, 'tips.md'), '+1\thello\n');
+    const b = spawnSync(process.execPath, [CLI, 'brief'], {
+      cwd: tmp,
+      env: childEnv({ HOME: nlHome, USERPROFILE: nlHome, NB_PROJECT_SLUG: 'acme-app' }),
+      encoding: 'utf-8',
+      timeout: 20_000,
+    });
+    expect(b.status).toBe(0);
+    expect(b.stdout).not.toContain('\nFORGED_LINE');
+    expect(b.stdout).toContain('home\\u000aFORGED_LINE');
+  });
 });

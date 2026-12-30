@@ -179,7 +179,7 @@ export function formatListing(
   const countWidth = rows.reduce((w, r) => Math.max(w, String(r.lessons).length), 0);
   rows.forEach((r, i) => {
     const trigger = r.desc ?? r.auto; // explicit description, else the (auto) top lesson
-    const descPart = trigger ? `  ${truncateCol(clean(trigger))}${r.desc === null ? '  (auto)' : ''}` : '';
+    const descPart = trigger ? `  ${clean(truncateCol(trigger))}${r.desc === null ? '  (auto)' : ''}` : '';
     lines.push(`  ${names[i]!.padEnd(nameWidth)}  ${String(r.lessons).padStart(countWidth)}${descPart}`);
   });
   if (opts.footer !== undefined) {
@@ -336,7 +336,7 @@ const BROWSE_LOW_SHARE = 0.25;
 
 export function renderStats(rep: StatsReport, shelf: string | undefined): string {
   const lines: string[] = [];
-  lines.push(`nb usage — ${shelf ? `shelf ${shelf}, ` : ''}window ${rep.window}, ${rep.totalCalls} calls`);
+  lines.push(`nb usage — ${shelf ? `shelf ${stripLineControls(shelf)}, ` : ''}window ${rep.window}, ${rep.totalCalls} calls`);
   // Ops-per-day activity sparkline (issue #106): one glyph per rolling-24h
   // bucket, oldest (leftmost) to the 24h ending now (rightmost). A silent bucket
   // reads as the floor glyph, so "went quiet N days ago" is visible at a glance.

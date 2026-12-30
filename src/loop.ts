@@ -43,7 +43,7 @@ import {
 } from './agent-text.js';
 import { resolveEnabled, type EnabledState } from './enabled.js';
 import { cleanProjectName, groupsIndex, resolveProject, type ProjectState } from './project.js';
-import { escapeDiskName, expandHomeDir, listNotebooks, stripControlChars, type NotebookSummary } from './notebook.js';
+import { escapeDiskName, expandHomeDir, listNotebooks, type NotebookSummary } from './notebook.js';
 import { listMessages, readCheckedFile, readMessages, type MessageFile } from './messages.js';
 import { formatListing, renderConflicts, renderSkipped } from './render.js';
 
@@ -402,9 +402,9 @@ function blockLines(f: MessageFile, label: string): string[] {
 export function placeLine(
   p: { kind: 'own'; name: string; dir: string } | { kind: 'shared'; folders: number } | { kind: 'unknown'; reason: string },
 ): string {
-  if (p.kind === 'own') return PLACE_TEXT.own(p.name, stripControlChars(p.dir));
+  if (p.kind === 'own') return PLACE_TEXT.own(p.name, clean(p.dir));
   if (p.kind === 'shared') return PLACE_TEXT.shared(p.folders);
-  return PLACE_TEXT.unknown(stripControlChars(p.reason));
+  return PLACE_TEXT.unknown(clean(p.reason));
 }
 
 /**
@@ -458,26 +458,20 @@ function flatBody(dir: string, room: number, maxChars: number): { lines: string[
   }
   const err = renderSkipped('brief', listing.skipped) + renderConflicts('brief', listing.conflicts);
   if (listing.total === 0) return { lines: [BRIEF_EMPTY_LINE], outcome: 'empty', err };
-  const cleanedDir = clean(dir);
-  const cleanedRows: NotebookSummary[] = listing.rows.map((r) => ({
-    ...r,
-    shelf: clean(r.shelf),
-    desc: r.desc === null ? null : clean(r.desc),
-    auto: r.auto === null ? null : clean(r.auto),
-  }));
   const render = (k: number, cut: boolean): string[] =>
     indent(
-      formatListing(cleanedRows.slice(0, k), listing.total, {
-        dir: cleanedDir,
+      formatListing(listing.rows.slice(0, k), listing.total, {
+        dir,
+        clean,
         ...(cut ? { footer: briefCutLine(listing.total - k, maxChars, listing.total) } : {}),
       }),
     );
-  const full = render(cleanedRows.length, false);
+  const full = render(listing.rows.length, false);
   if (room <= 0 || size(full) <= room) return { lines: full, outcome: 'index', err };
   // Size is monotone in `k` (column widths and footer length only shrink or stay within
   // the fitting prefix), so binary search finds the largest fitting prefix in O(N log N).
   let lo = 0;
-  let hi = cleanedRows.length;
+  let hi = listing.rows.length;
   let best = render(0, true);
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;

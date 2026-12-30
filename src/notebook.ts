@@ -2073,7 +2073,7 @@ function selectIndex(entries: Entry[], selector: string, ids?: readonly string[]
           const both = [byId[0], ...other].sort((a, b) => a.i - b.i).map((x) => x.e);
           throw new NbError(
             'ambiguous_selector',
-            `"${selector}" is the id prefix of one entry and also text in ${other.length === 1 ? 'another' : `${other.length} others`} — pick one by its full id:\n${listHint(both)}`,
+            `${escapeDiskName(JSON.stringify(selector))} is the id prefix of one entry and also text in ${other.length === 1 ? 'another' : `${other.length} others`} — pick one by its full id:\n${listHint(both)}`,
           );
         }
       }
@@ -2089,9 +2089,9 @@ function selectIndex(entries: Entry[], selector: string, ids?: readonly string[]
   // caller re-votes the real lesson by id instead of re-guessing a keyword
   // (the observed failure: agents vote by a topic word absent from the text).
   if (matches.length === 0) {
-    throw new NbError('no_match', `no entry matches ${JSON.stringify(selector)}. Pick the one you mean by its id:\n${listHint(entries)}`);
+    throw new NbError('no_match', `no entry matches ${escapeDiskName(JSON.stringify(selector))}. Pick the one you mean by its id:\n${listHint(entries)}`);
   }
-  throw new NbError('ambiguous_selector', `"${selector}" matches ${matches.length} entries — pick one by its id:\n${listHint(matches.map((x) => x.e))}`);
+  throw new NbError('ambiguous_selector', `${escapeDiskName(JSON.stringify(selector))} matches ${matches.length} entries — pick one by its id:\n${listHint(matches.map((x) => x.e))}`);
 }
 
 export interface VoteResult {
@@ -2720,7 +2720,7 @@ export function listShelves(dir: string): string[] {
     const code = (err as NodeJS.ErrnoException | null)?.code;
     if (code === 'ENOENT') return []; // dir does not exist yet (nothing has been written)
     if (typeof code !== 'string' || code === '') throw err;
-    throw Object.assign(new Error(`cannot read notebooks directory ${JSON.stringify(dir)} (${code})`, { cause: err }), {
+    throw Object.assign(new Error(`cannot read notebooks directory ${escapeDiskName(JSON.stringify(dir))} (${code})`, { cause: err }), {
       code,
     });
   }

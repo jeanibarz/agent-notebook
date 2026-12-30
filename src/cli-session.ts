@@ -11,7 +11,7 @@ import { describeSource, resolveEnabled, stateWord, type EnabledState } from './
 import { LAYOUT_VALUES, defaultDone, effectiveLayout, layoutJson, layoutLine, renderDefault, type Layout, type LayoutRead } from './layout.js';
 import { confirmFirstStart, prepareSessionStart, readLayout, seenExists, writeLayout, writeSeen, type SessionStartPlan } from './layout-io.js';
 import { BRIEF_MAX_CHARS_DEFAULT, brief, cleanSessionId, existingAbsoluteDir, placeLine, retro, setupNoteFits, setupNoteText } from './loop.js';
-import { acquireLock, escapeDiskName, NbError, releaseLock, stripControlChars } from './notebook.js';
+import { acquireLock, escapeDiskName, NbError, releaseLock } from './notebook.js';
 import { isWindowsDeviceName, placeRefusal, projectsDirOf, resolvePlace, scanProjects, type Place } from './place.js';
 import { allShelves, isGitRepo, isNbOwnFile, placeOwn, placeShared, sharedName, unfinishedMoves, type PlaceMove } from './place-ops.js';
 import { describeProject, projectRecordKey, resolveProject, type ProjectState } from './project.js';
@@ -336,7 +336,7 @@ export function placeJson(p: Place, layout: LayoutRead): object {
 
 /** The plain `nb place` text (FR-PLACE-002). Folder names are already `[a-z0-9._-]`; paths are cleaned of control characters. */
 export function renderPlace(p: Place, layout: LayoutRead): string {
-  const clean = stripControlChars;
+  const clean = escapeDiskName;
   const lines: string[] = [];
   if (p.kind === 'env') {
     lines.push(`env: ${clean(p.dir!)}`);
@@ -425,7 +425,7 @@ const shelfCount = (n: number): string => `${n} ${n === 1 ? 'shelf' : 'shelves'}
 
 /** The text of `nb place own` and `nb place shared` (FR-PLACE-003). */
 export function renderMove(action: 'own' | 'shared', r: PlaceMove, name: string, unversioned: boolean, oldCount: number, oldName: string): string {
-  const clean = stripControlChars;
+  const clean = escapeDiskName;
   const lines: string[] = [];
   const list = (xs: string[]): string => (xs.length > 10 ? `${xs.slice(0, 10).join(', ')}, and ${xs.length - 10} more` : xs.join(', '));
   if (action === 'own') {
@@ -561,7 +561,7 @@ export async function handlePlace(call: SessionCall): Promise<CommandOutcome> {
     // Nothing to move back: this directory does not use an own notebook.
     meta.outcome = 'shared';
     if (json) process.stdout.write(JSON.stringify({ kind: 'shared', dir: p.shared, moved: [], renamed: [], kept: [], lessons: 0, removed: false }) + '\n');
-    else process.stdout.write(`shared: ${stripControlChars(p.shared)}\n  this directory does not use an own notebook (${stripControlChars(p.reason)}); nothing to move.\n`);
+    else process.stdout.write(`shared: ${escapeDiskName(p.shared)}\n  this directory does not use an own notebook (${escapeDiskName(p.reason)}); nothing to move.\n`);
   } else {
     // In an own notebook, or where an earlier `nb place shared` stopped halfway (its
     // folder renamed away, so the project already resolves to the shared notebook).
@@ -603,7 +603,7 @@ export async function handlePlace(call: SessionCall): Promise<CommandOutcome> {
     if (r.gone === true && r.moved.length === 0 && r.resumed.length === 0 && r.left === undefined) {
       meta.outcome = 'shared';
       if (json) process.stdout.write(JSON.stringify({ kind: 'shared', dir: p.shared, moved: [], renamed: [], kept: [], lessons: 0, removed: false }) + '\n');
-      else process.stdout.write(`shared: ${stripControlChars(p.shared)}\n  nothing to move: this project already uses the shared notebook.\n`);
+      else process.stdout.write(`shared: ${escapeDiskName(p.shared)}\n  nothing to move: this project already uses the shared notebook.\n`);
       return;
     }
     // Done when this run's folder is removed, or (the folder already gone) when every

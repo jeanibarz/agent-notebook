@@ -18,7 +18,7 @@ import {
 import { resolveEnabled, stateWord } from './enabled.js';
 import { layoutJson, layoutLine, type LayoutRead } from './layout.js';
 import { extraPromptStatus, messageProjectName, projectOfCall } from './loop.js';
-import { NbError } from './notebook.js';
+import { escapeDiskName, NbError } from './notebook.js';
 import { isWindowsDeviceName, type Place } from './place.js';
 import { resolveProject } from './project.js';
 import { decideStatus, renderStatus, statusJson, type StatusLayout } from './status.js';
@@ -124,7 +124,7 @@ export function handleStatus(call: InspectCall): { code: number; ok: boolean } {
   // lock, no folder created, no usage row (see the `finally`); runs when the place
   // is `unknown`. Exit 0 only for `running`; callers branch on `verdict`.
   const extraOperand = args.slice(1)[0];
-  if (extraOperand !== undefined) throw new NbError('bad_args', `unexpected extra argument "${extraOperand}" for \`nb status\``);
+  if (extraOperand !== undefined) throw new NbError('bad_args', `unexpected extra argument "${escapeDiskName(extraOperand)}" for \`nb status\``);
   const st = place.project ?? projectOfCall(process.env, cwd, resolveProject);
   const now = Date.now();
   const facts = gatherFacts({
