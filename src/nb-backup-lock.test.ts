@@ -1573,4 +1573,41 @@ printf 'rc=%s fail=%s held=%s exists=%s' "$rc" "$GIT_LOCK_FAIL" "$GIT_LOCK_HELD"
       rmSync(bin, { recursive: true, force: true });
     }
   });
+
+  test.skipIf(process.platform === 'win32' || !hasFlock)('refuses symlink, dangling symlink, and FIFO at .nb-backup.lock without truncating or hanging (#704)', () => {
+    const outside = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-locksym-'));
+    try {
+      const lockPath = join(dir, '.nb-backup.lock');
+      const victim = join(outside, 'victim.txt');
+      writeFileSync(victim, 'SENSITIVE\n');
+      const env: NodeJS.ProcessEnv = { ...process.env, NB_DIR: dir, XDG_RUNTIME_DIR: '/nonexistent' };
+
+      // Symlink pointing at an existing file must fail without truncating the target.
+      symlinkSync(victim, lockPath);
+      const rSym = spawnSync('bash', [script], { env, encoding: 'utf-8', timeout: 5000 });
+      expect(rSym.status).toBe(1);
+      expect(rSym.stderr).toContain('refusing to open lock file');
+      expect(readFileSync(victim, 'utf-8')).toBe('SENSITIVE\n');
+      unlinkSync(lockPath);
+
+      // Dangling symlink must fail without creating the target.
+      const dangling = join(outside, 'missing.txt');
+      symlinkSync(dangling, lockPath);
+      const rDang = spawnSync('bash', [script], { env, encoding: 'utf-8', timeout: 5000 });
+      expect(rDang.status).toBe(1);
+      expect(rDang.stderr).toContain('refusing to open lock file');
+      expect(existsSync(dangling)).toBe(false);
+      unlinkSync(lockPath);
+
+      // FIFO must fail promptly instead of blocking forever on open.
+      execFileSync('mkfifo', [lockPath]);
+      const rFifo = spawnSync('bash', [script], { env, encoding: 'utf-8', timeout: 3000 });
+      expect(rFifo.signal).toBeNull();
+      expect(rFifo.status).toBe(1);
+      expect(rFifo.stderr).toContain('refusing to open lock file');
+      unlinkSync(lockPath);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
 });

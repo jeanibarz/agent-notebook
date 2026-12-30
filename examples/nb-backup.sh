@@ -177,12 +177,33 @@ ensure_gitignore() {
     fi
 }
 
+check_lock_file() {
+    if [ -L "$LOCK_FILE" ] || { [ -e "$LOCK_FILE" ] && [ ! -f "$LOCK_FILE" ]; }; then
+        log "cannot open lock file ${LOCK_FILE} (symlink or non-regular file)"
+        echo "nb-backup: refusing to open lock file ${LOCK_FILE} (symlink or non-regular file)" >&2
+        exit 1
+    fi
+}
+
 # Single-instance lock (non-blocking). `flock` is util-linux-only; where it is
 # absent, run WITHOUT the lock rather than treating a missing command as locked.
 if command -v flock >/dev/null 2>&1; then
-    if ! exec 9>"$LOCK_FILE"; then
+    check_lock_file
+    if [ ! -e "$LOCK_FILE" ] && [ ! -L "$LOCK_FILE" ]; then
+        ( set -C; : > "$LOCK_FILE" ) 2>/dev/null || true
+        check_lock_file
+    fi
+    # Open O_RDWR (no O_TRUNC) so a check-then-open symlink/FIFO race cannot
+    # truncate a target file or block forever, then re-verify path and fd (#704).
+    if ! exec 9<>"$LOCK_FILE"; then
         log "cannot open lock file ${LOCK_FILE}"
         echo "nb-backup: cannot open lock file ${LOCK_FILE}" >&2
+        exit 1
+    fi
+    if [ -L "$LOCK_FILE" ] || { [ -e "$LOCK_FILE" ] && [ ! -f "$LOCK_FILE" ]; } || { [ -e /dev/fd/9 ] && [ ! -f /dev/fd/9 ]; }; then
+        exec 9>&-
+        log "cannot open lock file ${LOCK_FILE} (symlink or non-regular file)"
+        echo "nb-backup: refusing to open lock file ${LOCK_FILE} (symlink or non-regular file)" >&2
         exit 1
     fi
     if ! flock -n 9; then
