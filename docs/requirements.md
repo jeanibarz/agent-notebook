@@ -888,6 +888,7 @@ map (`read`/`cat`/`open`/`view` → `show`, `grep`/`find`/`query` → `search`,
 `remove`/`del`/`delete` → `rm`, `mv` → `move`, `upvote`/`downvote` → `vote`,
 `create`/`new` → `add`) before edit distance. When `nb show` rejects `--limit`, it
 redirects callers to `nb stale <shelf> --limit N` / `nb search --limit N`.
+Stray single-token short flags matching `/^-[a-zA-Z]\S*$/` before `--` (except `-h`, `-v`, `-`, and `-1`) are also rejected as `bad_args` (exit `1`) with a hint to place `--` before literal operands starting with `-`; multi-word lesson text containing spaces (e.g. `"-e exits on error"`) is unaffected.
 *Proven by:* `cli.test.ts` → `describe('nb unknown-flag rejection (issue #267)')`;
 `suggest.test.ts` → `describe('command synonyms (PR 2 #4 / 7G)')`;
 `cli.test.ts` → "unknown verb synonyms suggest the right command (exit 2) without misleading edit-distance hits"

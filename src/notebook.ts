@@ -2501,8 +2501,8 @@ export interface MoveResult {
  * the protected newcomer). The move is refused, writing NOTHING to either shelf,
  * when: the source and target are the same shelf; the source is empty; the
  * selector is absent/ambiguous (same unique-match rule as vote/rm/merge, so a
- * move never relocates the wrong lesson); or the target already holds a
- * near-duplicate (same dedup rule as `add`/`merge` — a move never creates a
+ * move never relocates the wrong lesson); or the target already holds an
+ * exact duplicate (same dedup rule as `add`/`merge` — a move never creates a
  * duplicate). On success the TARGET is written first (the lesson is persisted
  * there before it leaves the source), so an interruption between the two writes
  * duplicates the lesson across shelves rather than losing it.

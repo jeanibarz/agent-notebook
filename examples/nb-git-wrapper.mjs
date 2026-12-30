@@ -524,24 +524,31 @@ function findTerminatorIndex(argv) {
 
 /**
  * The CLI's positional args, resolved exactly as cli.ts does, so we read the SAME
- * shelf it wrote. The global flags `--json` / `--reason <v>` / `--note <v>` may
- * precede the shelf (`nb add --json beta "…"`), so reading raw argv[1] would miss
- * it and leave the change uncommitted. Mirror the CLI parse: split at the `--`
- * end-of-options terminator (a `--` with a token after it, skipping accepted
- * value-flag slots), strip `--json` from the head, strip `--reason`/`--note` and
- * their values for the commands that take them, then re-append the post-`--`
- * operands. Kept in lockstep with cli.ts.
+ * shelf it wrote. The global flags `--json` / `--reason <v>` / `--note <v>` (and
+ * `--desc <v>` on `add`) may precede the shelf (`nb add --json beta "…"`), so
+ * reading raw argv[1] would miss it and leave the change uncommitted. Mirror the
+ * CLI parse: split at the `--` end-of-options terminator (a `--` with a token
+ * after it, skipping accepted value-flag slots), strip `--json` from the head,
+ * strip `--reason`/`--note` (plus `--desc` for `add`) and their values for the
+ * commands that take them, then re-append the post-`--` operands. Kept in
+ * lockstep with cli.ts.
  */
 function cliPositionals(argv) {
+  const cmd = (argv[0] ?? '').trim();
   const termIdx = findTerminatorIndex(argv);
   const head = termIdx === -1 ? argv : argv.slice(0, termIdx);
   const operands = termIdx === -1 ? [] : argv.slice(termIdx + 1);
-  const takesReason = REASON_COMMANDS.has((argv[0] ?? '').trim());
+  const takesReason = REASON_COMMANDS.has(cmd);
   const args = [];
   for (let i = 0; i < head.length; i++) {
     const tok = head[i];
     if (i > 0 && tok === '--json') continue;
-    if (i > 0 && takesReason && (tok === '--reason' || tok === '--note') && i + 1 < head.length) {
+    if (
+      i > 0 &&
+      takesReason &&
+      (tok === '--reason' || tok === '--note' || (cmd === 'add' && tok === '--desc')) &&
+      i + 1 < head.length
+    ) {
       i++;
       continue;
     }

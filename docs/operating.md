@@ -147,7 +147,7 @@ Every knob above is read at call time and *clamped* to its range, so the value `
 $ nb config
 maxLines=50         (default)
 maxChars=200        (default)
-nearThreshold=0.5   (default)
+nearThreshold=0.42  (default)
 usageRing=5000      (default)
 usageRingSlack=312  (derived from usageRing)
 staleLockMs=10000   (default)

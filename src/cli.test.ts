@@ -6671,13 +6671,17 @@ describe('PR 2: honest duplicate spotting, smart mistake recovery, and automatic
     expect(batch.err).toContain(`nb vote alpha ${id} +1`);
     expect(batch.err).toContain(`nb vote beta ${id} +1`);
 
-    // Direction-first vote logs shelf="-" for words AND symbolic deltas (+1, -1, ++).
+    // Direction-first vote logs shelf="-" for words AND symbolic deltas (+1, -1, ++, --).
     for (const dirTok of ['up', 'down', '+1', '-1', '++']) {
       const dirFirst = await run(['vote', dirTok, 'gamma', gammaId]);
       expect(dirFirst.code, dirTok).toBe(1);
       expect(dirFirst.err, dirTok).toContain('direction goes last');
       expect(parseUsage(dir).at(-1)!.role, dirTok).toBe('-');
     }
+    const dashDashFirst = await run(['vote', '--', '--', 'gamma', gammaId]);
+    expect(dashDashFirst.code).toBe(1);
+    expect(dashDashFirst.err).toContain('direction goes last');
+    expect(parseUsage(dir).at(-1)!.role).toBe('-');
 
     // Glued shelf+id in vote logs shelf="-".
     const glued = await run(['vote', `gamma${gammaId}`, '+1']);
@@ -6725,6 +6729,9 @@ describe('PR 2: honest duplicate spotting, smart mistake recovery, and automatic
     // Post-`--` literal starting with `-x` is preserved.
     const post = await run(['add', 's', '--', '-x']);
     expect(post.code).toBe(0);
+    // Multi-word lesson text starting with `-<letter>` is not a short flag.
+    const dashProse = await run(['add', 's', '-e exits on error']);
+    expect(dashProse.code).toBe(0);
     // Negative delta `-1` is preserved.
     expect((await run(['vote', 's', 'should not print', '-1'])).code).toBe(0);
     // `-v` is preserved by assertKnownFlags (unlike stray `-n`); `show` then passes `-v` to `assertSafeShelf`,

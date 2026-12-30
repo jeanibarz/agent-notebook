@@ -139,7 +139,7 @@ export function assertKnownFlags(cmd: string, head: string[]): void {
     // A literal operand or positional (incl. a bare `--`, the `-` stdin sentinel,
     // a `-1` vote delta, and `-h`/`-v`): never an unknown option.
     if (tok === '--' || tok === '-' || tok === '-h' || tok === '-v') continue;
-    if (/^-[a-zA-Z]/.test(tok)) {
+    if (/^-[a-zA-Z]\S*$/.test(tok)) {
       throw new NbError(
         'bad_args',
         `unknown short option "${escapeDiskName(tok)}" for \`nb ${cmd}\` (use \`--\` before a literal operand starting with "-")`,
