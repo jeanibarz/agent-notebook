@@ -654,10 +654,6 @@ fi
 # 2) Push. No --force; a rejected push means someone pushed out of band — log
 #    and bail so a human resolves it, rather than clobbering remote history.
 REMOTES="$(git remote 2>/dev/null)"
-if [ -z "$REMOTES" ]; then
-    log "no git remote configured — commits retained locally, nothing pushed"
-    exit 0
-fi
 # Resolve BRANCH after Step 1 commits using full symbolic-ref (stripped of
 # refs/heads/) so an unborn branch yields its real name (#650) and a tag sharing
 # the branch name cannot turn it into `heads/<branch>` (#687).
@@ -669,15 +665,26 @@ if FULL_REF="$(git symbolic-ref --quiet HEAD 2>/dev/null)" && [ -n "$FULL_REF" ]
 else
     BRANCH="HEAD"
 fi
+# Follow git's push-remote precedence: branch.<branch>.pushRemote, remote.pushDefault,
+# branch.<branch>.remote, then `origin`, else the sole remote (#660, #687).
+# Check CFG_REMOTE before the empty-REMOTES early return so a URL or path in
+# pushRemote/pushDefault still pushes with zero named remotes (#718).
+CFG_REMOTE=""
+if [ "$BRANCH" != "HEAD" ]; then
+    CFG_REMOTE="$(git config --get "branch.${BRANCH}.pushRemote" 2>/dev/null || true)"
+fi
+[ -n "$CFG_REMOTE" ] || CFG_REMOTE="$(git config --get remote.pushDefault 2>/dev/null || true)"
+if [ -z "$CFG_REMOTE" ] && [ "$BRANCH" != "HEAD" ]; then
+    CFG_REMOTE="$(git config --get "branch.${BRANCH}.remote" 2>/dev/null || true)"
+fi
+if [ -z "$CFG_REMOTE" ] && [ -z "$REMOTES" ]; then
+    log "no git remote configured — commits retained locally, nothing pushed"
+    exit 0
+fi
 if [ "$BRANCH" = "HEAD" ]; then
     log "DETACHED HEAD — refusing to push HEAD; check out a branch and rerun"
     exit 1
 fi
-# Follow git's push-remote precedence: branch.<branch>.pushRemote, remote.pushDefault,
-# branch.<branch>.remote, then `origin`, else the sole remote (#660, #687).
-CFG_REMOTE="$(git config --get "branch.${BRANCH}.pushRemote" 2>/dev/null || true)"
-[ -n "$CFG_REMOTE" ] || CFG_REMOTE="$(git config --get remote.pushDefault 2>/dev/null || true)"
-[ -n "$CFG_REMOTE" ] || CFG_REMOTE="$(git config --get "branch.${BRANCH}.remote" 2>/dev/null || true)"
 if [ -n "$CFG_REMOTE" ]; then
     REMOTE="$CFG_REMOTE"
 elif git remote get-url origin >/dev/null 2>&1; then

@@ -1678,4 +1678,64 @@ printf 'rc=%s fail=%s held=%s exists=%s' "$rc" "$GIT_LOCK_FAIL" "$GIT_LOCK_HELD"
       rmSync(base, { recursive: true, force: true });
     }
   });
+
+  test('zero named remotes still pushes when branch.<branch>.pushRemote, remote.pushDefault, or branch.<branch>.remote is configured (#718)', () => {
+    const base = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-718-'));
+    try {
+      const dest1 = join(base, 'dest1.git');
+      const dest2 = join(base, 'dest2.git');
+      const dest3 = join(base, 'dest3.git');
+      const nb = join(base, 'nb');
+      for (const r of [dest1, dest2, dest3]) execFileSync('git', ['init', '-q', '-b', 'main', '--bare', r]);
+      execFileSync('git', ['init', '-q', '-b', 'main', nb]);
+      execFileSync('git', ['-C', nb, 'config', 'user.email', 't@t']);
+      execFileSync('git', ['-C', nb, 'config', 'user.name', 't']);
+      writeFileSync(join(nb, 's.md'), '+1\tv1\n');
+      execFileSync('git', ['-C', nb, 'add', '.']);
+      execFileSync('git', ['-C', nb, 'commit', '-qm', 'init']);
+
+      // Confirm zero named remotes exist throughout.
+      expect(execFileSync('git', ['-C', nb, 'remote'], { encoding: 'utf-8' }).trim()).toBe('');
+
+      const env: NodeJS.ProcessEnv = { ...process.env, NB_DIR: nb };
+      delete env.XDG_RUNTIME_DIR;
+
+      // branch.main.pushRemote with no named remotes.
+      execFileSync('git', ['-C', nb, 'config', 'branch.main.pushRemote', dest1]);
+      let r = spawnSync('bash', [script], { env, encoding: 'utf-8' });
+      expect(r.status).toBe(0);
+      expect(execFileSync('git', ['-C', dest1, 'show', 'refs/heads/main:s.md'], { encoding: 'utf-8' })).toBe('+1\tv1\n');
+
+      // remote.pushDefault with no named remotes.
+      execFileSync('git', ['-C', nb, 'config', '--unset', 'branch.main.pushRemote']);
+      execFileSync('git', ['-C', nb, 'config', 'remote.pushDefault', dest2]);
+      writeFileSync(join(nb, 's.md'), '+1\tv2\n');
+      r = spawnSync('bash', [script], { env, encoding: 'utf-8' });
+      expect(r.status).toBe(0);
+      expect(execFileSync('git', ['-C', dest2, 'show', 'refs/heads/main:s.md'], { encoding: 'utf-8' })).toBe('+1\tv2\n');
+
+      // branch.main.remote with no named remotes.
+      execFileSync('git', ['-C', nb, 'config', '--unset', 'remote.pushDefault']);
+      execFileSync('git', ['-C', nb, 'config', 'branch.main.remote', dest3]);
+      writeFileSync(join(nb, 's.md'), '+1\tv3\n');
+      r = spawnSync('bash', [script], { env, encoding: 'utf-8' });
+      expect(r.status).toBe(0);
+      expect(execFileSync('git', ['-C', dest3, 'show', 'refs/heads/main:s.md'], { encoding: 'utf-8' })).toBe('+1\tv3\n');
+
+      // Detached HEAD with zero named remotes and no pushDefault still exits 0 (no remote configured).
+      execFileSync('git', ['-C', nb, 'config', '--unset', 'branch.main.remote']);
+      execFileSync('git', ['-C', nb, 'checkout', '-q', '--detach', 'HEAD']);
+      r = spawnSync('bash', [script], { env, encoding: 'utf-8' });
+      expect(r.status).toBe(0);
+      expect(readFileSync(join(nb, '.nb-backup.log'), 'utf-8')).toContain('no git remote configured');
+
+      // Detached HEAD with remote.pushDefault set refuses to push (exit 1).
+      execFileSync('git', ['-C', nb, 'config', 'remote.pushDefault', dest2]);
+      r = spawnSync('bash', [script], { env, encoding: 'utf-8' });
+      expect(r.status).toBe(1);
+      expect(readFileSync(join(nb, '.nb-backup.log'), 'utf-8')).toContain('DETACHED HEAD');
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
 });
