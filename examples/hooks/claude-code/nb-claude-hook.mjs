@@ -111,7 +111,13 @@ function main() {
   const env = { ...process.env };
   // A relative NB_DIR names a folder under this hook's working directory, as it did
   // for the 0.12 scripts; `nb` runs in the project directory, so make it absolute.
-  if (env.NB_DIR && env.NB_DIR.trim() !== '' && !env.NB_DIR.startsWith('~') && !isAbsolute(env.NB_DIR)) env.NB_DIR = resolve(env.NB_DIR);
+  if (env.NB_DIR && env.NB_DIR.trim() !== '') {
+    const isHomeTilde =
+      env.NB_DIR === '~' ||
+      env.NB_DIR.startsWith('~/') ||
+      (process.platform === 'win32' && env.NB_DIR.startsWith('~\\'));
+    if (!isHomeTilde && !isAbsolute(env.NB_DIR)) env.NB_DIR = resolve(env.NB_DIR);
+  }
 
   // The tool's name for the label. An explicit valid `--harness` wins. Without one,
   // Claude Code is recognised by its own session id in the environment equalling the
@@ -411,6 +417,7 @@ function insidePlugin() {
 function configDirRefused(cfg, isAbs = isAbsolute) {
   if (typeof cfg !== 'string' || cfg === '') return true;
   if (/^[\\/]{2}/.test(cfg) || /^[\\/][?.][\\/]/.test(cfg)) return true;
+  if (isAbs === win32.isAbsolute) return !/^[A-Za-z]:[\\/]/.test(cfg);
   return !(isAbs(cfg) && win32.isAbsolute(cfg));
 }
 

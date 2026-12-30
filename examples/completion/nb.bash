@@ -95,9 +95,7 @@ _nb_complete() {
   shelves="$({ NB_ENABLED=1 nb list --limit 1000000 2>/dev/null | awk '/^[[:space:]]/ {print $1}'; } 2>/dev/null)" || return 0
   while IFS= read -r cand; do
     [ -n "$cand" ] || continue
-    case "$cand" in
-      "$cur"*) COMPREPLY+=( "${cand#"$trim"}" ) ;;
-    esac
+    [ "${cand:0:${#cur}}" = "$cur" ] && COMPREPLY+=( "${cand#"$trim"}" )
   done <<< "$shelves"
   return 0
 }

@@ -123,6 +123,13 @@ describe('bin/nb never runs a program from the working directory (FR-PLUGIN-004,
     const rMin = spawnSync(absLink, ['--version'], { cwd, env: { PATH: onlyNodeDir, NB_DIR: join(tmp, 'nbdir') }, encoding: 'utf-8' });
     expect(rMin.status, rMin.stderr).toBe(0);
     expect(rMin.stdout).toBe(`nb (agent-notebook) ${pkg.version}\n`);
+
+    // Invoked through a symlinked parent directory resolves physical `here` before `../dist/cli.js` (#713).
+    const parentLink = join(tmp, 'linkbin');
+    symlinkSync(join(stage, 'bin'), parentLink);
+    const rParent = spawnSync(join(parentLink, 'nb'), ['--version'], { cwd, env: { PATH: GOOD, NB_DIR: join(tmp, 'nbdir') }, encoding: 'utf-8' });
+    expect(rParent.status, rParent.stderr).toBe(0);
+    expect(rParent.stdout).toBe(`nb (agent-notebook) ${pkg.version}\n`);
   });
 });
 

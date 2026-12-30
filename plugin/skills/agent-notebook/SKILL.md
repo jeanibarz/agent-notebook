@@ -71,7 +71,7 @@ shell profile). Offer to show `nb config`; move nothing yourself.
 ## 6. Using the notebook by hand
 
 - `nb list` shows the places and when to open each; `nb show <name>` opens one.
-- `nb vote <name> <ids> +1` for lessons that helped, `-1` for ones that misled; add one lesson
+- `nb vote <name> <id1,id2,...> +1` for lessons that helped, `-1` for ones that misled; add one lesson
   of about 150 characters with `nb add <name> "<lesson>"`.
 - On Windows, send the lesson on standard input so that `%` and accents survive (as an
   argument, `%NAME%` is replaced by cmd.exe), and write an apostrophe as two (`''`):
