@@ -233,8 +233,6 @@ export async function runNbCli(
     if (Object.hasOwn(KNOWN_FLAGS, cmd) && KNOWN_FLAGS[cmd].includes('--reason')) {
       // Inside the try so a malformed flag (e.g. `--reason` with no value)
       // becomes a handled exit-1 error, not an uncaught rejection.
-      // Two-phase extraction removes both flags before checking repeats so a
-      // later flag's value (e.g. `--note --reason`) is accepted (issue #378).
       const { values: reasonFlags, rest: afterReason } = extractSingleOptions(args, ['--reason', '--note'], cmd);
       reasonArg = reasonFlags['--reason'];
       noteArg = reasonFlags['--note'];

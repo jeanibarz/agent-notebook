@@ -277,41 +277,28 @@ export function parseVoteIdList(selector: string): string[] | null {
 }
 
 /**
- * Pull a `--flag <value>` pair out of an argv slice, returning the value (if the
- * flag was present) and the remaining args with the pair removed. A flag at the
- * very end with no following token throws, so a missing value is a loud error
- * rather than a silently dropped reason (DP-5: never silently mislead).
- */
-function extractOption(args: string[], flag: string): { value?: string; rest: string[] } {
-  const i = args.indexOf(flag);
-  if (i === -1) return { rest: args };
-  if (i + 1 >= args.length) throw new NbError('bad_args', `${flag} needs a value`);
-  return { value: args[i + 1], rest: args.slice(0, i).concat(args.slice(i + 2)) };
-}
-
-/**
- * Extract a group of single-use value flags in two phases: remove ALL flags in
- * `flags` first (in order), and only afterwards reject any flag name that still
- * remains in `rest`. The two-phase check preserves exit 0 when a later flag's
- * value happens to equal an earlier flag's name (e.g. `--reason other --note
- * --reason`), while still rejecting genuine duplicates (`--limit 1 --limit 2`).
+ * Consume each single-use flag and its value together, in argument order, just
+ * as `assertKnownFlags` does. In `--note --reason --reason other`, only the
+ * second `--reason` is a flag (issue #645).
  */
 export function extractSingleOptions<const F extends readonly string[]>(
   args: string[],
   flags: F,
   cmd: string,
 ): { values: Record<F[number], string | undefined>; rest: string[] } {
-  let rest = args;
-  const values = {} as Record<F[number], string | undefined>;
-  for (const flag of flags) {
-    const extracted = extractOption(rest, flag);
-    values[flag as F[number]] = extracted.value;
-    rest = extracted.rest;
-  }
-  for (const flag of flags) {
-    if (rest.includes(flag)) {
+  const rest: string[] = [];
+  const values = Object.fromEntries(flags.map((flag) => [flag, undefined])) as Record<F[number], string | undefined>;
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i] as F[number];
+    if (!Object.hasOwn(values, flag)) {
+      rest.push(flag);
+      continue;
+    }
+    if (values[flag] !== undefined) {
       throw new NbError('bad_args', `${flag} given more than once for \`nb ${cmd}\` — pass it once`);
     }
+    if (i + 1 >= args.length) throw new NbError('bad_args', `${flag} needs a value`);
+    values[flag] = args[++i];
   }
   return { values, rest };
 }
