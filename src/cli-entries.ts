@@ -476,7 +476,13 @@ export async function handleAdd(call: EntryCall): Promise<CommandOutcome> {
         `note: looks similar to a lesson this add evicted: "${stripLineControls(r.nearText ?? '')}" (just word overlap, may be different).\n`,
       );
     } else if (r.nearId) {
-      const shared = sharedContentWords(lesson, r.nearText ?? '', readShelf(dir, shelf).entries);
+      let existingEntries: Entry[] = [];
+      try {
+        existingEntries = readShelf(dir, shelf).entries;
+      } catch {
+        existingEntries = [];
+      }
+      const shared = sharedContentWords(lesson, r.nearText ?? '', existingEntries);
       const sharedPart = shared.length > 0 ? `shared: ${shared.join(', ')} — ` : '';
       const safeShelf = escapeDiskName(shelf);
       process.stderr.write(
@@ -503,9 +509,18 @@ export async function handleVote(call: EntryCall): Promise<CommandOutcome> {
   const { dir, args, json, meta, setShelf } = call;
   const shelf = need(args[1], 'shelf');
   setShelf(shelf);
-  if (!notebookExists(dir, shelf) && isVoteDirectionWord(shelf)) {
-    setShelf('-');
-    throw new NbError('bad_args', `direction goes last — ${VOTE_USAGE}`);
+  if (isVoteDirectionWord(shelf)) {
+    let exists = false;
+    try {
+      exists = notebookExists(dir, shelf);
+    } catch {
+      // Non-shelf direction tokens like "+1", "-1", "++", "--" fail assertSafeShelf.
+      exists = false;
+    }
+    if (!exists) {
+      setShelf('-');
+      throw new NbError('bad_args', `direction goes last — ${VOTE_USAGE}`);
+    }
   }
   const selector = need(args[2], 'id|query');
   const rawDelta = args[3];

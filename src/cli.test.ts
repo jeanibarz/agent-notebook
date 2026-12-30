@@ -6671,11 +6671,13 @@ describe('PR 2: honest duplicate spotting, smart mistake recovery, and automatic
     expect(batch.err).toContain(`nb vote alpha ${id} +1`);
     expect(batch.err).toContain(`nb vote beta ${id} +1`);
 
-    // Direction-first vote logs shelf="-".
-    const dirFirst = await run(['vote', 'up', 'gamma', gammaId]);
-    expect(dirFirst.code).toBe(1);
-    expect(dirFirst.err).toContain('direction goes last');
-    expect(parseUsage(dir).at(-1)!.role).toBe('-');
+    // Direction-first vote logs shelf="-" for words AND symbolic deltas (+1, -1, ++).
+    for (const dirTok of ['up', 'down', '+1', '-1', '++']) {
+      const dirFirst = await run(['vote', dirTok, 'gamma', gammaId]);
+      expect(dirFirst.code, dirTok).toBe(1);
+      expect(dirFirst.err, dirTok).toContain('direction goes last');
+      expect(parseUsage(dir).at(-1)!.role, dirTok).toBe('-');
+    }
 
     // Glued shelf+id in vote logs shelf="-".
     const glued = await run(['vote', `gamma${gammaId}`, '+1']);

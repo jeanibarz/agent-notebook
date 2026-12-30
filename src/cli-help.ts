@@ -75,8 +75,8 @@ notes:
   - \`nb move <from> <to> <id|query>\` relocates one entry to another shelf WITH ITS
     SCORE INTACT — the score-preserving consolidation \`add\`+\`rm\` cannot do (\`add\`
     resets to +1). It refuses, writing nothing, if source and target are the same
-    shelf, the selector is absent/ambiguous, or the target already holds a
-    near-duplicate; the moved entry is admitted like a newcomer, so a full target
+    shelf, the selector is absent/ambiguous, or the target already holds an
+    exact duplicate; the moved entry is admitted like a newcomer, so a full target
     ages/evicts its stalest OTHER line, never the lesson you moved.
   - \`nb vote <shelf> <id1,id2,…> +1|-1\` votes SEVERAL entries with one delta in a
     single call — the end-of-session retro promoting/demoting a handful of lessons
