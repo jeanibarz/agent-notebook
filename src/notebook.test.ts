@@ -160,6 +160,7 @@ import {
   dedupKey,
   entryId,
   similarity,
+  overlappingShelves,
   getDescription,
   getMetaValue,
   isMetaLine,
@@ -193,6 +194,7 @@ import {
   renderEntries,
   sanitizeLesson,
   stripControlChars,
+  stripTrailingCr,
   search,
   setDescription,
   setCallMaxChars,
@@ -2532,6 +2534,61 @@ describe('lock ownership (issue #331)', () => {
     expect(lstatSync(victim).mtimeMs).toBe(beforeMtime);
     expect(lstatSync(lock()).isSymbolicLink()).toBe(true);
     unlinkSync(lock());
+  });
+
+  test('releaseLock with token=null preserves a thief live token-bearing lock, respects reapBusy, and guards non-empty owner (issue #701)', async () => {
+    // 1. Thief replaces a stalled token=null lock with a live token-bearing lock.
+    fsHook.beforeOwnerOpen = () => {
+      throw Object.assign(new Error('EFBIG: injected'), { code: 'EFBIG' });
+    };
+    const hNull = await acquireLock(dir);
+    expect((hNull as { token?: string | null }).token).toBeNull();
+    // Simulate a thief taking over `.nb.lock` with a live owner token.
+    rmSync(lock(), { recursive: true, force: true });
+    const hThief = await acquireLock(dir);
+    expect((hThief as { token?: string | null }).token).not.toBeNull();
+
+    releaseLock(hNull);
+    expect(existsSync(lock())).toBe(true);
+    expect(existsSync(join(lock(), 'reap'))).toBe(false);
+    expect(hThief.holds()).toBe(true);
+    expect(tryAcquireLock(dir)).toBeNull();
+    releaseLock(hThief);
+    expect(existsSync(lock())).toBe(false);
+
+    // 2. token=null yields without deleting lock or reap when reap stays EEXIST.
+    fsHook.beforeOwnerOpen = () => {
+      throw Object.assign(new Error('ENOSPC: injected'), { code: 'ENOSPC' });
+    };
+    const hBusy = await acquireLock(dir);
+    expect((hBusy as { token?: string | null }).token).toBeNull();
+    mkdirSync(join(lock(), 'reap'));
+    releaseLock(hBusy);
+    expect(existsSync(lock())).toBe(true);
+    expect(existsSync(join(lock(), 'reap'))).toBe(true);
+    rmSync(lock(), { recursive: true, force: true });
+
+    // 3. token=null refuses to remove a lock whose owner file is non-empty even if readOwner returns null.
+    fsHook.beforeOwnerOpen = () => {
+      throw Object.assign(new Error('ENOSPC: injected'), { code: 'ENOSPC' });
+    };
+    const hOversized = await acquireLock(dir);
+    expect((hOversized as { token?: string | null }).token).toBeNull();
+    writeFileSync(join(lock(), 'owner'), 'x'.repeat(200), 'utf-8');
+    releaseLock(hOversized);
+    expect(existsSync(lock())).toBe(true);
+    expect(existsSync(join(lock(), 'reap'))).toBe(false);
+    rmSync(lock(), { recursive: true, force: true });
+
+    // 4. token=null still releases a genuinely ownerless lock (0-byte owner).
+    fsHook.beforeOwnerOpen = () => {
+      throw Object.assign(new Error('EFBIG: injected'), { code: 'EFBIG' });
+    };
+    const hEmpty = await acquireLock(dir);
+    expect((hEmpty as { token?: string | null }).token).toBeNull();
+    writeFileSync(join(lock(), 'owner'), '', 'utf-8');
+    releaseLock(hEmpty);
+    expect(existsSync(lock())).toBe(false);
   });
 });
 
@@ -6925,6 +6982,35 @@ describe('shelf terminology (role kept as a deprecated alias)', () => {
     expect(() => assertSafeShelf('../escape')).toThrow(/invalid shelf name/);
   });
 
+  test('assertSafeShelf escapes C0, C1, bidi, zero-width, soft-hyphen, and Unicode Tag controls (issue #700)', () => {
+    const cases: [string, string][] = [
+      ['bad\x1bshelf', '\\u001b'],
+      ['bad\u009bshelf', '\\u009b'],
+      ['bad\u202eshelf', '\\u202e'],
+      ['bad\u2066shelf', '\\u2066'],
+      ['bad\u200bshelf', '\\u200b'],
+      ['bad\u2060shelf', '\\u2060'],
+      ['bad\ufeffshelf', '\\ufeff'],
+      ['bad\u00adshelf', '\\u00ad'],
+      ['bad\u{e0041}shelf', '\\u{e0041}'],
+      ['a'.repeat(129) + '\u202e', '\\u202e'],
+    ];
+    for (const [input, expectedEscape] of cases) {
+      let msg = '';
+      try {
+        assertSafeShelf(input);
+      } catch (err) {
+        msg = (err as Error).message;
+      }
+      expect(msg).toContain('invalid shelf name: "');
+      expect(msg).toContain(expectedEscape);
+      expect(msg).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u00ad\u200b\u202a-\u202e\u2060\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/u);
+    }
+    // Quotes and backslashes remain properly escaped; ordinary bad names stay unchanged.
+    expect(() => assertSafeShelf('../escape')).toThrow('invalid shelf name: "../escape" (allowed: letters, digits, . _ @ -)');
+    expect(() => assertSafeShelf('a"b\\c\u202e')).toThrow('invalid shelf name: "a\\"b\\\\c\\u202e" (allowed: letters, digits, . _ @ -)');
+  });
+
   test('every JSON-facing object carries `shelf` equal to `role`', async () => {
     await addEntry(dir, 'patcher', 'run lint');
     await setDescription(dir, 'patcher', 'when patching');
@@ -7386,11 +7472,111 @@ describe('writeEntries byte cap, CRLFCRLF conflict markers, and listNotebooks de
     expect(readFileSync(file, 'utf-8')).toBe(raw);
   });
 
+  test('stripTrailingCr, isConflictMarker, and readShelf run in linear time on CR runs (issue #703)', () => {
+    const crRun = '\r'.repeat(40_000);
+    const crThenX = crRun + 'x';
+    expect(stripTrailingCr('abc')).toBe('abc');
+    expect(stripTrailingCr('abc\r\r\r')).toBe('abc');
+    expect(stripTrailingCr(crRun)).toBe('');
+    expect(stripTrailingCr(crThenX)).toBe(crThenX);
+
+    writeFileSync(join(dir, 'cr.md'), crThenX + '\n', 'utf-8');
+    const t0 = performance.now();
+    expect(isConflictMarker(crThenX)).toBe(false);
+    expect(readShelf(dir, 'cr').conflict).toBeNull();
+    expect(isConflictMarker('=======' + crRun)).toBe(true);
+    const elapsedMs = performance.now() - t0;
+    // O(n^2) took ~1.8-3.8s on this exact input; O(n) completes in <10ms (allow headroom under load).
+    expect(elapsedMs).toBeLessThan(500);
+  });
+
   test('listNotebooks normalizes tab/CR/U+2028/U+2029 in desc while preserving VT/FF for nb brief', () => {
     writeFileSync(join(dir, 'd.md'), '# desc: good\rFAKE\tTAB\u2028LS\u2029PS\n+1\tlesson\n', 'utf-8');
     writeFileSync(join(dir, 'vt.md'), '# desc: keep\u000bvt\u000cff\n+1\tlesson\n', 'utf-8');
     const rows = listNotebooks(dir).rows;
     expect(rows.find((r) => r.shelf === 'd')?.desc).toBe('good FAKE TAB LS PS');
     expect(rows.find((r) => r.shelf === 'vt')?.desc).toBe('keep\u000bvt\u000cff');
+  });
+});
+
+describe('score clamping, overlappingShelves filtering, META_RE/setMetaValue/getDescription, empty desc, and NaN limit (issue #708)', () => {
+  test('clamps >=1e21 and beyond-safe-integer scores without scientific-notation round-trip corruption', async () => {
+    const file = join(dir, 'score.md');
+    writeFileSync(
+      file,
+      '1000000000000000000000\tbig lesson\n-1000000000000000000000\tneg lesson\n+1\tother lesson\n',
+      'utf-8',
+    );
+    const before = readShelf(dir, 'score').entries;
+    expect(before[0]?.score).toBe(Number.MAX_SAFE_INTEGER);
+    expect(before[1]?.score).toBe(-Number.MAX_SAFE_INTEGER);
+    const res = await vote(dir, 'score', 'other lesson', 1);
+    expect(res.score).toBe(2);
+    const raw = readFileSync(file, 'utf-8');
+    expect(raw).not.toContain('e+');
+    expect(raw).toContain(`+${Number.MAX_SAFE_INTEGER}\tbig lesson`);
+    expect(raw).toContain(`-${Number.MAX_SAFE_INTEGER}\tneg lesson`);
+    // Voting +1 on MAX_SAFE_INTEGER stays clamped in plain base-10.
+    expect((await vote(dir, 'score', 'big lesson', 1)).score).toBe(Number.MAX_SAFE_INTEGER);
+    expect(readShelf(dir, 'score').entries.find((e) => e.text === 'big lesson')?.score).toBe(Number.MAX_SAFE_INTEGER);
+  });
+
+  test('overlappingShelves skips invalid non-shelf filenames', () => {
+    writeFileSync(join(dir, 'alpha-beta evil.md'), '+1\tbad\n', 'utf-8');
+    if (process.platform !== 'win32') {
+      writeFileSync(join(dir, 'alpha-beta-\x1b[31mevil.md'), '+1\tbad\n', 'utf-8');
+    }
+    writeFileSync(join(dir, 'alpha-beta-good.md'), '+1\tok\n', 'utf-8');
+    expect(overlappingShelves(dir, 'alpha-beta')).toEqual(['alpha-beta-good']);
+  });
+
+  test('META_RE uses horizontal whitespace, setMetaValue validates key and strips CR/LF, and getDescription strips trailing CR', () => {
+    expect(isMetaLine('#\ndesc: x')).toBe(false);
+    expect(isMetaLine('#\rdesc: x')).toBe(false);
+    expect(isMetaLine('#\u2028desc: x')).toBe(false);
+    expect(isMetaLine('# desc:\nx')).toBe(false);
+    expect(getMetaValue(['# desc:\rx'], 'desc')).toBe('\rx');
+    expect(isMetaLine('#\tdesc:\thello')).toBe(true);
+
+    expect(() => setMetaValue([], 'DESC', 'x')).toThrow(/invalid metadata key/);
+    expect(() => setMetaValue([], 'bad key', 'x')).toThrow(/invalid metadata key/);
+    expect(setMetaValue([], 'desc', 'ok\n+99\tforged')).toEqual(['# desc: ok +99\tforged']);
+    expect(setMetaValue(['# desc: old'], 'desc', '  \r\n  ')).toEqual([]);
+
+    writeFileSync(join(dir, 'crlfd.md'), '# desc: hello world\r\r\n+1\tlesson\r\r\n', 'utf-8');
+    expect(getDescription(dir, 'crlfd')).toBe('hello world');
+  });
+
+  test('whitespace- or invisible-only # desc: normalizes to null and hides 0-lesson shelves (FR-LIST-004)', () => {
+    writeFileSync(join(dir, 'onlyws.md'), '# desc:    \n', 'utf-8');
+    writeFileSync(join(dir, 'onlyzw.md'), '# desc: \u200b\t\r\n', 'utf-8');
+    writeFileSync(join(dir, 'withlesson.md'), '# desc: \u200b   \n+1\tlesson\n', 'utf-8');
+    writeFileSync(join(dir, 'onlyvt.md'), '# desc: \u000b\u000c\n', 'utf-8');
+
+    expect(showJson(dir, 'onlyws').description).toBeNull();
+    expect(showJson(dir, 'onlyzw').description).toBeNull();
+    expect(showJson(dir, 'withlesson').description).toBeNull();
+    const rows = listNotebooks(dir).rows;
+    expect(rows.find((r) => r.shelf === 'onlyws')).toBeUndefined();
+    expect(rows.find((r) => r.shelf === 'onlyzw')).toBeUndefined();
+    expect(rows.find((r) => r.shelf === 'withlesson')).toMatchObject({ desc: null, auto: 'lesson' });
+    // VT/FF stays visible in listNotebooks so nb brief can escape it per FR-BRIEF-003.
+    expect(rows.find((r) => r.shelf === 'onlyvt')?.desc).toBe('\u000b\u000c');
+  });
+
+  test('listNotebooks, search, and staleCandidates treat limit: NaN as unbounded instead of []', async () => {
+    await addEntry(dir, 's1', 'needle alpha');
+    await addEntry(dir, 's2', 'needle beta');
+    const listing = listNotebooks(dir, { limit: Number.NaN });
+    expect(listing.rows).toHaveLength(2);
+    expect(listing.total).toBe(2);
+
+    const found = search(dir, 'needle', { limit: Number.NaN });
+    expect(found.groups).toHaveLength(2);
+    expect(found.total).toBe(2);
+
+    const stale = staleCandidates(dir, 's1', Number.NaN);
+    expect(stale.entries).toHaveLength(1);
+    expect(stale.total).toBe(1);
   });
 });

@@ -360,7 +360,7 @@ describe('terminal-spoofing control chars (issue #627)', () => {
     writeFileSync(join(dir, 'onlyctrl.md'), '# desc: \v\f\n+1\tthird lesson\n', 'utf-8');
 
     expect(showJson(dir, 'ctrl').description).toBe('hello world next');
-    expect(showJson(dir, 'onlyctrl').description).toBe('');
+    expect(showJson(dir, 'onlyctrl').description).toBeNull();
     expect(search(dir, 'world').groups[0]?.desc).toBe('hello world next');
 
     const showOut = await runCaptured(['show', 'ctrl']);

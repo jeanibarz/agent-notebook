@@ -27,6 +27,7 @@ import {
   sanitizeLesson,
   staleLockMs,
   stripControlChars,
+  stripTrailingCr,
   escapeDiskName,
   dedupKey,
   entryId,
@@ -135,10 +136,11 @@ export function doctor(dir: string): DoctorReport {
       if (stripControlChars(line) !== line) {
         findings.push({ code: 'control-char', shelf, line: n, message: 'line holds a control or bidi character' });
       }
-      if (isConflictMarker(line)) {
+      const markerLine = stripTrailingCr(line);
+      if (isConflictMarker(markerLine)) {
         if (!conflictSeen) {
           conflictSeen = true;
-          findings.push({ code: 'conflict-marker', shelf, line: n, message: `git merge-conflict marker ${JSON.stringify(line)}` });
+          findings.push({ code: 'conflict-marker', shelf, line: n, message: `git merge-conflict marker ${JSON.stringify(markerLine)}` });
         }
         inMeta = false;
         return;
@@ -172,6 +174,13 @@ export function doctor(dir: string): DoctorReport {
       seenKeys.add(key);
       if (!SCORED_LINE_RE.test(line)) {
         findings.push({ code: 'bad-score', shelf, line: n, message: 'line has no valid `<score>\\t` prefix (the score is read leniently or as 0)' });
+      } else if (!Number.isSafeInteger(Number.parseInt(line.slice(0, tab), 10))) {
+        findings.push({
+          code: 'bad-score',
+          shelf,
+          line: n,
+          message: `score exceeds safe integer range (±${Number.MAX_SAFE_INTEGER}) and will be clamped on write`,
+        });
       }
       if (text.length > maxLen) {
         findings.push({ code: 'lesson-too-long', shelf, line: n, message: `lesson is ${text.length} chars; cap is ${maxLen}` });

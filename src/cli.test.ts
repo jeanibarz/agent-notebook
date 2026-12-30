@@ -6517,4 +6517,16 @@ describe('CLI flag parsing, -- terminator, concurrent runNbCli context, and merg
     expect(extraPath.code).toBe(1);
     expect(extraPath.err).toContain('unexpected extra argument "b" for `nb path`');
   });
+
+  test('writeCreatedNote ignores invalid overlapping filenames and emits no raw escapes (issue #708)', async () => {
+    writeFileSync(join(dir, 'alpha-beta evil.md'), '+1\tbad\n', 'utf-8');
+    if (process.platform !== 'win32') {
+      writeFileSync(join(dir, 'alpha-beta-\x1b[31mevil.md'), '+1\tbad\n', 'utf-8');
+    }
+    const r = await run(['add', 'alpha-beta', 'real lesson']);
+    expect(r.code).toBe(0);
+    expect(r.err).toContain('created new shelf "alpha-beta"');
+    expect(r.err).not.toContain('evil');
+    expect(r.err).not.toContain('\x1b');
+  });
 });

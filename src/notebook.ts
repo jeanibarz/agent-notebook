@@ -387,19 +387,19 @@ export function assertSafeShelf(shelf: string): void {
   if (shelf.length > MAX_SHELF_LEN) {
     throw new NbError(
       'bad_args',
-      `invalid shelf name: ${JSON.stringify(shelf)} (too long: ${shelf.length} chars, max ${MAX_SHELF_LEN})`,
+      `invalid shelf name: ${escapeDiskName(JSON.stringify(shelf))} (too long: ${shelf.length} chars, max ${MAX_SHELF_LEN})`,
     );
   }
   if (!SAFE_SHELF.test(shelf) || shelf.includes('..')) {
-    throw new NbError('bad_args', `invalid shelf name: ${JSON.stringify(shelf)} (allowed: letters, digits, . _ @ -)`);
+    throw new NbError('bad_args', `invalid shelf name: ${escapeDiskName(JSON.stringify(shelf))} (allowed: letters, digits, . _ @ -)`);
   }
   if (RESERVED_SHELVES.has(shelf.toLowerCase())) {
-    throw new NbError('bad_args', `invalid shelf name: ${JSON.stringify(shelf)} (reserved: a README.md is not a notebook)`);
+    throw new NbError('bad_args', `invalid shelf name: ${escapeDiskName(JSON.stringify(shelf))} (reserved: a README.md is not a notebook)`);
   }
   if (WINDOWS_RESERVED_DEVICE.test(shelf.split('.')[0]!)) {
     throw new NbError(
       'bad_args',
-      `invalid shelf name: ${JSON.stringify(shelf)} (reserved: a Windows device name — ${shelf.split('.')[0]!.toUpperCase()} resolves to a device, not a file)`,
+      `invalid shelf name: ${escapeDiskName(JSON.stringify(shelf))} (reserved: a Windows device name — ${shelf.split('.')[0]!.toUpperCase()} resolves to a device, not a file)`,
     );
   }
 }
@@ -617,9 +617,11 @@ export function escapeDiskName(raw: string): string {
   });
 }
 
-/** {@link stripControlChars} that passes `null` through — for the optional description value. */
+/** {@link stripLineControls} that passes `null` through and collapses empty results to `null` (FR-LIST-004, issue #708). */
 function stripControlCharsNullable(raw: string | null): string | null {
-  return raw === null ? null : stripLineControls(raw).trim();
+  if (raw === null) return null;
+  const cleaned = stripLineControls(raw).trim();
+  return cleaned === '' ? null : cleaned;
 }
 
 /**
@@ -656,9 +658,25 @@ export function sanitizeLesson(raw: string): string {
  */
 const CONFLICT_MARKER_RE = /^(?:<<<<<<<|>>>>>>>)(?: |$)|^=======$/;
 
+/** Remove trailing `\r` characters in O(n) (avoids `/\r+$/` backtracking, issue #703). Internal: not on the package root. */
+export function stripTrailingCr(line: string): string {
+  let end = line.length;
+  while (end > 0 && line.charCodeAt(end - 1) === 13) end--;
+  return end === line.length ? line : line.slice(0, end);
+}
+
 /** True when `line` is a git merge-conflict marker (see {@link CONFLICT_MARKER_RE}). Strips trailing `\r` (e.g. `\r\r\n` lines) so every caller agrees (issue #681). */
 export function isConflictMarker(line: string): boolean {
-  return CONFLICT_MARKER_RE.test(line.replace(/\r+$/, ''));
+  return CONFLICT_MARKER_RE.test(stripTrailingCr(line));
+}
+
+/** Clamp a score into `[-Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER]` so `formatLine` always emits plain base-10 (issue #708). */
+function clampScore(n: number): number {
+  if (!Number.isFinite(n)) return 0;
+  const trunc = Math.trunc(n);
+  if (trunc > Number.MAX_SAFE_INTEGER) return Number.MAX_SAFE_INTEGER;
+  if (trunc < -Number.MAX_SAFE_INTEGER) return -Number.MAX_SAFE_INTEGER;
+  return trunc === 0 ? 0 : trunc;
 }
 
 function parseLine(line: string): Entry | null {
@@ -669,11 +687,12 @@ function parseLine(line: string): Entry | null {
     return { score: 0, text: sanitizeLesson(line) };
   }
   const score = Number.parseInt(line.slice(0, tab), 10);
-  return { score: Number.isFinite(score) ? score : 0, text: sanitizeLesson(line.slice(tab + 1)) };
+  return { score: clampScore(score), text: sanitizeLesson(line.slice(tab + 1)) };
 }
 
 function formatLine(e: Entry): string {
-  const s = e.score >= 0 ? `+${e.score}` : `${e.score}`;
+  const clamped = clampScore(e.score);
+  const s = clamped >= 0 ? `+${clamped}` : `${clamped}`;
   return `${s}\t${e.text}`;
 }
 
@@ -730,7 +749,8 @@ function trigrams(s: string): Set<string> {
  * is a bare score-0 lesson with no `#`), so a `#`-leading `key:` line is
  * unambiguous and backward-compatible — existing notebooks have no `#` lines.
  */
-const META_RE = /^#\s*([a-z][a-z0-9_-]*):\s?([^\n]*)$/;
+const META_KEY_RE = /^[a-z][a-z0-9_-]*$/;
+const META_RE = /^#[ \t]*([a-z][a-z0-9_-]*):[ \t]?([^\n]*)$/;
 
 /** True when `line` is a notebook metadata line (`# key: value`). */
 export function isMetaLine(line: string): boolean {
@@ -768,6 +788,13 @@ export function getMetaValue(lines: string[], key: string): string | null {
  * unchanged ([NG-004] forward-compatibility).
  */
 export function setMetaValue(lines: string[], key: string, value: string): string[] {
+  if (!META_KEY_RE.test(key)) {
+    throw new NbError(
+      'bad_args',
+      `invalid metadata key: ${escapeDiskName(JSON.stringify(key))} (expected lowercase letter followed by [a-z0-9_-])`,
+    );
+  }
+  const cleanValue = value.replace(/[\r\n]+/g, ' ').trim();
   const out: string[] = [];
   let seen = false;
   for (const line of lines) {
@@ -775,14 +802,14 @@ export function setMetaValue(lines: string[], key: string, value: string): strin
     if (m && m[1] === key) {
       if (!seen) {
         seen = true;
-        if (value !== '') out.push(`# ${key}: ${value}`); // empty value → drop (clear)
+        if (cleanValue !== '') out.push(`# ${key}: ${cleanValue}`); // empty value → drop (clear)
       }
       // Subsequent duplicate lines for the same key are dropped.
     } else {
       out.push(line);
     }
   }
-  if (!seen && value !== '') out.push(`# ${key}: ${value}`);
+  if (!seen && cleanValue !== '') out.push(`# ${key}: ${cleanValue}`);
   return out;
 }
 
@@ -858,22 +885,36 @@ function removeLockDir(lock: string): void {
 }
 
 /**
+ * True when `lock/owner` may hold an owner token even though `readOwner` returned
+ * `null` (e.g. a non-empty file whose read failed with `EMFILE`/`EIO`/`EACCES`, a
+ * non-regular entry, or an `lstat` error other than `ENOENT`). Used only when
+ * releasing with `token === null`, so an unreadable or partial owner file is left
+ * to stale-lock recovery instead of risking deletion of a thief's live lock.
+ */
+function hasPotentialOwner(lock: string): boolean {
+  try {
+    const st = lstatSync(join(lock, OWNER_FILE));
+    return !st.isFile() || st.size > 0;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code !== 'ENOENT';
+  }
+}
+
+/**
  * Remove `lock` only if it still carries OUR token; a stolen lock is left to its
- * thief. `token === null` means our owner-file write failed (e.g. ENOSPC), so
- * ownership cannot be proven — fall back to the pre-#331 unconditional release
- * rather than strand the lock. The check-and-remove runs under the lock's `reap`
- * mutex (the same one stealers take), so a stealer cannot interleave between our
- * token check and our rmdir; if a stealer holds it, we were judged stale and the
- * stealer finishes the job.
+ * thief. Even when `token === null` (our owner-file write failed, e.g. `ENOSPC`
+ * or `EFBIG`), acquire the `reap` mutex (respecting `reapBusy`) and refuse to
+ * remove `lock` if `readOwner(lock) !== null` or `hasPotentialOwner(lock)` is
+ * true, so a stalled token-less holder can never delete a thief's live lock
+ * (issue #701). The check-and-remove runs under the lock's `reap` mutex (the same
+ * one stealers take), so a stealer cannot interleave between our token check and
+ * our rmdir; if a stealer holds it, we were judged stale and the stealer finishes
+ * the job.
  */
 function releaseOwned(lock: string, token: string | null): void {
   try {
     if (!lstatSync(lock).isDirectory()) return;
   } catch {
-    return;
-  }
-  if (token === null) {
-    try { removeLockDir(lock); } catch { /* already gone */ }
     return;
   }
   const reap = join(lock, REAP_DIR);
@@ -889,8 +930,8 @@ function releaseOwned(lock: string, token: string | null): void {
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       // ENOENT: lock already gone. Anything but EEXIST (ENOSPC/EDQUOT/EACCES…)
-      // means `reap` cannot be created at all: release without the mutex rather
-      // than strand the lock (as the pre-#331 unconditional rmdir would not).
+      // means `reap` cannot be created at all: check ownership without the mutex
+      // rather than strand the lock (as the pre-#331 unconditional rmdir would not).
       if (code === 'ENOENT') return;
       if (code !== 'EEXIST') {
         reapBusy = false;
@@ -904,7 +945,7 @@ function releaseOwned(lock: string, token: string | null): void {
   // delete `reap` or `lock` out from under it (stale `reap` recovery handles crashes).
   if (!haveMutex && reapBusy) return;
   try {
-    if (readOwner(lock) !== token) {
+    if (readOwner(lock) !== token || (token === null && hasPotentialOwner(lock))) {
       if (haveMutex) { try { rmdirSync(reap); } catch { /* gone */ } }
       return;
     }
@@ -1151,7 +1192,7 @@ function ownLock(dir: string, lock: string, token: string): Held | null {
       // `NB_STALE_LOCK_MS` elapses while refusing symlinks.
       throw werr;
     }
-    entry.token = null; // cannot prove ownership; release falls back to unconditional
+    entry.token = null; // cannot prove ownership; releaseOwned still checks reap + owner (issue #701)
   }
   return {
     dir,
@@ -1575,9 +1616,9 @@ export function readShelf(dir: string, shelf: string): ShelfContents {
     // A merge-conflict marker is not a lesson (issue #333): record the first one
     // so callers can warn/refuse, but still parse the line below so show/list
     // output stays what a read would have produced before the guard.
-    // Strip trailing `\r` (e.g. `\r\r\n` lines) so bare markers still match (issue #681).
-    const markerLine = line.replace(/\r+$/, '');
-    if (conflict === null && isConflictMarker(markerLine)) conflict = markerLine;
+    // Strip trailing `\r` (e.g. `\r\r\n` lines) once in O(n) so bare markers match (issues #681, #703).
+    const markerLine = stripTrailingCr(line);
+    if (conflict === null && CONFLICT_MARKER_RE.test(markerLine)) conflict = markerLine;
     if (inMeta && META_RE.test(line)) {
       metaLines.push(line);
       continue;
@@ -1815,7 +1856,7 @@ function enforceCap(entries: Entry[], protectedCount: number): CapResult {
   const pos = keptIdx.findIndex((i) => i < protectedStart);
   if (pos !== -1) {
     decayed = kept[pos];
-    decayed.score -= 1;
+    decayed.score = clampScore(decayed.score - 1);
     kept.splice(pos, 1);
     kept.push(decayed);
   }
@@ -1881,7 +1922,7 @@ function nameWords(shelf: string): Set<string> {
 export function overlappingShelves(dir: string, shelf: string, cap = 3): string[] {
   const mine = nameWords(shelf);
   return listShelves(dir)
-    .filter((o) => o !== shelf)
+    .filter((o) => o !== shelf && isValidShelfName(o))
     .map((o) => ({ o, n: [...nameWords(o)].filter((w) => mine.has(w)).length }))
     .filter((x) => x.n >= 2)
     .sort((a, b) => b.n - a.n || (a.o < b.o ? -1 : a.o > b.o ? 1 : 0))
@@ -2067,7 +2108,7 @@ export function vote(dir: string, shelf: string, selector: string, delta: number
     assertNotConflicted(shelf, conflict);
     if (entries.length === 0) throw new NbError('no_match', `notebook for shelf "${shelf}" is empty`);
     const idx = selectIndex(entries, selector);
-    entries[idx].score += delta;
+    entries[idx].score = clampScore(entries[idx].score + delta);
     // A vote is a touch: move the entry to the fresh END so storage stays in
     // recency order (least-recently-touched-or-docked first). Both signs count — a
     // downvote is engagement too. Score is the PRIMARY eviction key, so a low
@@ -2145,7 +2186,7 @@ export function voteMany(dir: string, shelf: string, selectors: string[], delta:
     // invariant `vote` maintains, extended to a batch. A selector repeated in the
     // batch votes its entry again (score moves per occurrence) but the row is
     // moved to the end ONCE, so the file never gains a duplicate line.
-    for (const { idx } of hits) entries[idx].score += delta;
+    for (const { idx } of hits) entries[idx].score = clampScore(entries[idx].score + delta);
     const seen = new Set<number>();
     const touchedOrder: number[] = [];
     for (const { idx } of hits) {
@@ -2455,7 +2496,8 @@ export interface DescribeResult {
  * metadata block.
  */
 export function getDescription(dir: string, shelf: string): string | null {
-  return getMetaValue(readMetaLines(dir, shelf), DESC_KEY);
+  const raw = getMetaValue(readMetaLines(dir, shelf), DESC_KEY);
+  return raw === null ? null : stripTrailingCr(raw);
 }
 
 /**
@@ -2620,7 +2662,7 @@ export function staleCandidates(dir: string, shelf: string, limit?: number): Sta
   const ranked = entries
     .map((e, idx) => ({ e, idx }))
     .sort((a, b) => a.e.score - b.e.score || a.idx - b.idx);
-  const capped = limit === undefined ? ranked : ranked.slice(0, Math.max(0, limit));
+  const capped = limit != null && !Number.isNaN(limit) ? ranked.slice(0, Math.max(0, limit)) : ranked;
   return {
     shelf,
     total: entries.length,
@@ -2838,7 +2880,8 @@ export function listNotebooks(dir: string, opts: ListOptions = {}): NotebookList
       // (FR-BRIEF-003); normalize tab/CR/LF/U+2028/U+2029 to spaces like
       // `showJson`/`search` (issue #681), and `renderList` cleans VT/FF for `nb list`.
       const descRaw = getMetaValue(metaLines, DESC_KEY);
-      const desc = descRaw === null ? null : stripControlChars(descRaw).replace(/[\t\r\n\u2028\u2029]+/g, ' ').replace(/^ +| +$/g, '');
+      const descClean = descRaw === null ? null : stripControlChars(descRaw).replace(/[\t\r\n\u2028\u2029]+/g, ' ').replace(/^ +| +$/g, '');
+      const desc = descClean === '' ? null : descClean;
       // Fall back to the top-scored lesson only when there is no explicit
       // description; `ordered` is score-desc with an insertion-order tie-break.
       const auto = desc === null && entries.length > 0 ? stripControlChars(ordered(entries)[0].e.text) : null;
@@ -2848,7 +2891,7 @@ export function listNotebooks(dir: string, opts: ListOptions = {}): NotebookList
     .filter((n) => n.lessons > 0 || n.desc !== null);
   matches.sort((a, b) => b.lessons - a.lessons || a.shelf.localeCompare(b.shelf));
   const { limit } = opts;
-  const rows = limit != null ? matches.slice(0, Math.max(0, limit)) : matches;
+  const rows = limit != null && !Number.isNaN(limit) ? matches.slice(0, Math.max(0, limit)) : matches;
   return { dir, total: matches.length, rows, skipped, conflicts };
 }
 
@@ -3007,7 +3050,7 @@ export function search(dir: string, query: string, opts: SearchOptions = {}): Se
   // records which ids the query reached — the limit shapes output, never the log.
   const total = groups.length;
   const surfacedIds = groups.flatMap((g) => g.hits.map((h) => h.id));
-  const bounded = opts.limit != null ? groups.slice(0, Math.max(0, opts.limit)) : groups;
+  const bounded = opts.limit != null && !Number.isNaN(opts.limit) ? groups.slice(0, Math.max(0, opts.limit)) : groups;
   return { terms, groups: bounded, total, surfacedIds, skipped, conflicts };
 }
 

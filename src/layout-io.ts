@@ -329,7 +329,27 @@ function readLockOwner(lock: string): string | null {
   return text === '' ? null : text;
 }
 
+/** Lock directory identity captured before taking `reap` (mirrors `notebook.ts`). */
+type LockIdentity = { dev: bigint; ino: bigint; birthtimeNs?: bigint };
+
+function sameLockIdentity(
+  st: { dev: bigint; ino: bigint; birthtimeNs?: bigint },
+  expected: LockIdentity,
+): boolean {
+  if (st.dev !== expected.dev || st.ino !== expected.ino) return false;
+  if (expected.birthtimeNs !== undefined && expected.birthtimeNs > 0n && st.birthtimeNs !== undefined) {
+    return st.birthtimeNs === expected.birthtimeNs;
+  }
+  return true;
+}
+
 function removeFirstStartLockDir(lock: string): void {
+  if (!isOwnRealDir(lock)) throw new Error('lock path is not an own real directory');
+  for (const name of readdirSync(lock)) {
+    if (name !== FIRST_START_LOCK_OWNER && name !== FIRST_START_LOCK_REAP) {
+      throw new Error(`unexpected entry in lock directory: ${name}`);
+    }
+  }
   const owner = join(lock, FIRST_START_LOCK_OWNER);
   try {
     if (lstatSync(owner).isFile()) unlinkSync(owner);
@@ -349,17 +369,26 @@ function releaseFirstStartLock(lock: string, token: string): void {
   if (!isOwnRealDir(lock)) return;
   const reap = join(lock, FIRST_START_LOCK_REAP);
   let haveMutex = false;
+  let reapBusy = false;
   for (let i = 0; i < 20 && !haveMutex; i++) {
     try {
       mkdirSync(reap, { mode: 0o700 });
       haveMutex = true;
+      reapBusy = false;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === 'ENOENT') return;
-      if (code !== 'EEXIST') break;
+      if (code !== 'EEXIST') {
+        reapBusy = false;
+        break;
+      }
+      reapBusy = true;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
     }
   }
+  // If `reap` stayed EEXIST across every retry, a stealer is still active: do not
+  // delete `reap` or `lock` out from under it (issue #702).
+  if (!haveMutex && reapBusy) return;
   try {
     if (!isOwnRealDir(lock) || readLockOwner(lock) !== token) {
       if (haveMutex && isOwnRealDir(reap)) {
@@ -384,10 +413,12 @@ function stealStaleFirstStartLock(lock: string, staleMs = FIRST_START_LOCK_STALE
   try {
     if (!isOwnRealDir(lock)) return false;
     const observed = readLockOwner(lock);
-    const st = lstatSync(lock);
+    const st = lstatSync(lock, { bigint: true });
     const uid = typeof process.getuid === 'function' ? process.getuid() : null;
-    if (!st.isDirectory() || (uid !== null && st.uid !== uid)) return false;
-    if (Date.now() - st.mtimeMs <= staleMs) return false;
+    if (!st.isDirectory() || (uid !== null && st.uid !== BigInt(uid))) return false;
+    if (Date.now() - Number(st.mtimeMs) <= staleMs) return false;
+    const id: LockIdentity =
+      st.birthtimeNs > 0n ? { dev: st.dev, ino: st.ino, birthtimeNs: st.birthtimeNs } : { dev: st.dev, ino: st.ino };
     const reap = join(lock, FIRST_START_LOCK_REAP);
     try {
       mkdirSync(reap, { mode: 0o700 });
@@ -403,7 +434,8 @@ function stealStaleFirstStartLock(lock: string, staleMs = FIRST_START_LOCK_STALE
       return false;
     }
     try {
-      if (!isOwnRealDir(lock)) {
+      const cur = lstatSync(lock, { bigint: true });
+      if (!cur.isDirectory() || (uid !== null && cur.uid !== BigInt(uid)) || !sameLockIdentity(cur, id)) {
         try { if (isOwnRealDir(reap)) rmdirSync(reap); } catch { /* gone */ }
         return false;
       }
@@ -412,7 +444,13 @@ function stealStaleFirstStartLock(lock: string, staleMs = FIRST_START_LOCK_STALE
         const ost = lstatSync(join(lock, FIRST_START_LOCK_OWNER));
         stale = ost.isFile() && (uid === null || ost.uid === uid) && Date.now() - ost.mtimeMs > staleMs;
       } catch (err) {
-        stale = observed === null && (err as NodeJS.ErrnoException)?.code === 'ENOENT';
+        // Ownerless lock: require a supported birthtime older than `staleMs` so a
+        // fresh gen-2 lock (even with recycled inode/birthtimeNs) is never reaped (#702).
+        stale =
+          observed === null &&
+          (err as NodeJS.ErrnoException)?.code === 'ENOENT' &&
+          cur.birthtimeMs > 0n &&
+          Date.now() - Number(cur.birthtimeMs) > staleMs;
       }
       if (readLockOwner(lock) !== observed || !stale) {
         try { if (isOwnRealDir(reap)) rmdirSync(reap); } catch { /* gone */ }
