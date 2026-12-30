@@ -853,6 +853,7 @@ describe('nb place own / shared through the built CLI (FR-PLACE-003)', { timeout
       kept: [{ shelf: 'dup@acme-app', why: 'a shelf of that name is already there' }],
       lessons: 0,
       removed: false,
+      left: oldDir,
     });
     expect(existsSync(join(oldDir, 'dup@acme-app.md'))).toBe(true);
   });
@@ -1140,5 +1141,37 @@ describe('non-ENOENT FS errors propagate in place-ops catch blocks (issue #638)'
     writeFileSync(badSrc, SHELF);
     fsErrs.lstat.set(badSrc, mkErr('EIO'));
     expect(() => linkAll(shared, own, ['unreadable'], kept)).toThrow(expect.objectContaining({ code: 'EIO' }));
+  });
+});
+
+describe('issue #706 place-ops regressions', () => {
+  test('sharedBlockers flags a directory named .nb-usage.log and placeOwn refuses unremovable empty .old-*', async () => {
+    mkdirSync(join(own, '.nb-usage.log'), { recursive: true, mode: 0o700 });
+    writeFileSync(join(own, 'notes.md'), SHELF);
+    expect(sharedBlockers(shared, own, 'acme-app')).toEqual({ foreign: ['.nb-usage.log'], clashes: [] });
+
+    const r = await placeShared(shared, own, 'acme-app');
+    expect(r.blocked).toEqual({ foreign: ['.nb-usage.log'], clashes: [] });
+    expect(readdirSync(projects)).toEqual(['acme-app']);
+
+    // If an empty .old-* already holds a .nb-usage.log directory, placeOwn refuses instead of ignoring finishOld() === false.
+    rmSync(own, { recursive: true, force: true });
+    const oldDir = join(projects, '.old-acme-app-999999-0123456789abcdef');
+    mkdirSync(join(oldDir, '.nb-usage.log'), { recursive: true, mode: 0o700 });
+    await expect(placeOwn(shared, projects, 'acme-app')).rejects.toThrow(/did not finish/);
+    expect(existsSync(oldDir)).toBe(true);
+  });
+
+  test.skipIf(isWin)('linkAll and placeShared reuse a same-inode different-case destination without creating a duplicate hardlink', async () => {
+    mkdirSync(own, { recursive: true, mode: 0o700 });
+    const src = join(own, 'foo.md');
+    const existing = join(shared, 'FOO@acme-app.md');
+    writeFileSync(src, SHELF);
+    linkSync(src, existing);
+
+    const r = await placeShared(shared, own, 'acme-app');
+    expect(r).toMatchObject({ moved: ['foo'], kept: [], removed: true });
+    expect(shelves(shared)).toEqual(['FOO@acme-app.md']);
+    expect(existsSync(own)).toBe(false);
   });
 });

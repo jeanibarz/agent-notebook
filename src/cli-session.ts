@@ -351,7 +351,7 @@ export function renderPlace(p: Place, layout: LayoutRead): string {
     let oldLeft = 0;
     if (old !== '') {
       try {
-        oldLeft = allShelves(p.shared).filter((x) => x.endsWith(`@${old}`)).length;
+        oldLeft = allShelves(p.shared).filter((x) => x.toLowerCase().endsWith(`@${old}`)).length;
       } catch {
         oldLeft = 0;
       }
@@ -545,7 +545,7 @@ export async function handlePlace(call: SessionCall): Promise<CommandOutcome> {
     meta.outcome = r.created ? 'own-created' : 'own';
     meta.entries = r.moved.slice(0, 20);
     const unversioned = isGitRepo(p.shared) && !isGitRepo(r.dir);
-    const old = st!.oldName === '' ? [] : allShelves(p.shared).filter((x) => x.endsWith(`@${st!.oldName}`));
+    const old = st!.oldName === '' ? [] : allShelves(p.shared).filter((x) => x.toLowerCase().endsWith(`@${st!.oldName}`));
     if (json) {
       process.stdout.write(JSON.stringify({ kind: 'own', dir: r.dir, created: r.created, moved: r.moved, kept: r.kept, lessons: r.lessons, unversioned }) + '\n');
     } else {
@@ -606,7 +606,18 @@ export async function handlePlace(call: SessionCall): Promise<CommandOutcome> {
     meta.outcome = done ? 'shared' : 'shared-partial';
     meta.entries = r.moved.slice(0, 20);
     if (json) {
-      process.stdout.write(JSON.stringify({ kind: 'shared', dir: p.shared, moved: r.moved, renamed: r.renamed, kept: r.kept, lessons: r.lessons, removed: done }) + '\n');
+      process.stdout.write(
+        JSON.stringify({
+          kind: 'shared',
+          dir: p.shared,
+          moved: r.moved,
+          renamed: r.renamed,
+          kept: r.kept,
+          lessons: r.lessons,
+          removed: done,
+          ...(r.left !== undefined ? { left: r.left } : {}),
+        }) + '\n',
+      );
     } else {
       process.stdout.write(renderMove('shared', r, st!.name, false, 0, ''));
       for (const x of r.renamed) process.stdout.write(`  renamed ${x.from} to ${x.to}, so it stays this project's\n`);
@@ -617,8 +628,12 @@ export async function handlePlace(call: SessionCall): Promise<CommandOutcome> {
       const rawWhere = r.left ?? own;
       const where = escapeDiskName(rawWhere);
       // A name already taken in the shared notebook needs the user: say how to free it.
-      const taken = r.kept.filter((k) => k.why === 'a shelf of that name is already there').map((k) => sharedName(k.shelf, st!.name));
-      const free = taken.length === 0 ? '' : ` First free ${taken.map(escapeDiskName).join(', ')} in the shared notebook: move its lessons to another shelf (\`nb move ${escapeDiskName(taken[0])} <other shelf> <id>\`, one lesson at a time) or remove the file.`;
+      const taken = r.kept.flatMap((k) => {
+        if (k.why === 'a shelf of that name is already there') return [escapeDiskName(sharedName(k.shelf, st!.name))];
+        const m = /^a shelf differing only by case \((.+)\) is already there$/.exec(k.why);
+        return m ? [m[1]!] : [];
+      });
+      const free = taken.length === 0 ? '' : ` First free ${taken.join(', ')} in the shared notebook: move its lessons to another shelf (\`nb move ${taken[0]} <other shelf> <id>\`, one lesson at a time) or remove the file.`;
       // Detect entries that rerunning `nb place shared` can never move: valid shelves
       // whose `@<project>` name is invalid/over 128 chars, or non-nb leftovers (such
       // as a reserved `README.md`) left inside the hidden `.old-*` folder (issue #692).
@@ -629,9 +644,16 @@ export async function handlePlace(call: SessionCall): Promise<CommandOutcome> {
       );
       let leftoverEntries: string[] = [];
       if (r.left !== undefined) {
+        const isRegular = (p: string): boolean => {
+          try {
+            return lstatSync(p).isFile();
+          } catch {
+            return false;
+          }
+        };
         try {
           leftoverEntries = readdirSync(rawWhere)
-            .filter((n) => n !== '.nb.lock' && !isNbOwnFile(n) && !r.kept.some((k) => `${k.shelf}.md` === n))
+            .filter((n) => n !== '.nb.lock' && !(isNbOwnFile(n) && isRegular(join(rawWhere, n))) && !r.kept.some((k) => `${k.shelf}.md` === n))
             .sort();
         } catch {
           // vanished or unreadable: fall back to the message below

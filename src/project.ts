@@ -184,11 +184,14 @@ export function resolveProject(env: NodeJS.ProcessEnv, cwd: string, git: Project
     if (top.stderr.includes('safe.directory')) return none('git refused this folder (safe.directory)', true);
     return none('not in a git repository, or git refused this folder');
   }
-  const stripped = top.stdout.replace(/\r?\n$/, '');
+  const hasCrLf = top.stdout.endsWith('\r\n');
+  const stripped = hasCrLf ? top.stdout.slice(0, -2) : top.stdout.endsWith('\n') ? top.stdout.slice(0, -1) : top.stdout;
   const lines = stripped.split('\n');
-  const lastLine = lines.length > 1 ? lines[lines.length - 1]!.trim() : '';
+  const lastLineRaw = lines.length > 1 ? lines[lines.length - 1]! : '';
+  const lastLine = hasCrLf ? lastLineRaw.replace(/\r$/, '') : lastLineRaw;
   const hasBareFlag = lines.length > 1 && (lastLine === 'true' || lastLine === 'false');
-  const out = (hasBareFlag ? lines.slice(0, -1).join('\n') : stripped).trim();
+  const rawOut = hasBareFlag ? lines.slice(0, -1).join('\n') : stripped;
+  const out = hasCrLf ? rawOut.replace(/\r$/, '') : rawOut;
   const bare = hasBareFlag && lastLine === 'true';
   if (out === '') return none('git gave no repository folder', true);
   let folder: string;

@@ -381,6 +381,7 @@ export function linkAll(
   kept: PlaceMove['kept'],
   rename: (shelf: string) => string = (x) => x,
   linked: Map<string, BigIntStats> = new Map(),
+  reused?: Map<string, string>,
 ): Map<string, BigIntStats> {
   // Index existing destination entries case-insensitively so Linux cannot end up
   // with both `Review@p.md` and `review@p.md` (issue #659).
@@ -405,6 +406,7 @@ export function linkAll(
       throw e;
     }
     let caseClash: string | null = null;
+    let sameCaseInode: string | null = null;
     for (const ex of byLower.get(dstLower) ?? []) {
       if (ex === dstName) continue;
       let there: BigIntStats | null = null;
@@ -418,9 +420,17 @@ export function linkAll(
         caseClash = ex;
         break;
       }
+      if (sameCaseInode === null) sameCaseInode = ex;
     }
     if (caseClash !== null) {
       kept.push({ shelf: s, why: `a shelf differing only by case (${escapeDiskName(caseClash.slice(0, -3))}) is already there` });
+      continue;
+    }
+    if (sameCaseInode !== null) {
+      // Destination already holds the same inode under different letter case:
+      // reuse it instead of creating a duplicate case-colliding hardlink (#706).
+      linked.set(s, st);
+      reused?.set(s, sameCaseInode);
       continue;
     }
     try {
@@ -524,12 +534,10 @@ export async function placeOwn(shared: string, projectsDir: string, project: str
   return withPlaceLocks(shared, target, 'own', (l) => {
     sweepStaging(projectsDir, project);
     for (const u of unfinishedMoves(projectsDir, project)) {
-      if (!u.inProgress && u.shelves.length === 0) finishOld(u.dir);
-      else {
-        throw new Error(
-          `an earlier \`nb place shared\` of this project did not finish (${u.dir}); nothing changed. Run \`nb place shared\` to finish it first.`,
-        );
-      }
+      if (!u.inProgress && u.shelves.length === 0 && finishOld(u.dir)) continue;
+      throw new Error(
+        `an earlier \`nb place shared\` of this project did not finish (${u.dir}); nothing changed. Run \`nb place shared\` to finish it first.`,
+      );
     }
     hooks.onLocked?.();
     const kept: PlaceMove['kept'] = [];
@@ -549,9 +557,10 @@ export async function placeOwn(shared: string, projectsDir: string, project: str
     const into = created ? join(projectsDir, `.new-${project}-${process.pid}`) : target;
     if (created) mkdirSync(into, { mode: 0o700 });
     let linked: Map<string, BigIntStats>;
+    const reused = new Map<string, string>();
     try {
       hooks.beforeLink?.();
-      linked = linkAll(shared, into, shelves, kept);
+      linked = linkAll(shared, into, shelves, kept, (x) => x, new Map(), reused);
       if (created) {
         if (present(target)) throw new Error(`projects/${project} appeared while nb place own ran; nothing changed. Run it again.`);
         renameSync(into, target);
@@ -560,7 +569,8 @@ export async function placeOwn(shared: string, projectsDir: string, project: str
       if (created) removeFlat(into);
       throw e;
     }
-    const moved = unlinkUnlessTakenOver(l, shared, linked, kept, (x) => join(target, `${x}.md`));
+    const dest = (x: string): string => join(target, reused.get(x) ?? `${x}.md`);
+    const moved = unlinkUnlessTakenOver(l, shared, linked, kept, dest);
     return { dir: target, created, moved, kept, lessons: moved.reduce((n, s) => n + (lessons.get(s) ?? 0), 0) };
   }, hooks.whenLocked, opts.waitMs);
 }
@@ -620,7 +630,7 @@ export function sharedBlockers(
   const names = readDirOrEmpty(own);
   for (const n of names) {
     if (n === '.nb.lock') continue; // held by a running call, or stale: `withLock` handles it
-    if (isNbOwnFile(n)) continue;
+    if (isNbOwnFile(n) && isFile(join(own, n))) continue;
     if (n.endsWith('.md') && !n.startsWith('.') && n.toLowerCase() !== 'readme.md' && isFile(join(own, n))) continue;
     foreign.push(n);
   }
@@ -697,15 +707,17 @@ function moveOut(
   }
   const lessons = new Map(shelves.map((s) => [s, lessonsIn(from, s)]));
   const linked = new Map<string, BigIntStats>();
-  const dest = (x: string): string => join(shared, `${sharedName(x, project)}.md`);
+  const reused = new Map<string, string>();
+  const dest = (x: string): string => join(shared, reused.get(x) ?? `${sharedName(x, project)}.md`);
   try {
     hooks.beforeLink?.();
-    linkAll(from, shared, shelves, kept, (x) => sharedName(x, project), linked);
+    linkAll(from, shared, shelves, kept, (x) => sharedName(x, project), linked, reused);
   } catch (e) {
     // A link failed for a reason a re-run would meet again (a name too long, a file
     // system without hard links, another device): take back the links made so far,
     // so every shelf is again only in `from`, and let the caller restore the folder.
     for (const [s, st] of linked) {
+      if (reused.has(s)) continue; // pre-existing hardlink: leave it intact
       try {
         const there = lstatSync(dest(s), { bigint: true });
         if (there.ino === st.ino && there.dev === st.dev) unlinkSync(dest(s));

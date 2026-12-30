@@ -776,3 +776,66 @@ describe('symlinked or foreign .agent-notebook parent rejected by scanProjects (
     expect(canWriteSharedUsage(foreignParent, 999_999)).toBe(true);
   });
 });
+
+describe('issue #706 CLI regressions (case-clash hint, non-file isNbOwnFile leftover, case-insensitive @oldName)', () => {
+  const childEnv = (extra: Record<string, string> = {}): NodeJS.ProcessEnv => {
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    for (const k of Object.keys(env)) if (k.startsWith('NB_') || k.startsWith('GIT_')) delete env[k];
+    return { ...env, HOME: home, USERPROFILE: home, GIT_CONFIG_NOSYSTEM: '1', GIT_CEILING_DIRECTORIES: tmp, ...extra };
+  };
+
+  test.skipIf(isWin)('nb place shared resuming .old-* emits First free hint on case clash and reports non-file .nb-usage.log dir + left in --json', () => {
+    mkdirSync(shared, { recursive: true });
+    const oldDir = join(projects, '.old-p-999999-0123456789abcdef');
+    mkdirSync(join(oldDir, '.nb-usage.log'), { recursive: true, mode: 0o700 });
+    writeFileSync(join(oldDir, 'notes.md'), '+1\thello\n');
+    writeFileSync(join(shared, 'Notes@p.md'), '+1\texisting\n');
+
+    const human = spawnSync(process.execPath, [CLI, 'place', 'shared'], {
+      cwd: tmp,
+      env: childEnv({ NB_PROJECT_SLUG: 'p' }),
+      encoding: 'utf-8',
+      timeout: 20_000,
+    });
+    expect(human.status).toBe(1);
+    expect(human.stderr).toContain('First free Notes@p in the shared notebook');
+    expect(human.stderr).toContain('nb move Notes@p <other shelf> <id>');
+    expect(human.stderr).toContain('.nb-usage.log');
+
+    const asJson = spawnSync(process.execPath, [CLI, 'place', 'shared', '--json'], {
+      cwd: tmp,
+      env: childEnv({ NB_PROJECT_SLUG: 'p' }),
+      encoding: 'utf-8',
+      timeout: 20_000,
+    });
+    expect(asJson.status).toBe(1);
+    expect(JSON.parse(asJson.stdout)).toMatchObject({ kind: 'shared', removed: false, left: oldDir });
+  });
+
+  test('renderPlace and nb place own match @<oldName> case-insensitively', () => {
+    const oldRepo = join(tmp, 'OldFolder');
+    mkdirSync(oldRepo, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: oldRepo, env: childEnv() });
+    execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/acme/app.git'], { cwd: oldRepo, env: childEnv() });
+    mkdirSync(shared, { recursive: true });
+    writeFileSync(join(shared, 'notes@OldFolder.md'), '+1\tlegacy\n');
+
+    const ownRes = spawnSync(process.execPath, [CLI, 'place', 'own'], {
+      cwd: oldRepo,
+      env: childEnv(),
+      encoding: 'utf-8',
+      timeout: 20_000,
+    });
+    expect(ownRes.status).toBe(0);
+    expect(ownRes.stdout).toContain('1 shelf ending in @oldfolder');
+
+    const placeRes = spawnSync(process.execPath, [CLI, 'place'], {
+      cwd: oldRepo,
+      env: childEnv(),
+      encoding: 'utf-8',
+      timeout: 20_000,
+    });
+    expect(placeRes.status).toBe(0);
+    expect(placeRes.stdout).toContain('1 shelf ending in @oldfolder');
+  });
+});
