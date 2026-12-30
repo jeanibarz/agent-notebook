@@ -6925,6 +6925,35 @@ describe('shelf terminology (role kept as a deprecated alias)', () => {
     expect(() => assertSafeShelf('../escape')).toThrow(/invalid shelf name/);
   });
 
+  test('assertSafeShelf escapes C0, C1, bidi, zero-width, soft-hyphen, and Unicode Tag controls (issue #700)', () => {
+    const cases: [string, string][] = [
+      ['bad\x1bshelf', '\\u001b'],
+      ['bad\u009bshelf', '\\u009b'],
+      ['bad\u202eshelf', '\\u202e'],
+      ['bad\u2066shelf', '\\u2066'],
+      ['bad\u200bshelf', '\\u200b'],
+      ['bad\u2060shelf', '\\u2060'],
+      ['bad\ufeffshelf', '\\ufeff'],
+      ['bad\u00adshelf', '\\u00ad'],
+      ['bad\u{e0041}shelf', '\\u{e0041}'],
+      ['a'.repeat(129) + '\u202e', '\\u202e'],
+    ];
+    for (const [input, expectedEscape] of cases) {
+      let msg = '';
+      try {
+        assertSafeShelf(input);
+      } catch (err) {
+        msg = (err as Error).message;
+      }
+      expect(msg).toContain('invalid shelf name: "');
+      expect(msg).toContain(expectedEscape);
+      expect(msg).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u00ad\u200b\u202a-\u202e\u2060\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/u);
+    }
+    // Quotes and backslashes remain properly escaped; ordinary bad names stay unchanged.
+    expect(() => assertSafeShelf('../escape')).toThrow('invalid shelf name: "../escape" (allowed: letters, digits, . _ @ -)');
+    expect(() => assertSafeShelf('a"b\\c\u202e')).toThrow('invalid shelf name: "a\\"b\\\\c\\u202e" (allowed: letters, digits, . _ @ -)');
+  });
+
   test('every JSON-facing object carries `shelf` equal to `role`', async () => {
     await addEntry(dir, 'patcher', 'run lint');
     await setDescription(dir, 'patcher', 'when patching');

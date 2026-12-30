@@ -387,19 +387,19 @@ export function assertSafeShelf(shelf: string): void {
   if (shelf.length > MAX_SHELF_LEN) {
     throw new NbError(
       'bad_args',
-      `invalid shelf name: ${JSON.stringify(shelf)} (too long: ${shelf.length} chars, max ${MAX_SHELF_LEN})`,
+      `invalid shelf name: ${escapeDiskName(JSON.stringify(shelf))} (too long: ${shelf.length} chars, max ${MAX_SHELF_LEN})`,
     );
   }
   if (!SAFE_SHELF.test(shelf) || shelf.includes('..')) {
-    throw new NbError('bad_args', `invalid shelf name: ${JSON.stringify(shelf)} (allowed: letters, digits, . _ @ -)`);
+    throw new NbError('bad_args', `invalid shelf name: ${escapeDiskName(JSON.stringify(shelf))} (allowed: letters, digits, . _ @ -)`);
   }
   if (RESERVED_SHELVES.has(shelf.toLowerCase())) {
-    throw new NbError('bad_args', `invalid shelf name: ${JSON.stringify(shelf)} (reserved: a README.md is not a notebook)`);
+    throw new NbError('bad_args', `invalid shelf name: ${escapeDiskName(JSON.stringify(shelf))} (reserved: a README.md is not a notebook)`);
   }
   if (WINDOWS_RESERVED_DEVICE.test(shelf.split('.')[0]!)) {
     throw new NbError(
       'bad_args',
-      `invalid shelf name: ${JSON.stringify(shelf)} (reserved: a Windows device name — ${shelf.split('.')[0]!.toUpperCase()} resolves to a device, not a file)`,
+      `invalid shelf name: ${escapeDiskName(JSON.stringify(shelf))} (reserved: a Windows device name — ${shelf.split('.')[0]!.toUpperCase()} resolves to a device, not a file)`,
     );
   }
 }
