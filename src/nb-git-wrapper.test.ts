@@ -722,4 +722,46 @@ describe('nb-git-wrapper commit safety guards', () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  test('autoCommit runs git reset -q when the first shelf git add fails after partial staging (#720)', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'nb-git-wrap-720-'));
+    try {
+      const binDir = join(tmp, 'bin');
+      const marker = join(tmp, 'first-add-failed');
+      mkdirSync(binDir);
+      const realGit = execFileSync('which', ['git'], { encoding: 'utf-8' }).trim();
+      writeFileSync(
+        join(binDir, 'git'),
+        `#!/bin/sh
+if [ "$3" = "add" ] && [ "$4" = "-A" ] && [ "$5" = "--" ] && [ "$6" = "alpha.md" ]; then
+  if [ ! -e "${marker}" ]; then
+    : > "${marker}"
+    "${realGit}" -C "$2" add -A -- alpha.md >/dev/null 2>&1 || true
+    exit 128
+  fi
+fi
+exec "${realGit}" "$@"
+`,
+        { mode: 0o755 },
+      );
+      const before = commitCount(nbDir);
+      const rFail = runWrapper(['add', 'alpha', 'alpha lesson'], { PATH: `${binDir}:${process.env.PATH ?? ''}` });
+      expect(rFail.status).toBe(0);
+      expect(existsSync(marker)).toBe(true);
+      expect(commitCount(nbDir)).toBe(before);
+      expect(execFileSync('git', ['-C', nbDir, 'diff', '--cached', '--name-only'], { encoding: 'utf-8' }).trim()).toBe('');
+
+      // Next command commits only beta.md, not alpha.md left behind from the failed add.
+      const rBeta = runWrapper(['add', 'beta', 'beta lesson']);
+      expect(rBeta.status).toBe(0);
+      expect(commitCount(nbDir)).toBe(before + 1);
+      const files = execFileSync('git', ['-C', nbDir, 'show', '--name-only', '--format=', 'HEAD'], { encoding: 'utf-8' })
+        .trim()
+        .split('\n');
+      expect(files).toContain('beta.md');
+      expect(files).not.toContain('alpha.md');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

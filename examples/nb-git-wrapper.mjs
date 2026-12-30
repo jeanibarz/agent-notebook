@@ -669,7 +669,14 @@ async function autoCommit(dir, argv, sessionTrailer = '', paths = null) {
       // stray files staged (issue #660).
       const rawShelves = paths ?? changedShelfPaths(cmd, args);
       const shelves = filterStageablePaths(dir, rawShelves, env);
-      if (shelves.length) run(['add', '-A', '--', ...shelves]);
+      if (shelves.length) {
+        try {
+          run(['add', '-A', '--', ...shelves]);
+        } catch (e) {
+          try { run(['reset', '-q']); } catch { /* fail-open */ }
+          throw e;
+        }
+      }
       // ...then stage every NON-shelf change (the seeded .gitignore, and whatever
       // a bare `git add -A` would sweep), excluding the transient lock dir/owner
       // file and any stale-lock rename-aside debris so they are never committed.
