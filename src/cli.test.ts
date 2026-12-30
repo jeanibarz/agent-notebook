@@ -1800,11 +1800,11 @@ describe('runNbCli', () => {
     await run(['add', 'patcher', 'lesson to leave untouched']);
     const id = entryId('lesson to leave untouched');
 
-    for (const delta of ['+1', '-1', '--']) {
+    for (const [delta, canon] of [['+1', '+1'], ['-1', '-1'], ['--', '-1']] as const) {
       const r = await run(['vote', id, delta]);
       expect(r.code).toBe(1);
       expect(r.err).toBe(
-        `nb vote: missing <+1|-1> argument ("${id}" looks like an entry id; <shelf> must come first) — usage: nb vote <shelf> <id[,id...]|query> +1|-1\n  found on: \`nb vote patcher ${id} ${delta}\`\n`,
+        `nb vote: missing <+1|-1> argument ("${id}" looks like an entry id; <shelf> must come first) — usage: nb vote <shelf> <id[,id...]|query> +1|-1\n  found on: \`nb vote patcher ${id} ${canon}\`\n`,
       );
       expect(parseUsage(dir).at(-1)!.errorClass).toBe('bad_args');
       expect(parseUsage(dir).at(-1)!.role).toBe('-');
@@ -6725,8 +6725,13 @@ describe('PR 2: honest duplicate spotting, smart mistake recovery, and automatic
     expect(post.code).toBe(0);
     // Negative delta `-1` is preserved.
     expect((await run(['vote', 's', 'should not print', '-1'])).code).toBe(0);
-    // `-h` and `-v` are accepted.
+    // `-v` is preserved by assertKnownFlags (unlike stray `-n`); `show` then passes `-v` to `assertSafeShelf`,
+    // while `-h` is intercepted earlier by `helpRequest`.
+    const vOk = await run(['show', 's', '-v']);
+    expect(vOk.err).not.toContain('unknown short option');
+    expect(vOk.code).toBe(1);
     expect((await run(['show', 's', '-h'])).code).toBe(0);
+    expect((await run(['add', 's', '-v'])).code).toBe(0);
   });
 
   test('rm receipt includes id, score, POSIX single-quoted text, and score>=3 warning', async () => {
@@ -6803,5 +6808,41 @@ describe('PR 2: honest duplicate spotting, smart mistake recovery, and automatic
       const r = await run(['add', 'base@repo', `distinct item ${String.fromCharCode(64 + i)} ${i * 100}`]);
       expect(r.err).not.toContain('note: shelf "base@repo" has no description');
     }
+
+    // An unreadable bare base shelf (directory named badbase.md) never fails an already-committed add.
+    const badBaseDir = join(dir, 'badbase.md');
+    const { mkdirSync } = await import('node:fs');
+    mkdirSync(badBaseDir);
+    for (let i = 1; i <= 5; i++) {
+      const r = await run(['add', 'badbase@repo', `safe entry ${String.fromCharCode(70 + i)} ${i * 200}`]);
+      expect(r.code).toBe(0);
+    }
+    expect((await run(['show', 'badbase@repo'])).out).toContain('safe entry');
+  });
+
+  test('handleMerge cross-shelf locator distinguishes single-ID vs both-ID shelves and escapes caller args', async () => {
+    await run(['add', 'src', 'only source lesson']);
+    await run(['add', 'alpha', 'first remote lesson']);
+    await run(['add', 'beta', 'second remote lesson']);
+    await run(['add', 'both', 'shared first entry']);
+    const idA = entryId('first remote lesson');
+    const idB = entryId('second remote lesson');
+
+    // A on alpha, B on beta: label which ID matched each shelf; never suggest merging on a shelf missing the other ID.
+    const splitMiss = await run(['merge', 'src', idA, idB, 'merged\x1b[31mtext']);
+    expect(splitMiss.code).toBe(1);
+    expect(splitMiss.err).toContain(`found ${idA} on: "alpha"`);
+    expect(splitMiss.err).toContain(`found ${idB} on: "beta"`);
+    expect(splitMiss.err).not.toContain('nb merge alpha');
+    expect(splitMiss.err).not.toContain('nb merge beta');
+
+    // Both A and B on same shelf `both`: single escaped `nb merge both ...` suggestion, no duplicate lines or raw ESC.
+    await run(['add', 'both', 'first remote lesson']);
+    await run(['add', 'both', 'second remote lesson']);
+    const bothMiss = await run(['merge', 'src', idA, idB, 'merged\x1b[31mtext']);
+    expect(bothMiss.code).toBe(1);
+    expect(bothMiss.err).toContain(`found on: \`nb merge both ${idA} ${idB} "merged\\u001b[31mtext"\``);
+    expect(bothMiss.err).not.toContain('\x1b');
+    expect(bothMiss.err.match(/nb merge both/g)).toHaveLength(1);
   });
 });

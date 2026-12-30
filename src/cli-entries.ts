@@ -184,15 +184,19 @@ function requireExistingShelf(dir: string, shelf: string, cmd = 'vote', setShelf
 }
 
 function hasEffectiveDesc(dir: string, shelf: string): boolean {
-  const raw = getDescription(dir, shelf);
-  if (raw !== null && stripLineControls(raw).trim() !== '') return true;
-  const at = shelf.lastIndexOf('@');
-  if (at > 0 && at < shelf.length - 1) {
-    const base = shelf.slice(0, at);
-    if (notebookExists(dir, base)) {
-      const baseRaw = getDescription(dir, base);
-      if (baseRaw !== null && stripLineControls(baseRaw).trim() !== '') return true;
+  try {
+    const raw = getDescription(dir, shelf);
+    if (raw !== null && stripLineControls(raw).trim() !== '') return true;
+    const at = shelf.lastIndexOf('@');
+    if (at > 0 && at < shelf.length - 1) {
+      const base = shelf.slice(0, at);
+      if (notebookExists(dir, base)) {
+        const baseRaw = getDescription(dir, base);
+        if (baseRaw !== null && stripLineControls(baseRaw).trim() !== '') return true;
+      }
     }
+  } catch {
+    // Post-write advisory check only: an unreadable/hostile base shelf must never fail an already-committed add.
   }
   return false;
 }
@@ -511,10 +515,11 @@ export async function handleVote(call: EntryCall): Promise<CommandOutcome> {
     // any shelf inside `dir` that actually holds that 6-hex id.
     if (args.length === 3 && !notebookExists(dir, shelf) && SIX_HEX_RE.test(shelf) && tryParseDelta(selector) !== null) {
       setShelf('-');
+      const canonSign = tryParseDelta(selector)! > 0 ? '+1' : '-1';
       const matches = findIdShelves(dir, shelf);
       throw new NbError(
         'bad_args',
-        `missing <+1|-1> argument ("${escapeDiskName(shelf)}" looks like an entry id; <shelf> must come first) — ${VOTE_USAGE}${idLocatorSuffix(matches, (m) => `nb vote ${m} ${shelf} ${selector}`)}`,
+        `missing <+1|-1> argument ("${escapeDiskName(shelf)}" looks like an entry id; <shelf> must come first) — ${VOTE_USAGE}${idLocatorSuffix(matches, (m) => `nb vote ${m} ${escapeDiskName(shelf)} ${canonSign}`)}`,
       );
     }
     if (!notebookExists(dir, shelf)) {
@@ -527,7 +532,8 @@ export async function handleVote(call: EntryCall): Promise<CommandOutcome> {
     throw new NbError('bad_args', `missing <+1|-1> argument — ${VOTE_USAGE}`);
   }
   const delta = parseDelta(rawDelta);
-  rejectIdInShelfSlot(call, shelf, VOTE_USAGE, (m, id) => `nb vote ${m} ${id} ${rawDelta}`);
+  const canonDelta = delta > 0 ? '+1' : '-1';
+  rejectIdInShelfSlot(call, shelf, VOTE_USAGE, (m, id) => `nb vote ${m} ${escapeDiskName(id)} ${canonDelta}`);
   requireExistingShelf(dir, shelf, 'vote', setShelf);
   // Batch form: a comma-separated list of ≥2 BARE HEX ids votes them all
   // with one delta, one lock, one write — the end-of-session retro
@@ -619,7 +625,7 @@ export async function handleMerge(call: EntryCall): Promise<CommandOutcome> {
   const shelf = need(args[1], 'shelf');
   setShelf(shelf);
   rejectIdInShelfSlot(call, shelf, 'usage: nb merge <shelf> <idA> <idB> "<merged>"', (m, id) =>
-    `nb merge ${m} ${id} ${args[2] ?? '<idB>'} "${args[3] ?? '<merged>'}"`,
+    `nb merge ${m} ${escapeDiskName(id)} ${escapeDiskName(args[2] ?? '<idB>')} "${escapeDiskName(args[3] ?? '<merged>')}"`,
   );
   const a = need(args[2], 'idA');
   const b = need(args[3], 'idB');
@@ -630,14 +636,32 @@ export async function handleMerge(call: EntryCall): Promise<CommandOutcome> {
     r = await merge(dir, shelf, a, b, merged);
   } catch (err) {
     if (err instanceof NbError && err.errorClass === 'no_match') {
-      const extra: string[] = [];
-      for (const sel of [a, b]) {
-        if (SIX_HEX_RE.test(sel.trim())) {
-          const matches = findIdShelves(dir, sel.trim(), shelf);
-          if (matches.length > 0) extra.push(idLocatorSuffix(matches, (m) => `nb merge ${m} ${a} ${b} "${merged}"`));
-        }
+      const aTrim = a.trim();
+      const bTrim = b.trim();
+      const matchesA = SIX_HEX_RE.test(aTrim) ? findIdShelves(dir, aTrim, shelf) : [];
+      const matchesB =
+        SIX_HEX_RE.test(bTrim) && bTrim.toLowerCase() !== aTrim.toLowerCase()
+          ? findIdShelves(dir, bTrim, shelf)
+          : [];
+      const setB = new Set(matchesB);
+      const both = matchesA.filter((m) => setB.has(m));
+      const bothSet = new Set(both);
+      const onlyA = matchesA.filter((m) => !bothSet.has(m));
+      const onlyB = matchesB.filter((m) => !bothSet.has(m));
+      const safeA = escapeDiskName(aTrim);
+      const safeB = escapeDiskName(bTrim);
+      const safeMerged = escapeDiskName(merged);
+      const lines: string[] = [];
+      if (both.length > 0) {
+        lines.push(idLocatorSuffix(both, (m) => `nb merge ${m} ${safeA} ${safeB} "${safeMerged}"`));
       }
-      if (extra.length > 0) throw new NbError('no_match', `${err.message}${extra.join('')}`);
+      if (onlyA.length > 0) {
+        lines.push(`\n  found ${safeA} on: ${onlyA.map((m) => `"${escapeDiskName(m)}"`).join(', ')}`);
+      }
+      if (onlyB.length > 0) {
+        lines.push(`\n  found ${safeB} on: ${onlyB.map((m) => `"${escapeDiskName(m)}"`).join(', ')}`);
+      }
+      if (lines.length > 0) throw new NbError('no_match', `${err.message}${lines.join('')}`);
     }
     throw err;
   }
@@ -666,7 +690,7 @@ export async function handleSplit(call: EntryCall): Promise<CommandOutcome> {
   const shelf = need(args[1], 'shelf');
   setShelf(shelf);
   rejectIdInShelfSlot(call, shelf, 'usage: nb split <shelf> <id|query> "<a>" "<b>"', (m, id) =>
-    `nb split ${m} ${id} "${args[2] ?? '<a>'}" "${args[3] ?? '<b>'}"`,
+    `nb split ${m} ${escapeDiskName(id)} "${escapeDiskName(args[2] ?? '<a>')}" "${escapeDiskName(args[3] ?? '<b>')}"`,
   );
   const selector = need(args[2], 'id|query');
   const lessonA = need(args[3], 'lessonA');
@@ -680,7 +704,10 @@ export async function handleSplit(call: EntryCall): Promise<CommandOutcome> {
       const id = selector.trim();
       const matches = findIdShelves(dir, id, shelf);
       if (matches.length > 0) {
-        throw new NbError('no_match', `${err.message}${idLocatorSuffix(matches, (m) => `nb split ${m} ${id} "${lessonA}" "${lessonB}"`)}`);
+        throw new NbError(
+          'no_match',
+          `${err.message}${idLocatorSuffix(matches, (m) => `nb split ${m} ${escapeDiskName(id)} "${escapeDiskName(lessonA)}" "${escapeDiskName(lessonB)}"`)}`,
+        );
       }
     }
     throw err;
@@ -735,7 +762,7 @@ export async function handleMove(call: EntryCall): Promise<CommandOutcome> {
   const from = need(args[1], 'from-shelf');
   setShelf(from);
   rejectIdInShelfSlot(call, from, 'usage: nb move <from-shelf> <to-shelf> <id|query>', (m, id) =>
-    `nb move ${m} ${args[2] ?? '<to-shelf>'} ${id}`,
+    `nb move ${m} ${escapeDiskName(args[2] ?? '<to-shelf>')} ${escapeDiskName(id)}`,
   );
   const to = need(args[2], 'to-shelf');
   const selector = need(args[3], 'id|query');
@@ -754,7 +781,10 @@ export async function handleMove(call: EntryCall): Promise<CommandOutcome> {
       const id = selector.trim();
       const matches = findIdShelves(dir, id, from);
       if (matches.length > 0) {
-        throw new NbError('no_match', `${err.message}${idLocatorSuffix(matches, (m) => `nb move ${m} ${to} ${id}`)}`);
+        throw new NbError(
+          'no_match',
+          `${err.message}${idLocatorSuffix(matches, (m) => `nb move ${m} ${escapeDiskName(to)} ${escapeDiskName(id)}`)}`,
+        );
       }
     }
     throw err;

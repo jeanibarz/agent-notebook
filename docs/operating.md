@@ -124,7 +124,7 @@ The anomaly detection in `nb stats` (loop / went-silent / high-error-rate flags)
 - `NB_ERR_RATE` — fraction of a command's calls that failed, at or above which it is flagged (default `0.3` = 30%, range `0`–`1`).
 - `NB_COVERAGE_HI` — coverage at/above which the surfacing readout reads novel-adds as HIGH (default `0.5`, range `0`–`1`).
 - `NB_RECALL_MISS_HI` — recall-miss at/above which the surfacing readout reads dedup-blocks as HIGH (default `0.2`, range `0`–`1`).
-- `NB_NEAR_DUP` — trigram-Jaccard similarity at/above which an accepted `nb add` also prints a non-blocking merge suggestion (default `0.5`, range `0`–`1`; `0` disables the advisory).
+- `NB_NEAR_DUP` — lexical similarity at/above which an accepted `nb add` also prints a non-blocking merge suggestion (default `0.42`, range `0`–`1`; `0` disables the advisory). Leading boilerplate prefixes (`[tag]`, `TRAP:`, `GOTCHA:`, `WORKS:`, `NOTE:`, `WARN:`, `BUG:`, case-insensitive) are stripped for similarity scoring only; shelves with fewer than 10 entries use trigram-Jaccard similarity, and shelves with 10 or more entries use shelf-local IDF-weighted token Jaccard (`log((N + 1) / (df + 1))`).
 
 ## Other environment variables
 
