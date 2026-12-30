@@ -525,7 +525,7 @@ equality signal only, never a near-duplicate or ranking score ([DP-8](#dp-8)).
 <a id="fr-safe-001"></a>
 **FR-SAFE-001 (Must).** A shelf name SHALL match `^[A-Za-z0-9](?:[A-Za-z0-9._@-]*[A-Za-z0-9])?$`,
 SHALL NOT contain `..`, SHALL NOT be a reserved name (`README`, case-insensitive),
-and SHALL be at most 128 characters long. `assertSafeShelf` SHALL throw otherwise.
+and SHALL be at most 128 characters long. `assertSafeShelf` SHALL throw otherwise (escaping the quoted name with `escapeDiskName(JSON.stringify(shelf))` so C1, bidi, and Unicode Tag controls never leak raw; issue #700).
 **Rationale:** The shelf is a path segment; the pattern and `..` check prevent
 traversal outside `NB_DIR`, and the 128-character bound keeps `<shelf>.md` under
 typical filename limits so an over-long name throws a friendly `invalid shelf name`
@@ -623,7 +623,10 @@ unmarked.
 <a id="fr-list-004"></a>
 **FR-LIST-004 (Should).** `listNotebooks` SHALL HIDE a notebook that has zero lessons
 AND no description (phantom debris — e.g. `nb describe <shelf> ""` that left an empty
-file, or an `rm` of the last lesson). A described-but-empty notebook (zero lessons,
+file, or an `rm` of the last lesson). A whitespace- or invisible-only `# desc:` value
+SHALL normalize to `null` across `showJson`, `search`, `listNotebooks`, `handleDescribe`,
+and `handleShow` (keeping raw VT/FF in `listNotebooks` so `nb brief` escapes them per
+[FR-BRIEF-003](#fr-brief-003); issues #708, #716). A described-but-empty notebook (zero lessons,
 a `# desc:` set) SHALL be kept — it is a deliberate trigger an agent set up.
 **Rationale:** The index exists to point at notebooks worth opening; an empty,
 undescribed file has nothing to discover and would only be noise. Stays within the
@@ -717,7 +720,7 @@ shelves; `--json` emits a lone object for one shelf, an array for several),
 `retro --session <id> [--work-dir <dir>] [--hook <label>] [--json]` ([FR-RETRO-001](#fr-retro-001)),
 `status [--json]` ([FR-STATUS-001](#fr-status-001)),
 `list [prefix] [--limit <N>] [--json]` (aliases `ls`, `shelves`, and the deprecated `roles`),
-`completion <bash|zsh>` ([FR-CLI-010](#fr-cli-010)), `--help`, `--version`. Every command
+`completion <bash|zsh>` ([FR-CLI-010](#fr-cli-010)), `--help`, `--version`. (`stats`, `doctor`, `config`, `enabled`, `project`, and `completion` reject surplus positional arguments, `handleStats` concatenates pre- and post-`--` operands so `""` cannot mask a shelf, unknown commands skip `.nb.json` reads, `nb describe -` names `description` in multi-line and TTY stdin errors, and `scopedHelp` anchors note matching to command references; issue #710.) Every command
 dispatched by `src/cli.ts` SHALL be named in this paragraph (guarded by `cli.test.ts` →
 `describe('HELP ↔ dispatch drift guard (issue #131)')`, issue #340).
 The `-` lesson operand of `add` reads from stdin per
@@ -1029,7 +1032,7 @@ When `mkdir(.nb.lock)` succeeds and writing `.nb.lock/owner` fails with `ELOOP` 
 `EISDIR` (a symlink or directory at `owner`), `ownLock` SHALL fail fast without
 returning a handle and intentionally retain `.nb.lock` untouched so it never removes a
 foreign directory or planted entry (issues #674, #698); `releaseOwned` and
-`removeLockDir` likewise guard against symlinked `.nb.lock` (issue #675).
+`removeLockDir` likewise guard against symlinked `.nb.lock` (issue #675). `releaseOwned(lock, null)` SHALL acquire the `reap` mutex (respecting `reapBusy`), verify the lock's captured `LockIdentity` (`dev`, `ino`, and `birthtimeNs` when supported), and refuse to remove any lock with a live token or non-empty/non-regular/unstatable `owner` file (issues #701, #716). `.first-start.lock` mirrors these guards in `layout-io.ts`, falling back to its mtime-checked `id` when `birthtimeMs === 0n` so filesystems without birthtime support cannot wedge forever (issues #702, #716).
 Every mutation SHALL hold one lock, except `nb place own` and `nb place shared`
 ([FR-PLACE-003](#fr-place-003)), which SHALL hold two and always take the shared notebook's
 first, then the project folder's; they SHALL wait for the second at most half the stale
@@ -1229,7 +1232,7 @@ a concurrent call (issue #576).
 - **Bounded reads.** Every read of the log SHALL take at most `usageByteBudget()` bytes (`usageRing` × 1 KiB,
   between 1 and 64 MiB), from the end, dropping a first partial line; the writer counts rows without building
   the file as a string. `parseUsage` therefore never throws for a FIFO or a folder (it gives no rows) and no
-  longer follows a linked log.
+  longer follows a linked log. `stats()` uses `parseUsageWithMeta` so byte-budget or skipped-`.1` truncation below `usageRing` rows still marks `coversWindow: false` (issue #707).
 - **Two generations.** Appends SHALL take no lock. When the live file would reach `usageRing` rows or
   `usageByteBudget()` bytes, the call SHALL take `.nb.lock` try-once (no wait), count the live file again, check
   it still holds the lock, and rename the live file to `.nb-usage.log.1` (dropping the older generation), then
@@ -1597,7 +1600,7 @@ open the shelf, and nothing else asks for a description when the shelf is create
 
 <a id="fr-desc-001"></a>
 **FR-DESC-001 (Should).** A notebook file MAY begin with a **metadata** block: a
-leading run of `# key: value` comment lines matching `^#\s*([a-z][a-z0-9_-]*):\s?(.*)$`.
+leading run of `# key: value` comment lines matching `^#[ \t]*([a-z][a-z0-9_-]*):[ \t]?(.*)$` (horizontal whitespace only; issue #708).
 `readEntries` SHALL skip the leading metadata block (such a line SHALL NOT become a
 score-0 lesson), and every mutation (`add`/`vote`/`merge`/`split`/`rm`) SHALL
 round-trip the block unchanged. Only the *leading* run is metadata — a `# key:`
@@ -1605,7 +1608,7 @@ line that follows an entry stays a tolerated bare lesson ([FR-MODEL-003](#fr-mod
 The leading-block parse SHALL tolerate CRLF (`\r\n`) line endings — a notebook
 normalized by git on Windows (`core.autocrlf=true`), or any CRLF hand-edit — so a
 `# desc: …\r` line is still recognized as metadata and never decays into a score-0
-lesson; the trailing `\r` is stripped so the preserved block carries no `\r`.
+lesson; trailing `\r` runs are stripped linearly (`stripTrailingCr`, issue #703) so the preserved block carries no `\r`.
 **Rationale:** An entry always starts with `±score\t` (or is a bare tab-less lesson),
 so a `#`-leading `key:` line is unambiguous and backward-compatible — existing
 notebooks have no `#` lines. Unknown keys SHALL be preserved verbatim and ignored
@@ -1925,10 +1928,11 @@ a cut index then shows more than today, never less.
 
 <a id="fr-brief-003"></a>
 **FR-BRIEF-003 (Should).** Every value `nb brief` places into its text (shelf names,
-descriptions, the top-lesson stand-in, the notebooks path, `NB_PROJECT_SLUG`,
+descriptions, the top-lesson stand-in, the notebooks path, `placeLine`, `NB_PROJECT_SLUG`,
 `NB_GLOBAL_SHELF`) SHALL first have control characters, line and paragraph separators,
-bidi controls and zero-width characters replaced, so that no value can start a line of its
-own ([DP-5](#dp-5)). `NB_PROJECT_SLUG` SHALL be cut to 128 characters. When
+bidi controls and zero-width characters escaped (`escapeDiskName`), truncating descriptions
+by code points before escaping in both flat and layered indexes, so that no value can start a line of its
+own or split an escape sequence ([DP-5](#dp-5); issue #709). Layered index notes SHALL pass `Math.max(1000, listing.total)` to `nb list --limit` instead of hardcoding `1000` (issue #707). `NB_PROJECT_SLUG` SHALL be cut to 128 characters. When
 `NB_PROJECT_SLUG` is set and not blank, `nb brief` SHALL group the index into project,
 domain and global shelves as today's `nb-session-start.sh` does (the convention of
 [docs/memory-layers.md](memory-layers.md)), matching its trimmed value as before; set to spaces only, the
@@ -2199,7 +2203,7 @@ message holds the literal `safe.directory`) or `git config` exiting otherwise th
 place unknown; anything else (no repository, git not found, a name from the folder, another name)
 gives the shared notebook. When the place is unknown every notebook command SHALL exit `1` with
 the error class `place_unknown`, read and write nothing, and log its usage row in the shared
-notebook; `nb brief` and `nb retro` exit `0` and `nb place` and `nb config` run. A write (`add`,
+notebook; `nb brief` and `nb retro` exit `0` and `nb place` and `nb config` run. When the place is unknown because `~/.agent-notebook` or `projects/` itself is a symlink, non-directory, foreign-owned, or unreadable, `nb` SHALL skip both `readNbJson` and `appendUsage` so no directories or usage logs are created through it (issue #705). `resolveProject` preserves trailing whitespace/newlines from `--git-common-dir` (issue #706). A write (`add`,
 `vote`, `merge`, `split`, `describe` with a text, and the destination of `move`) to a shelf
 `<x>@<n>` SHALL be refused with `bad_args` when `<n>` is a project folder and the call is not
 resolved to that folder; `rm` and the source of `move` are not refused, so a shelf left in the wrong
@@ -2282,7 +2286,7 @@ SHALL be touched only when they are real folders of the user, never through a li
 it SHALL refuse (nothing changed), deciding it once both locks are held and before anything moves,
 when a shelf name is already in the shared notebook as a different file (compared ignoring letter case; the same file, left by a run
 that stopped between link and unlink, counts as moved), when two shelves of the folder would arrive
-under one name (letter case ignored), when a valid shelf's `@<project>` destination fails `isValidShelfName` (e.g. over 128 chars), or the folder holds anything else (`.git`, `.nb.json`, a subfolder, or reserved `README.md`, case-insensitively; issue #685). `placeOwn`/`linkAll` SHALL likewise refuse destination names differing only by letter case from a different file already there. If `nb place shared` finishes an earlier unfinished `.old-*` move and then stops on a blocker in the project folder, its error message SHALL report what was moved/removed instead of saying `"Nothing changed."` (issue #659). When `nb place shared` finishes with `done=false`, `--json` SHALL emit one JSON object and exit `1` without throwing a second error object (issue #676), and human mode SHALL give actionable move/rename recovery instructions whenever `.old-*` holds unresumable entries (>128-char/invalid `@<project>` names or non-`nb` leftovers such as reserved `README.md`) instead of advising repeated reruns (issue #692). Run where no own notebook is in use, or once the folder is already gone
+under one name (letter case ignored), when a valid shelf's `@<project>` destination fails `isValidShelfName` (e.g. over 128 chars), or the folder holds anything else (`.git`, `.nb.json`, a subfolder, or reserved `README.md`, case-insensitively; issue #685). `placeOwn`/`linkAll` SHALL likewise refuse destination names differing only by letter case from a different file already there. If `nb place shared` finishes an earlier unfinished `.old-*` move and then stops on a blocker in the project folder, its error message SHALL report what was moved/removed instead of saying `"Nothing changed."` (issue #659). When `nb place shared` finishes with `done=false`, `--json` SHALL emit one JSON object and exit `1` without throwing a second error object (issue #676), and human mode SHALL give actionable move/rename recovery instructions whenever `.old-*` holds unresumable entries (>128-char/invalid `@<project>` names or non-`nb` leftovers such as reserved `README.md` or non-regular files matching `isNbOwnFile`; issues #692, #706) instead of advising repeated reruns, include `left` in incomplete `--json` output, emit `First free` hints for case-collision clashes, refuse failed `finishOld()` cleanups in `nb place own`, reuse same-inode different-case destinations in `linkAll`, and match legacy `@<oldName>` reminders case-insensitively (issue #706). Run where no own notebook is in use, or once the folder is already gone
 when the locks are held, it SHALL say so and exit `0`. Both commands SHALL check, before they unlink
 anything, that their locks still carry their owner token; if a stalled run's lock was taken over, every
 source stays where it is, reported, and a re-run finishes the move. `default` SHALL be refused as a project name for `nb place own`
@@ -2331,7 +2335,7 @@ apart where there is no such name, and that the choice applies only where `NB_DI
 then; nothing else is read or written). Exit `0`; `1` with `bad_args` for an unknown value or an extra argument, and `1` with a plain
 sentence and "Nothing changed." when the file cannot be written. In a repository the command starts `git` only when a `.git` entry exists
 in the working folder or a parent, or `GIT_DIR` is set. `nb place`, `nb status` and `nb config` SHALL show one line saying where notes are
-kept only when `.layout` exists or cannot be read and `NB_DIR` is unset (FR-PLACE-002, FR-STATUS-001). The environment-variable table of
+kept only when `.layout` exists or cannot be read and `NB_DIR` is unset (FR-PLACE-002, FR-STATUS-001). `nb place default own` appends a plain explanation when `placeRefusal` prevents creating a folder for the current repository, and Note B (plus `.seen-<name>`) is suppressed whenever `placeRefusal(place, st, 'own') !== null` (issue #707). The environment-variable table of
 §7 is unchanged: there is no variable for this.
 **Rationale:** the answer is per user, on this computer, outside every repository and outside the synced notebook, so a pushed commit or a
 cloned repository's `env` cannot answer for the user; no new command or variable is needed because where notes are kept is what
@@ -2455,7 +2459,7 @@ through the bounded reader of [NFR-BOUND-001](#nfr-bound-001) (a regular file af
 cap); one `readdir` of the notebook folder; `~/.agent-notebook/projects/` as every command; the message files as
 `nb config`; and `package.json` and `CHANGELOG.md` beside `cli.js`, bounded. It starts only `git config --get nb.enabled`
 and the project-name reads of [FR-PROJECT-001](#fr-project-001), read-only, with fixed argument lists and no shell.
-No network is used and no `doctor` is run.
+No network is used and no `doctor` is run. Oversized `.nb-usage.log` diagnostics distinguish `.nb-usage.log.1` folder blockers from unwritable notebook directories (issue #707), and `nb status` escapes `extraOperand` with `escapeDiskName` (issue #709).
 *Proven by:* `status-cli.test.ts` → `describe('the verdicts, as text and as JSON (golden)')` and
 `describe('read-only and never blocked')`; `place-default.test.ts` → `describe('the one line saying where notes are kept (FR-PLACE-005, FR-STATUS-001)')`; `status.test.ts` → `describe('the detail block (design section 5, golden)')`,
 `describe('every value shown is capped, escaped, and the home folder is ~ (design section 5)')` and
