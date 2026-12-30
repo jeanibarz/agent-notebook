@@ -858,22 +858,36 @@ function removeLockDir(lock: string): void {
 }
 
 /**
+ * True when `lock/owner` may hold an owner token even though `readOwner` returned
+ * `null` (e.g. a non-empty file whose read failed with `EMFILE`/`EIO`/`EACCES`, a
+ * non-regular entry, or an `lstat` error other than `ENOENT`). Used only when
+ * releasing with `token === null`, so an unreadable or partial owner file is left
+ * to stale-lock recovery instead of risking deletion of a thief's live lock.
+ */
+function hasPotentialOwner(lock: string): boolean {
+  try {
+    const st = lstatSync(join(lock, OWNER_FILE));
+    return !st.isFile() || st.size > 0;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code !== 'ENOENT';
+  }
+}
+
+/**
  * Remove `lock` only if it still carries OUR token; a stolen lock is left to its
- * thief. `token === null` means our owner-file write failed (e.g. ENOSPC), so
- * ownership cannot be proven — fall back to the pre-#331 unconditional release
- * rather than strand the lock. The check-and-remove runs under the lock's `reap`
- * mutex (the same one stealers take), so a stealer cannot interleave between our
- * token check and our rmdir; if a stealer holds it, we were judged stale and the
- * stealer finishes the job.
+ * thief. Even when `token === null` (our owner-file write failed, e.g. `ENOSPC`
+ * or `EFBIG`), acquire the `reap` mutex (respecting `reapBusy`) and refuse to
+ * remove `lock` if `readOwner(lock) !== null` or `hasPotentialOwner(lock)` is
+ * true, so a stalled token-less holder can never delete a thief's live lock
+ * (issue #701). The check-and-remove runs under the lock's `reap` mutex (the same
+ * one stealers take), so a stealer cannot interleave between our token check and
+ * our rmdir; if a stealer holds it, we were judged stale and the stealer finishes
+ * the job.
  */
 function releaseOwned(lock: string, token: string | null): void {
   try {
     if (!lstatSync(lock).isDirectory()) return;
   } catch {
-    return;
-  }
-  if (token === null) {
-    try { removeLockDir(lock); } catch { /* already gone */ }
     return;
   }
   const reap = join(lock, REAP_DIR);
@@ -889,8 +903,8 @@ function releaseOwned(lock: string, token: string | null): void {
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       // ENOENT: lock already gone. Anything but EEXIST (ENOSPC/EDQUOT/EACCES…)
-      // means `reap` cannot be created at all: release without the mutex rather
-      // than strand the lock (as the pre-#331 unconditional rmdir would not).
+      // means `reap` cannot be created at all: check ownership without the mutex
+      // rather than strand the lock (as the pre-#331 unconditional rmdir would not).
       if (code === 'ENOENT') return;
       if (code !== 'EEXIST') {
         reapBusy = false;
@@ -904,7 +918,7 @@ function releaseOwned(lock: string, token: string | null): void {
   // delete `reap` or `lock` out from under it (stale `reap` recovery handles crashes).
   if (!haveMutex && reapBusy) return;
   try {
-    if (readOwner(lock) !== token) {
+    if (readOwner(lock) !== token || (token === null && hasPotentialOwner(lock))) {
       if (haveMutex) { try { rmdirSync(reap); } catch { /* gone */ } }
       return;
     }
@@ -1151,7 +1165,7 @@ function ownLock(dir: string, lock: string, token: string): Held | null {
       // `NB_STALE_LOCK_MS` elapses while refusing symlinks.
       throw werr;
     }
-    entry.token = null; // cannot prove ownership; release falls back to unconditional
+    entry.token = null; // cannot prove ownership; releaseOwned still checks reap + owner (issue #701)
   }
   return {
     dir,

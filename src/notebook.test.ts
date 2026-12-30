@@ -2533,6 +2533,61 @@ describe('lock ownership (issue #331)', () => {
     expect(lstatSync(lock()).isSymbolicLink()).toBe(true);
     unlinkSync(lock());
   });
+
+  test('releaseLock with token=null preserves a thief live token-bearing lock, respects reapBusy, and guards non-empty owner (issue #701)', async () => {
+    // 1. Thief replaces a stalled token=null lock with a live token-bearing lock.
+    fsHook.beforeOwnerOpen = () => {
+      throw Object.assign(new Error('EFBIG: injected'), { code: 'EFBIG' });
+    };
+    const hNull = await acquireLock(dir);
+    expect((hNull as { token?: string | null }).token).toBeNull();
+    // Simulate a thief taking over `.nb.lock` with a live owner token.
+    rmSync(lock(), { recursive: true, force: true });
+    const hThief = await acquireLock(dir);
+    expect((hThief as { token?: string | null }).token).not.toBeNull();
+
+    releaseLock(hNull);
+    expect(existsSync(lock())).toBe(true);
+    expect(existsSync(join(lock(), 'reap'))).toBe(false);
+    expect(hThief.holds()).toBe(true);
+    expect(tryAcquireLock(dir)).toBeNull();
+    releaseLock(hThief);
+    expect(existsSync(lock())).toBe(false);
+
+    // 2. token=null yields without deleting lock or reap when reap stays EEXIST.
+    fsHook.beforeOwnerOpen = () => {
+      throw Object.assign(new Error('ENOSPC: injected'), { code: 'ENOSPC' });
+    };
+    const hBusy = await acquireLock(dir);
+    expect((hBusy as { token?: string | null }).token).toBeNull();
+    mkdirSync(join(lock(), 'reap'));
+    releaseLock(hBusy);
+    expect(existsSync(lock())).toBe(true);
+    expect(existsSync(join(lock(), 'reap'))).toBe(true);
+    rmSync(lock(), { recursive: true, force: true });
+
+    // 3. token=null refuses to remove a lock whose owner file is non-empty even if readOwner returns null.
+    fsHook.beforeOwnerOpen = () => {
+      throw Object.assign(new Error('ENOSPC: injected'), { code: 'ENOSPC' });
+    };
+    const hOversized = await acquireLock(dir);
+    expect((hOversized as { token?: string | null }).token).toBeNull();
+    writeFileSync(join(lock(), 'owner'), 'x'.repeat(200), 'utf-8');
+    releaseLock(hOversized);
+    expect(existsSync(lock())).toBe(true);
+    expect(existsSync(join(lock(), 'reap'))).toBe(false);
+    rmSync(lock(), { recursive: true, force: true });
+
+    // 4. token=null still releases a genuinely ownerless lock (0-byte owner).
+    fsHook.beforeOwnerOpen = () => {
+      throw Object.assign(new Error('EFBIG: injected'), { code: 'EFBIG' });
+    };
+    const hEmpty = await acquireLock(dir);
+    expect((hEmpty as { token?: string | null }).token).toBeNull();
+    writeFileSync(join(lock(), 'owner'), '', 'utf-8');
+    releaseLock(hEmpty);
+    expect(existsSync(lock())).toBe(false);
+  });
 });
 
 describe('crash-recovery observability (issue #309)', () => {
