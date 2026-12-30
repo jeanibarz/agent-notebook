@@ -2589,6 +2589,24 @@ describe('lock ownership (issue #331)', () => {
     writeFileSync(join(lock(), 'owner'), '', 'utf-8');
     releaseLock(hEmpty);
     expect(existsSync(lock())).toBe(false);
+
+    // 5. token=null preserves a brand-new gen-2 lock even while its owner file is absent or 0-byte (#716).
+    fsHook.beforeOwnerOpen = () => {
+      throw Object.assign(new Error('ENOSPC: injected'), { code: 'ENOSPC' });
+    };
+    const hGen1 = await acquireLock(dir);
+    expect((hGen1 as { token?: string | null }).token).toBeNull();
+    const gen1Aside = join(dir, '.nb.lock.gen1-keep');
+    renameSync(lock(), gen1Aside);
+    mkdirSync(lock(), { mode: 0o700 });
+    writeFileSync(join(lock(), 'owner'), '', 'utf-8');
+    const gen2Ino = lstatSync(lock(), { bigint: true }).ino;
+    releaseLock(hGen1);
+    expect(existsSync(lock())).toBe(true);
+    expect(lstatSync(lock(), { bigint: true }).ino).toBe(gen2Ino);
+    expect(existsSync(join(lock(), 'reap'))).toBe(false);
+    rmSync(lock(), { recursive: true, force: true });
+    rmSync(gen1Aside, { recursive: true, force: true });
   });
 });
 

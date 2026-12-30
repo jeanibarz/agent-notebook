@@ -446,11 +446,13 @@ function stealStaleFirstStartLock(lock: string, staleMs = FIRST_START_LOCK_STALE
       } catch (err) {
         // Ownerless lock: require a supported birthtime older than `staleMs` so a
         // fresh gen-2 lock (even with recycled inode/birthtimeNs) is never reaped (#702).
+        // When birthtime is unsupported (0n), fall back to `id` (already mtime-checked
+        // above and re-verified under `reap`), mirroring notebook.ts so a crashed
+        // ownerless lock cannot wedge `.first-start.lock` forever (#716).
         stale =
           observed === null &&
           (err as NodeJS.ErrnoException)?.code === 'ENOENT' &&
-          cur.birthtimeMs > 0n &&
-          Date.now() - Number(cur.birthtimeMs) > staleMs;
+          (cur.birthtimeMs > 0n ? Date.now() - Number(cur.birthtimeMs) > staleMs : true);
       }
       if (readLockOwner(lock) !== observed || !stale) {
         try { if (isOwnRealDir(reap)) rmdirSync(reap); } catch { /* gone */ }

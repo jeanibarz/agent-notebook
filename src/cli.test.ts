@@ -6581,4 +6581,15 @@ describe('CLI flag parsing, -- terminator, concurrent runNbCli context, and merg
     expect(scopedHelp('list')!).toContain('`nb list`');
     expect(scopedHelp('ls')!).toContain('`nb list`');
   });
+
+  test('nb describe read mode --json normalizes whitespace- and invisible-only # desc: to null (#716)', async () => {
+    writeFileSync(join(dir, 'ws.md'), '# desc:    \n+1\tlesson\n', 'utf-8');
+    writeFileSync(join(dir, 'zw.md'), '# desc: \u200b\t\n+1\tlesson\n', 'utf-8');
+    const ws = await run(['describe', 'ws', '--json']);
+    const zw = await run(['describe', 'zw', '--json']);
+    expect(ws.code).toBe(0);
+    expect(zw.code).toBe(0);
+    expect(JSON.parse(ws.out)).toEqual({ role: 'ws', shelf: 'ws', desc: null, set: false });
+    expect(JSON.parse(zw.out)).toEqual({ role: 'zw', shelf: 'zw', desc: null, set: false });
+  });
 });
