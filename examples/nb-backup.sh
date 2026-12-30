@@ -188,15 +188,102 @@ check_lock_file() {
 
 # Single-instance lock (non-blocking). `flock` is util-linux-only; where it is
 # absent, run WITHOUT the lock rather than treating a missing command as locked.
+LOCK_FD9_PREOPENED=0
+if [ "${_BACKUP_LOCK_FD9:-}" = "1" ]; then
+    unset _BACKUP_LOCK_FD9
+    LOCK_FD9_PREOPENED=1
+fi
 if command -v flock >/dev/null 2>&1; then
-    check_lock_file
-    if [ ! -e "$LOCK_FILE" ] && [ ! -L "$LOCK_FILE" ]; then
-        ( set -C; : > "$LOCK_FILE" ) 2>/dev/null || true
+    if [ "$LOCK_FD9_PREOPENED" -eq 0 ]; then
         check_lock_file
-    fi
-    # Open O_RDWR (no O_TRUNC) so a check-then-open symlink/FIFO race cannot
-    # truncate a target file or block forever, then re-verify path and fd (#704).
-    if ! exec 9<>"$LOCK_FILE"; then
+        # Prefer opening LOCK_FILE with O_NOFOLLOW via python3 and re-execing
+        # with fd 9 inherited so a dangling symlink swapped after check_lock_file
+        # fails at the syscall boundary instead of creating a target via O_CREAT
+        # (#719). Keep the pure-bash guard as fallback where python3 or
+        # O_NOFOLLOW is unavailable.
+        SCRIPT_SELF="${BASH_SOURCE[0]:-}"
+        if [ -n "$SCRIPT_SELF" ] && [ -f "$SCRIPT_SELF" ] && [ -r "$SCRIPT_SELF" ] \
+            && command -v python3 >/dev/null 2>&1 \
+            && python3 -I -c 'import os; raise SystemExit(0 if hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_NONBLOCK") else 1)' 2>/dev/null; then
+            BASH_BIN="$(command -v "${BASH:-bash}" 2>/dev/null || command -v bash 2>/dev/null || echo /bin/bash)"
+            exec python3 -I -c '
+import errno, os, stat, sys
+script_path, bash_bin, lock_path, log_path, timestamp = sys.argv[1:6]
+rest = sys.argv[6:]
+def write_log(msg):
+    try:
+        lfd = os.open(log_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError:
+        return
+    try:
+        if stat.S_ISREG(os.fstat(lfd).st_mode):
+            os.write(lfd, ("[%s] %s\n" % (timestamp, msg)).encode("utf-8", "replace"))
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(lfd)
+        except OSError:
+            pass
+def fail(msg, stderr_msg):
+    write_log(msg)
+    sys.stderr.write(stderr_msg + "\n")
+    sys.exit(1)
+try:
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+except OSError as exc:
+    refuse = {errno.ELOOP, errno.EISDIR, errno.ENXIO, errno.EOPNOTSUPP}
+    for name in ("EMLINK", "EFTYPE"):
+        val = getattr(errno, name, None)
+        if val is not None:
+            refuse.add(val)
+    if exc.errno in refuse:
+        fail(
+            "cannot open lock file %s (symlink or non-regular file)" % lock_path,
+            "nb-backup: refusing to open lock file %s (symlink or non-regular file)" % lock_path,
+        )
+    fail("cannot open lock file %s" % lock_path, "nb-backup: cannot open lock file %s" % lock_path)
+try:
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        fail(
+            "cannot open lock file %s (symlink or non-regular file)" % lock_path,
+            "nb-backup: refusing to open lock file %s (symlink or non-regular file)" % lock_path,
+        )
+    if fd != 9:
+        os.dup2(fd, 9)
+        os.close(fd)
+    os.set_inheritable(9, True)
+except OSError:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    fail("cannot open lock file %s" % lock_path, "nb-backup: cannot open lock file %s" % lock_path)
+os.environ["_BACKUP_LOCK_FD9"] = "1"
+try:
+    os.execv(bash_bin, [bash_bin, "--", script_path] + rest)
+except OSError:
+    try:
+        os.close(9)
+    except OSError:
+        pass
+    fail("cannot open lock file %s" % lock_path, "nb-backup: cannot open lock file %s" % lock_path)
+' "$SCRIPT_SELF" "$BASH_BIN" "$LOCK_FILE" "$LOG_FILE" "$TIMESTAMP" ${1+"$@"}
+        fi
+        # Pure-bash fallback when python3 or O_NOFOLLOW is unavailable.
+        # Open O_RDWR (no O_TRUNC) so a check-then-open symlink/FIFO race cannot
+        # truncate a target file or block forever, then re-verify path and fd (#704).
+        if [ ! -e "$LOCK_FILE" ] && [ ! -L "$LOCK_FILE" ]; then
+            ( set -C; : > "$LOCK_FILE" ) 2>/dev/null || true
+            check_lock_file
+        fi
+        if ! exec 9<>"$LOCK_FILE"; then
+            log "cannot open lock file ${LOCK_FILE}"
+            echo "nb-backup: cannot open lock file ${LOCK_FILE}" >&2
+            exit 1
+        fi
+    elif [ -d /dev/fd ] && [ ! -e /dev/fd/9 ]; then
         log "cannot open lock file ${LOCK_FILE}"
         echo "nb-backup: cannot open lock file ${LOCK_FILE}" >&2
         exit 1
@@ -654,10 +741,6 @@ fi
 # 2) Push. No --force; a rejected push means someone pushed out of band — log
 #    and bail so a human resolves it, rather than clobbering remote history.
 REMOTES="$(git remote 2>/dev/null)"
-if [ -z "$REMOTES" ]; then
-    log "no git remote configured — commits retained locally, nothing pushed"
-    exit 0
-fi
 # Resolve BRANCH after Step 1 commits using full symbolic-ref (stripped of
 # refs/heads/) so an unborn branch yields its real name (#650) and a tag sharing
 # the branch name cannot turn it into `heads/<branch>` (#687).
@@ -669,15 +752,26 @@ if FULL_REF="$(git symbolic-ref --quiet HEAD 2>/dev/null)" && [ -n "$FULL_REF" ]
 else
     BRANCH="HEAD"
 fi
+# Follow git's push-remote precedence: branch.<branch>.pushRemote, remote.pushDefault,
+# branch.<branch>.remote, then `origin`, else the sole remote (#660, #687).
+# Check CFG_REMOTE before the empty-REMOTES early return so a URL or path in
+# pushRemote/pushDefault still pushes with zero named remotes (#718).
+CFG_REMOTE=""
+if [ "$BRANCH" != "HEAD" ]; then
+    CFG_REMOTE="$(git config --get "branch.${BRANCH}.pushRemote" 2>/dev/null || true)"
+fi
+[ -n "$CFG_REMOTE" ] || CFG_REMOTE="$(git config --get remote.pushDefault 2>/dev/null || true)"
+if [ -z "$CFG_REMOTE" ] && [ "$BRANCH" != "HEAD" ]; then
+    CFG_REMOTE="$(git config --get "branch.${BRANCH}.remote" 2>/dev/null || true)"
+fi
+if [ -z "$CFG_REMOTE" ] && [ -z "$REMOTES" ]; then
+    log "no git remote configured — commits retained locally, nothing pushed"
+    exit 0
+fi
 if [ "$BRANCH" = "HEAD" ]; then
     log "DETACHED HEAD — refusing to push HEAD; check out a branch and rerun"
     exit 1
 fi
-# Follow git's push-remote precedence: branch.<branch>.pushRemote, remote.pushDefault,
-# branch.<branch>.remote, then `origin`, else the sole remote (#660, #687).
-CFG_REMOTE="$(git config --get "branch.${BRANCH}.pushRemote" 2>/dev/null || true)"
-[ -n "$CFG_REMOTE" ] || CFG_REMOTE="$(git config --get remote.pushDefault 2>/dev/null || true)"
-[ -n "$CFG_REMOTE" ] || CFG_REMOTE="$(git config --get "branch.${BRANCH}.remote" 2>/dev/null || true)"
 if [ -n "$CFG_REMOTE" ]; then
     REMOTE="$CFG_REMOTE"
 elif git remote get-url origin >/dev/null 2>&1; then

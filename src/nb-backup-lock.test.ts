@@ -1678,4 +1678,204 @@ printf 'rc=%s fail=%s held=%s exists=%s' "$rc" "$GIT_LOCK_FAIL" "$GIT_LOCK_HELD"
       rmSync(base, { recursive: true, force: true });
     }
   });
+
+  test('zero named remotes still pushes when branch.<branch>.pushRemote, remote.pushDefault, or branch.<branch>.remote is configured (#718)', () => {
+    const base = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-718-'));
+    try {
+      const dest1 = join(base, 'dest1.git');
+      const dest2 = join(base, 'dest2.git');
+      const dest3 = join(base, 'dest3.git');
+      const nb = join(base, 'nb');
+      for (const r of [dest1, dest2, dest3]) execFileSync('git', ['init', '-q', '-b', 'main', '--bare', r]);
+      execFileSync('git', ['init', '-q', '-b', 'main', nb]);
+      execFileSync('git', ['-C', nb, 'config', 'user.email', 't@t']);
+      execFileSync('git', ['-C', nb, 'config', 'user.name', 't']);
+      writeFileSync(join(nb, 's.md'), '+1\tv1\n');
+      execFileSync('git', ['-C', nb, 'add', '.']);
+      execFileSync('git', ['-C', nb, 'commit', '-qm', 'init']);
+
+      // Confirm zero named remotes exist throughout.
+      expect(execFileSync('git', ['-C', nb, 'remote'], { encoding: 'utf-8' }).trim()).toBe('');
+
+      const env: NodeJS.ProcessEnv = { ...process.env, NB_DIR: nb };
+      delete env.XDG_RUNTIME_DIR;
+
+      // branch.main.pushRemote with no named remotes.
+      execFileSync('git', ['-C', nb, 'config', 'branch.main.pushRemote', dest1]);
+      let r = spawnSync('bash', [script], { env, encoding: 'utf-8' });
+      expect(r.status).toBe(0);
+      expect(execFileSync('git', ['-C', dest1, 'show', 'refs/heads/main:s.md'], { encoding: 'utf-8' })).toBe('+1\tv1\n');
+
+      // remote.pushDefault with no named remotes.
+      execFileSync('git', ['-C', nb, 'config', '--unset', 'branch.main.pushRemote']);
+      execFileSync('git', ['-C', nb, 'config', 'remote.pushDefault', dest2]);
+      writeFileSync(join(nb, 's.md'), '+1\tv2\n');
+      r = spawnSync('bash', [script], { env, encoding: 'utf-8' });
+      expect(r.status).toBe(0);
+      expect(execFileSync('git', ['-C', dest2, 'show', 'refs/heads/main:s.md'], { encoding: 'utf-8' })).toBe('+1\tv2\n');
+
+      // branch.main.remote with no named remotes.
+      execFileSync('git', ['-C', nb, 'config', '--unset', 'remote.pushDefault']);
+      execFileSync('git', ['-C', nb, 'config', 'branch.main.remote', dest3]);
+      writeFileSync(join(nb, 's.md'), '+1\tv3\n');
+      r = spawnSync('bash', [script], { env, encoding: 'utf-8' });
+      expect(r.status).toBe(0);
+      expect(execFileSync('git', ['-C', dest3, 'show', 'refs/heads/main:s.md'], { encoding: 'utf-8' })).toBe('+1\tv3\n');
+
+      // Detached HEAD with zero named remotes and no pushDefault still exits 0 (no remote configured).
+      execFileSync('git', ['-C', nb, 'config', '--unset', 'branch.main.remote']);
+      execFileSync('git', ['-C', nb, 'checkout', '-q', '--detach', 'HEAD']);
+      r = spawnSync('bash', [script], { env, encoding: 'utf-8' });
+      expect(r.status).toBe(0);
+      expect(readFileSync(join(nb, '.nb-backup.log'), 'utf-8')).toContain('no git remote configured');
+
+      // Detached HEAD with remote.pushDefault set refuses to push (exit 1).
+      execFileSync('git', ['-C', nb, 'config', 'remote.pushDefault', dest2]);
+      r = spawnSync('bash', [script], { env, encoding: 'utf-8' });
+      expect(r.status).toBe(1);
+      expect(readFileSync(join(nb, '.nb-backup.log'), 'utf-8')).toContain('DETACHED HEAD');
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(process.platform === 'win32' || !hasFlock)('O_NOFOLLOW lock helper blocks dangling symlink, existing symlink, and FIFO swapped after check_lock_file, with pure-bash fallback (#719)', () => {
+    const hasPython3 = spawnSync('python3', ['-I', '-c', 'import os; raise SystemExit(0 if hasattr(os, "O_NOFOLLOW") else 1)'], { stdio: 'ignore' }).status === 0;
+    const base = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-719-'));
+    try {
+      const outside = join(base, 'outside');
+      const bin = join(base, 'bin');
+      mkdirSync(outside);
+      mkdirSync(bin);
+      const lockPath = join(dir, '.nb-backup.lock');
+      const baseEnv: NodeJS.ProcessEnv = { ...process.env, NB_DIR: dir, XDG_RUNTIME_DIR: '/nonexistent' };
+
+      if (hasPython3) {
+        const realPython3 = execFileSync('bash', ['-c', 'command -v python3'], { encoding: 'utf-8' }).trim();
+        const dangling = join(outside, 'created-via-race.txt');
+        const victim = join(outside, 'victim.txt');
+        writeFileSync(victim, 'UNTOUCHED\n');
+
+        // Race simulation: plant a dangling symlink right AFTER bash's check_lock_file
+        // passed on an absent LOCK_FILE, then exec the real python3 O_NOFOLLOW opener.
+        writeFileSync(
+          join(bin, 'python3'),
+          `#!/bin/sh
+if [ ! -e "${lockPath}" ] && [ ! -L "${lockPath}" ]; then
+  ln -s "${dangling}" "${lockPath}"
+fi
+exec "${realPython3}" "$@"
+`,
+          { mode: 0o755 },
+        );
+        const rDang = spawnSync('bash', [script], {
+          env: { ...baseEnv, PATH: `${bin}:${process.env.PATH ?? ''}` },
+          encoding: 'utf-8',
+          timeout: 5000,
+        });
+        expect(rDang.status).toBe(1);
+        expect(rDang.stderr).toContain('refusing to open lock file');
+        expect(existsSync(dangling)).toBe(false);
+        unlinkSync(lockPath);
+
+        // Same race with symlink to an existing file: must never modify or truncate target.
+        writeFileSync(
+          join(bin, 'python3'),
+          `#!/bin/sh
+if [ ! -e "${lockPath}" ] && [ ! -L "${lockPath}" ]; then
+  ln -s "${victim}" "${lockPath}"
+fi
+exec "${realPython3}" "$@"
+`,
+          { mode: 0o755 },
+        );
+        const rSym = spawnSync('bash', [script], {
+          env: { ...baseEnv, PATH: `${bin}:${process.env.PATH ?? ''}` },
+          encoding: 'utf-8',
+          timeout: 5000,
+        });
+        expect(rSym.status).toBe(1);
+        expect(rSym.stderr).toContain('refusing to open lock file');
+        expect(readFileSync(victim, 'utf-8')).toBe('UNTOUCHED\n');
+        unlinkSync(lockPath);
+
+        // Same race with FIFO: must refuse promptly without hanging.
+        writeFileSync(
+          join(bin, 'python3'),
+          `#!/bin/sh
+if [ ! -e "${lockPath}" ] && [ ! -L "${lockPath}" ]; then
+  mkfifo "${lockPath}"
+fi
+exec "${realPython3}" "$@"
+`,
+          { mode: 0o755 },
+        );
+        const rFifo = spawnSync('bash', [script], {
+          env: { ...baseEnv, PATH: `${bin}:${process.env.PATH ?? ''}` },
+          encoding: 'utf-8',
+          timeout: 5000,
+        });
+        expect(rFifo.signal).toBeNull();
+        expect(rFifo.status).toBe(1);
+        expect(rFifo.stderr).toContain('refusing to open lock file');
+        unlinkSync(lockPath);
+
+        // Same race with dangling LOCK_FILE AND readerless FIFO swapped at LOG_FILE:
+        // write_log must use O_NONBLOCK so it fails open instead of hanging on open.
+        const logPath = join(dir, '.nb-backup.log');
+        const logDangling = join(outside, 'created-via-log-race.txt');
+        writeFileSync(
+          join(bin, 'python3'),
+          `#!/bin/sh
+if [ ! -e "${lockPath}" ] && [ ! -L "${lockPath}" ]; then
+  ln -s "${logDangling}" "${lockPath}"
+  rm -f "${logPath}"
+  mkfifo "${logPath}"
+fi
+exec "${realPython3}" "$@"
+`,
+          { mode: 0o755 },
+        );
+        const rLogFifo = spawnSync('bash', [script], {
+          env: { ...baseEnv, PATH: `${bin}:${process.env.PATH ?? ''}` },
+          encoding: 'utf-8',
+          timeout: 5000,
+        });
+        expect(rLogFifo.signal).toBeNull();
+        expect(rLogFifo.status).toBe(1);
+        expect(rLogFifo.stderr).toContain('refusing to open lock file');
+        expect(existsSync(logDangling)).toBe(false);
+        unlinkSync(lockPath);
+        unlinkSync(logPath);
+
+        // Normal uncontended run succeeds, creates a regular 0600 lock file, and leaves lock free.
+        const rOk = spawnSync('bash', [script], { env: baseEnv, encoding: 'utf-8', timeout: 5000 });
+        expect(rOk.status).toBe(0);
+        const st = lstatSync(lockPath);
+        expect(st.isFile()).toBe(true);
+        expect(st.mode & 0o077).toBe(0);
+        expect(lockIsFree(lockPath)).toBe(true);
+        unlinkSync(lockPath);
+      }
+
+      // Pure-bash fallback when python3 is unavailable/unusable (e.g. macOS xcrun stub exiting 1):
+      // still acquires lock and exits 0 normally, and still refuses an existing dangling symlink.
+      writeFileSync(join(bin, 'python3'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+      const fallbackEnv: NodeJS.ProcessEnv = { ...baseEnv, PATH: `${bin}:${process.env.PATH ?? ''}` };
+      const rFbOk = spawnSync('bash', [script], { env: fallbackEnv, encoding: 'utf-8', timeout: 5000 });
+      expect(rFbOk.status).toBe(0);
+      expect(existsSync(lockPath)).toBe(true);
+      expect(lockIsFree(lockPath)).toBe(true);
+      unlinkSync(lockPath);
+
+      const fbDangling = join(outside, 'fb-missing.txt');
+      symlinkSync(fbDangling, lockPath);
+      const rFbDang = spawnSync('bash', [script], { env: fallbackEnv, encoding: 'utf-8', timeout: 5000 });
+      expect(rFbDang.status).toBe(1);
+      expect(rFbDang.stderr).toContain('refusing to open lock file');
+      expect(existsSync(fbDangling)).toBe(false);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
 });
