@@ -220,12 +220,20 @@ describe('claimFirstStart takeover race and lock serialization (#621)', () => {
     expect(claimFirstStart(projects, SESSION, T0)).toBe(true);
     const old = new Date(Date.now() - FIRST_START_LOCK_STALE_MS - 5_000);
 
-    // 1. Fresh ownerless lock with back-dated mtime only (simulating recycled inode/birthtimeNs).
+    // 1. Fresh ownerless lock is refused on every platform.
     mkdirSync(lockDir(), { mode: 0o700 });
-    utimesSync(lockDir(), old, old);
     expect(confirmFirstStart(projects, SESSION)).toBe(false);
     expect(existsSync(lockDir())).toBe(true);
-    expect(existsSync(join(lockDir(), 'reap'))).toBe(false);
+    // Back-date mtime only (simulating recycled inode/birthtimeNs). On macOS APFS/HFS+,
+    // utimes(2) also lowers birthtime to mtime when mtime < birthtime, so only assert
+    // the birthtime-fresh guard when the filesystem actually kept birthtime fresh.
+    utimesSync(lockDir(), old, old);
+    const st1 = lstatSync(lockDir(), { bigint: true });
+    if (st1.birthtimeMs > 0n && Date.now() - Number(st1.birthtimeMs) <= FIRST_START_LOCK_STALE_MS) {
+      expect(confirmFirstStart(projects, SESSION)).toBe(false);
+      expect(existsSync(lockDir())).toBe(true);
+      expect(existsSync(join(lockDir(), 'reap'))).toBe(false);
+    }
 
     // 2. Identity swap: gen-1 ownerless lock aged past staleMs is replaced by fresh gen-2 before mkdirSync(reap).
     const now = Date.now();
