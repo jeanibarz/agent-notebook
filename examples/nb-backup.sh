@@ -39,8 +39,16 @@
 #                            unrecognised value (e.g. "5min") is rejected with a
 #                            logged config error and falls back to the default,
 #                            so a typo can't turn every run into a push failure.
+#   NB_BACKUP_GIT_LOCK_WAIT  seconds to wait for .nb-git.lock before skipping
+#                            the straggler commit (default 12).
+#   NB_BACKUP_DIGEST         "0" disables writing the plain-English 24h postcard
+#                            $NB_DIR/.nb-digest.txt after backup (default enabled).
+#   NB_BACKUP_PRINT_DIGEST   "1" prints the postcard to stdout even on healthy
+#                            non-TTY cron runs (default off).
 # LOGS
 #   $NB_DIR/.nb-backup.log  (rotated at ~1 MB)
+#   $NB_DIR/.nb-backup.status  (one-line TSV receipt of last commit/push outcome)
+#   $NB_DIR/.nb-digest.txt     (plain-English 24h postcard, gitignored)
 # GIT LOCK
 #   The straggler `git add`/`git commit` runs under $NB_DIR/.nb-git.lock — the
 #   same mkdir-dir lock nb-git-wrapper.mjs (withGitLock) takes around its commit
@@ -96,6 +104,13 @@ NB_DIR="$(CDPATH='' cd -- "$NB_DIR" && pwd)" || {
 }
 
 LOG_FILE="${NB_DIR}/.nb-backup.log"
+STATUS_FILE="${NB_DIR}/.nb-backup.status"
+STATUS_ENABLED=0
+STATUS_WRITTEN=0
+COMMIT_FAILED=0
+PUSH_FAILED=0
+STATUS_COMMIT_RC=0
+STATUS_PUSH_RC=0
 # Keep the lock in a user-owned, non-shared location so it can't collide with or
 # be squatted/symlink-attacked by another user on a multi-user host (CWE-377).
 # Prefer the per-user runtime dir (0700, private); else the user-owned NB_DIR,
@@ -127,9 +142,10 @@ log() {
 
 # Ignore patterns for this script's OWN transient files — kept in sync with the
 # git-versioning recipe (docs/harness-setup.md#git-versioning). They cover the
-# backup/cron log and NB_DIR-fallback lock (.nb-backup.*), the CLI usage log and
-# lock, temp files, and retrospective dotfiles.
-GITIGNORE_PATTERNS=('.nb-usage.log*' '.nb.lock' '*.tmp' '.retro-*' '.nb-backup.*')
+# backup/cron log, status receipt, and NB_DIR-fallback lock (.nb-backup.*), the
+# nightly postcard (.nb-digest.txt), the CLI usage log and lock, temp files, and
+# retrospective dotfiles.
+GITIGNORE_PATTERNS=('.nb-usage.log*' '.nb.lock' '*.tmp' '.retro-*' '.nb-backup.*' '.nb-digest.txt')
 
 # Seed (or top up) NB_DIR's .gitignore so the straggler `git add -A` below never
 # sweeps this script's own LOG_FILE — which lives in NB_DIR — or the usage log,
@@ -308,6 +324,7 @@ if [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)" -gt 10
 fi
 
 cd "$NB_DIR" || { log "cd failed: $NB_DIR"; exit 1; }
+STATUS_ENABLED=1
 
 # Take the git-wrapper's `.nb-git.lock` (an atomic mkdir-dir lock) so our
 # add/commit never runs concurrently with a wrapper commit — the two otherwise
@@ -483,7 +500,308 @@ release_git_lock() {
         rmdir "$reap" 2>/dev/null || true
     fi
 }
-trap release_git_lock EXIT
+count_dirty_files() {
+    local count=""
+    # GIT_OPTIONAL_LOCKS=0 prevents `git status` from grabbing `.git/index.lock`
+    # while running outside `.nb-git.lock` (avoids racing concurrent nb commits).
+    count="$(GIT_OPTIONAL_LOCKS=0 run_git_meta status --porcelain 2>/dev/null | wc -l | tr -d '[:space:]')" || true
+    case "$count" in ''|*[!0-9]*) count=0 ;; esac
+    printf '%s\n' "$count"
+}
+
+write_backup_status() {
+    local commit_rc="${1:-0}" push_rc="${2:-0}" dirty=0 tmp="" status_ts=""
+    if [ -L "$STATUS_FILE" ] || { [ -e "$STATUS_FILE" ] && [ ! -f "$STATUS_FILE" ]; }; then
+        log "skipping status receipt: ${STATUS_FILE} is a symlink or non-regular file"
+        STATUS_WRITTEN=1
+        return 0
+    fi
+    [[ "$commit_rc" =~ ^-?[0-9]+$ ]] || commit_rc=1
+    [[ "$push_rc" =~ ^-?[0-9]+$ ]] || push_rc=1
+    status_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || printf '%s' "$TIMESTAMP")"
+    dirty="$(count_dirty_files)"
+    tmp="$(mktemp "${NB_DIR}/.nb-backup.status.tmp.XXXXXX" 2>/dev/null || true)"
+    if [ -z "$tmp" ]; then
+        STATUS_WRITTEN=1
+        return 0
+    fi
+    if printf '%s\tcommit_rc=%s\tpush_rc=%s\tdirty=%s\n' "$status_ts" "$commit_rc" "$push_rc" "$dirty" > "$tmp" 2>/dev/null; then
+        if [ -L "$STATUS_FILE" ] || { [ -e "$STATUS_FILE" ] && [ ! -f "$STATUS_FILE" ]; }; then
+            rm -f "$tmp" 2>/dev/null || true
+            log "skipping status receipt: ${STATUS_FILE} is a symlink or non-regular file"
+        elif ! mv -f "$tmp" "$STATUS_FILE" 2>/dev/null; then
+            rm -f "$tmp" 2>/dev/null || true
+        fi
+    else
+        rm -f "$tmp" 2>/dev/null || true
+    fi
+    STATUS_WRITTEN=1
+}
+
+write_digest() {
+    local backup_ok="${1:-1}"
+    local digest_opt="${NB_BACKUP_DIGEST:-1}"
+    digest_opt="$(printf '%s' "$digest_opt" | tr '[:upper:]' '[:lower:]')"
+    case "$digest_opt" in
+        0|false|no|off) return 0 ;;
+    esac
+    if ! command -v node >/dev/null 2>&1; then
+        log "digest skipped: node not found"
+        return 0
+    fi
+    local digest_js
+    digest_js='
+const fs = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
+
+const [nbDir, datestamp, backupOkArg] = process.argv.slice(1);
+const backupOk = backupOkArg === "1";
+const digestPath = path.join(nbDir, ".nb-digest.txt");
+const DAY_MS = 24 * 60 * 60 * 1000;
+const cutoff = Date.now() - DAY_MS;
+const MAX_SHELF_BYTES = 2 * 1024 * 1024;
+const MAX_LOG_BYTES = 8 * 1024 * 1024;
+
+function stripControls(s) {
+  return String(s ?? "")
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function dedupKey(text) {
+  return text.toLowerCase().replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function entryId(text) {
+  return crypto.createHash("sha1").update(dedupKey(text)).digest("hex").slice(0, 6);
+}
+
+function readRegularSafe(file, maxBytes) {
+  let st;
+  try {
+    st = fs.lstatSync(file);
+  } catch {
+    return null;
+  }
+  if (!st.isFile()) return null;
+  const truncated = st.size > maxBytes;
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0) | (fs.constants.O_NOFOLLOW || 0);
+  let fd;
+  try {
+    fd = fs.openSync(file, flags);
+    const fst = fs.fstatSync(fd);
+    if (!fst.isFile()) return null;
+    const toRead = Math.min(fst.size, maxBytes);
+    const start = fst.size > maxBytes ? fst.size - maxBytes : 0;
+    const buf = Buffer.alloc(toRead);
+    let got = 0;
+    while (got < toRead) {
+      const n = fs.readSync(fd, buf, got, toRead - got, start + got);
+      if (n === 0) break;
+      got += n;
+    }
+    let text = buf.toString("utf-8", 0, got);
+    if (start > 0) {
+      const nl = text.indexOf("\n");
+      text = nl === -1 ? "" : text.slice(nl + 1);
+    }
+    return { text, truncated, ino: String(fst.ino), dev: String(fst.dev) };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+function clip(s, max = 72) {
+  const cps = [...s];
+  return cps.length > max ? cps.slice(0, max - 1).join("") + "…" : s;
+}
+
+// 1. Load current entries from *.md shelves (non-recursive, no symlinks).
+const entries = new Map();
+try {
+  for (const d of fs.readdirSync(nbDir, { withFileTypes: true })) {
+    if (!d.name.endsWith(".md") || d.name.startsWith(".")) continue;
+    const shelf = d.name.slice(0, -3);
+    const data = readRegularSafe(path.join(nbDir, d.name), MAX_SHELF_BYTES);
+    if (!data) continue;
+    const raw = data.text.charCodeAt(0) === 0xfeff ? data.text.slice(1) : data.text;
+    let inMeta = true;
+    for (const line of raw.split(/\r?\n/)) {
+      if (inMeta && /^#[ \t]*[A-Za-z][A-Za-z0-9_-]*:/.test(line)) continue;
+      inMeta = false;
+      if (line.trim() === "") continue;
+      const tab = line.indexOf("\t");
+      const score = tab === -1 ? 0 : (Number.parseInt(line.slice(0, tab), 10) || 0);
+      const rawText = tab === -1 ? line : line.slice(tab + 1);
+      const clean = stripControls(rawText);
+      if (!clean) continue;
+      const id = entryId(rawText);
+      entries.set(id, { id, shelf: stripControls(shelf), score, text: clean });
+    }
+  }
+} catch {}
+
+// 2. Read .nb-usage.log (and .1 if distinct inode).
+const live = readRegularSafe(path.join(nbDir, ".nb-usage.log"), MAX_LOG_BYTES);
+const prev = readRegularSafe(path.join(nbDir, ".nb-usage.log.1"), MAX_LOG_BYTES);
+const logMissing = !live && !prev;
+let logTruncated = Boolean((live && live.truncated) || (prev && prev.truncated));
+const chunks = [];
+if (prev && (!live || prev.ino !== live.ino || prev.dev !== live.dev)) chunks.push(prev.text);
+if (live) chunks.push(live.text);
+
+let totalRows = 0;
+let oldestTs = Infinity;
+let addedCount = 0;
+let upVotes = 0;
+let downVotes = 0;
+let nearDupCount = 0;
+const addedIds = new Set();
+const downIds = new Set();
+
+for (const chunk of chunks) {
+  for (const rawLine of chunk.split(/\r?\n/)) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (!line.trim()) continue;
+    totalRows++;
+    const cols = line.split("\t");
+    const ts = cols[0] || "";
+    const command = cols[2] || "";
+    const entriesRaw = cols[6] || "";
+    const outcome = cols[7] || "";
+    const collided = cols[8] || "";
+    const note = cols[11] || "";
+    const ms = Date.parse(ts);
+    if (Number.isNaN(ms)) continue;
+    if (ms < oldestTs) oldestTs = ms;
+    if (ms < cutoff) continue;
+
+    const ids = entriesRaw ? entriesRaw.split(",").filter(Boolean) : [];
+    if (command === "add" && outcome === "accepted") {
+      addedCount++;
+      for (const id of ids) addedIds.add(id);
+    }
+    if (outcome === "up") upVotes++;
+    if (outcome === "down") {
+      downVotes++;
+      for (const id of ids) downIds.add(id);
+    }
+    if (collided !== "" || outcome === "dedup-blocked" || outcome === "move-blocked" || /resembles/i.test(note)) {
+      nearDupCount++;
+    }
+  }
+}
+
+const ringShort = !logMissing && (logTruncated || (totalRows >= 5000 && oldestTs > cutoff));
+const totalVotes = upVotes + downVotes;
+
+// Line 1: activity summary
+let line1;
+if (logMissing) {
+  line1 = "1. Activity (24h): usage log missing — no lesson or vote counts available.";
+} else {
+  const shortNote = ringShort ? " (usage log ring may be incomplete)" : "";
+  line1 = `1. Activity (24h): ${addedCount} added, ${totalVotes} votes (${upVotes} up, ${downVotes} down)${shortNote}.`;
+}
+
+// Line 2: up to 3 top newly helpful lessons (added in window, current score >= 2)
+const newlyHelpful = [];
+for (const id of addedIds) {
+  const e = entries.get(id);
+  if (e && e.score >= 2) newlyHelpful.push(e);
+}
+newlyHelpful.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+const top3 = newlyHelpful.slice(0, 3);
+const line2 = top3.length
+  ? "2. Newly helpful: " + top3.map((e) => `[+${e.score}] ${e.shelf}: ${clip(e.text)}`).join(" | ")
+  : "2. Newly helpful: none yet.";
+
+// Line 3: downvoted lessons in window
+const downItems = [];
+for (const id of downIds) {
+  const safeId = stripControls(id).slice(0, 12);
+  const e = entries.get(id);
+  downItems.push(e ? `[${safeId}] ${e.shelf}: ${clip(e.text)}` : `[${safeId}] (evicted/moved)`);
+}
+const line3 = downItems.length
+  ? "3. Downvoted: " + downItems.join(" | ")
+  : "3. Downvoted: none.";
+
+// Line 4: near-duplicates count
+const line4 = `4. Near-duplicates flagged: ${nearDupCount}.`;
+
+// Line 5: backup status
+const line5 = backupOk
+  ? "5. Backup: OK"
+  : "5. Backup: INCOMPLETE — see .nb-backup.log";
+
+const safeDate = /^\d{4}-\d{2}-\d{2}$/.test(datestamp) ? datestamp : new Date().toISOString().slice(0, 10);
+const postcard = [
+  `What your AI learned (${safeDate}):`,
+  line1,
+  line2,
+  line3,
+  line4,
+  line5,
+].join("\n") + "\n";
+
+// Write atomically without following symlinks.
+try {
+  const existing = fs.lstatSync(digestPath);
+  if (!existing.isFile()) process.exit(0);
+} catch (err) {
+  if (!err || err.code !== "ENOENT") process.exit(0);
+}
+const tmpPath = path.join(nbDir, `.nb-digest.txt.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`);
+try {
+  fs.writeFileSync(tmpPath, postcard, { encoding: "utf-8", flag: "wx", mode: 0o600 });
+  try {
+    const existing = fs.lstatSync(digestPath);
+    if (!existing.isFile()) {
+      fs.unlinkSync(tmpPath);
+      process.exit(0);
+    }
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") {
+      fs.unlinkSync(tmpPath);
+      process.exit(0);
+    }
+  }
+  fs.renameSync(tmpPath, digestPath);
+} catch {
+  try { fs.unlinkSync(tmpPath); } catch {}
+}
+
+if (process.env.NB_BACKUP_PRINT_DIGEST === "1" || (downItems.length > 0 && process.stdout.isTTY)) {
+  process.stdout.write(postcard);
+}
+'
+    if [ "$HAS_TIMEOUT" -eq 1 ]; then
+        timeout 10 node -e "$digest_js" "$NB_DIR" "$DATESTAMP" "$backup_ok" 2>>"$LOG_FILE" || true
+    else
+        node -e "$digest_js" "$NB_DIR" "$DATESTAMP" "$backup_ok" 2>>"$LOG_FILE" || true
+    fi
+}
+
+on_exit() {
+    local rc=$?
+    release_git_lock
+    if [ "$STATUS_ENABLED" -eq 1 ] && [ "$STATUS_WRITTEN" -eq 0 ]; then
+        if [ "$rc" -ne 0 ] && [ "$STATUS_COMMIT_RC" -eq 0 ] && [ "$STATUS_PUSH_RC" -eq 0 ]; then
+            STATUS_COMMIT_RC="$rc"
+        fi
+        write_backup_status "$STATUS_COMMIT_RC" "$STATUS_PUSH_RC"
+    fi
+}
+trap on_exit EXIT
 
 # Reclaim a stale `.nb-git.lock` using the same owner-token + `reap`-mutex
 # protocol as nb-git-wrapper.mjs and src/notebook.ts (issue #624).
@@ -659,9 +977,11 @@ in_progress_reason() {
 INP_RC=0
 INPROGRESS="$(in_progress_reason)" || INP_RC=$?
 if [ "$INP_RC" -eq 0 ]; then
+    STATUS_COMMIT_RC=1
     log "MERGE IN PROGRESS (${INPROGRESS}) — resolve it, then rerun; commit and push skipped"
     exit 1
 elif [ "$INP_RC" -eq 2 ]; then
+    STATUS_COMMIT_RC=124
     log "IN-PROGRESS CHECK TIMED OUT after ${GIT_META_TIMEOUT}s — commit and push skipped"
     exit 1
 fi
@@ -674,10 +994,12 @@ if acquire_git_lock; then
     INP_RC=0
     INPROGRESS="$(in_progress_reason)" || INP_RC=$?
     if [ "$INP_RC" -eq 0 ]; then
+        STATUS_COMMIT_RC=1
         log "MERGE IN PROGRESS (${INPROGRESS}) — resolve it, then rerun; commit and push skipped"
         release_git_lock
         exit 1
     elif [ "$INP_RC" -eq 2 ]; then
+        STATUS_COMMIT_RC=124
         log "IN-PROGRESS CHECK TIMED OUT after ${GIT_META_TIMEOUT}s — commit and push skipped"
         release_git_lock
         exit 1
@@ -690,10 +1012,16 @@ if acquire_git_lock; then
     # or breaks idempotency on stores whose `.gitignore` predates issue #624.
     run_git_timed add -A -- . ':(exclude).nb-git.lock' ':(exclude).nb-git.lock.stale.*' 2>>"$LOG_FILE" || ADD_RC=$?
     if [ "$ADD_RC" -eq 124 ]; then
+        run_git_meta reset -q 2>>"$LOG_FILE" || true
+        COMMIT_FAILED=1
+        STATUS_COMMIT_RC="$ADD_RC"
         log "ADD TIMED OUT after ${GIT_OP_TIMEOUT}s — commit and push skipped"
         release_git_lock
         exit 1
     elif [ "$ADD_RC" -ne 0 ]; then
+        run_git_meta reset -q 2>>"$LOG_FILE" || true
+        COMMIT_FAILED=1
+        STATUS_COMMIT_RC="$ADD_RC"
         log "ADD FAILED — see log; commit and push skipped"
         release_git_lock
         exit 1
@@ -701,6 +1029,9 @@ if acquire_git_lock; then
     DIFF_RC=0
     run_git_timed diff --cached --quiet 2>>"$LOG_FILE" || DIFF_RC=$?
     if [ "$DIFF_RC" -ne 0 ] && [ "$DIFF_RC" -ne 1 ]; then
+        run_git_meta reset -q 2>>"$LOG_FILE" || true
+        COMMIT_FAILED=1
+        STATUS_COMMIT_RC="$DIFF_RC"
         log "DIFF FAILED (exit ${DIFF_RC}) — see log; commit and push skipped"
         release_git_lock
         exit 1
@@ -712,11 +1043,15 @@ if acquire_git_lock; then
             log "committed straggler changes"
         elif [ "$COMMIT_RC" -eq 124 ]; then
             run_git_meta reset -q 2>>"$LOG_FILE" || true
+            COMMIT_FAILED=1
+            STATUS_COMMIT_RC=124
             log "COMMIT TIMED OUT after ${GIT_OP_TIMEOUT}s — push skipped"
             release_git_lock
             exit 1
         elif [ -z "$(run_git_meta config user.email 2>/dev/null)" ] || [ -z "$(run_git_meta config user.name 2>/dev/null)" ]; then
             run_git_meta reset -q 2>>"$LOG_FILE" || true
+            COMMIT_FAILED=1
+            STATUS_COMMIT_RC="$COMMIT_RC"
             # The quick-start versioning setup is `git init` only
             # (docs/harness-setup.md#git-versioning) and never sets a commit
             # identity. On a host with no global user.email/user.name — common in
@@ -728,13 +1063,19 @@ if acquire_git_lock; then
             log "COMMIT FAILED: no git identity — set user.email and user.name to enable versioning, e.g. git -C \"${NB_DIR}\" config user.email you@example.com && git -C \"${NB_DIR}\" config user.name \"Your Name\""
         else
             run_git_meta reset -q 2>>"$LOG_FILE" || true
+            COMMIT_FAILED=1
+            STATUS_COMMIT_RC="$COMMIT_RC"
             log "COMMIT FAILED — see log"
         fi
     fi
     release_git_lock
 elif [ "$GIT_LOCK_FAIL" = unwritable ]; then
+    COMMIT_FAILED=1
+    STATUS_COMMIT_RC=1
     log "cannot create git lock ${GIT_LOCK} (notebooks directory not writable?); skipping straggler commit"
 else
+    COMMIT_FAILED=1
+    STATUS_COMMIT_RC=1
     log "git lock ${GIT_LOCK} busy after ${GIT_LOCK_ELAPSED}s; skipping straggler commit (will retry next run)"
 fi
 
@@ -765,10 +1106,20 @@ if [ -z "$CFG_REMOTE" ] && [ "$BRANCH" != "HEAD" ]; then
     CFG_REMOTE="$(git config --get "branch.${BRANCH}.remote" 2>/dev/null || true)"
 fi
 if [ -z "$CFG_REMOTE" ] && [ -z "$REMOTES" ]; then
+    if [ "$COMMIT_FAILED" -eq 1 ]; then
+        log "BACKUP INCOMPLETE — commit failed (no git remote configured)"
+        write_backup_status "$STATUS_COMMIT_RC" "$STATUS_PUSH_RC"
+        write_digest 0
+        exit 1
+    fi
     log "no git remote configured — commits retained locally, nothing pushed"
+    write_backup_status "$STATUS_COMMIT_RC" "$STATUS_PUSH_RC"
+    write_digest 1
     exit 0
 fi
 if [ "$BRANCH" = "HEAD" ]; then
+    PUSH_FAILED=1
+    STATUS_PUSH_RC=1
     log "DETACHED HEAD — refusing to push HEAD; check out a branch and rerun"
     exit 1
 fi
@@ -779,6 +1130,8 @@ elif git remote get-url origin >/dev/null 2>&1; then
 elif [ "$(printf '%s\n' "$REMOTES" | wc -l | tr -d ' ')" -eq 1 ]; then
     REMOTE="$REMOTES"
 else
+    PUSH_FAILED=1
+    STATUS_PUSH_RC=1
     log "no origin or tracking remote configured for ${BRANCH} — commits retained locally, nothing pushed"
     exit 1
 fi
@@ -834,9 +1187,31 @@ else
     push() { git push --quiet -- "$REMOTE" "refs/heads/${BRANCH}"; }
 fi
 
-if push 2>>"$LOG_FILE"; then
+PUSH_RC=0
+push 2>>"$LOG_FILE" || PUSH_RC=$?
+if [ "$PUSH_RC" -ne 0 ]; then
+    PUSH_FAILED=1
+    STATUS_PUSH_RC="$PUSH_RC"
+fi
+
+if [ "$COMMIT_FAILED" -eq 0 ] && [ "$PUSH_FAILED" -eq 0 ]; then
     log "pushed ${BRANCH} OK"
+    EXIT_RC=0
+    DIGEST_OK=1
+elif [ "$COMMIT_FAILED" -eq 1 ] && [ "$PUSH_FAILED" -eq 0 ]; then
+    log "BACKUP INCOMPLETE — commit failed (prior commits pushed)"
+    EXIT_RC=1
+    DIGEST_OK=0
+elif [ "$COMMIT_FAILED" -eq 1 ] && [ "$PUSH_FAILED" -eq 1 ]; then
+    log "BACKUP INCOMPLETE — commit failed and push failed"
+    EXIT_RC=1
+    DIGEST_OK=0
 else
     log "PUSH FAILED — local commits retained, will retry next run"
-    exit 1
+    EXIT_RC=1
+    DIGEST_OK=0
 fi
+
+write_backup_status "$STATUS_COMMIT_RC" "$STATUS_PUSH_RC"
+write_digest "$DIGEST_OK"
+exit "$EXIT_RC"

@@ -156,6 +156,7 @@ function main() {
   // `nb`'s own warnings (a bad NB_RETRO_EXTRA_PROMPT, a skipped shelf) go to the hook log.
   if (r && r.stderr) process.stderr.write(r.stderr);
   let text = r && !r.error && r.status === 0 ? r.stdout : '';
+  const off = /^(0|false|no|off)$/i.test((process.env.NB_ENABLED ?? '').trim());
   if (!r || r.error || r.status !== 0) {
     const why = !nb
       ? (resolved.error ?? 'nb was not found')
@@ -168,7 +169,6 @@ function main() {
             : `nb exited ${r.status}`;
     process.stderr.write(`nb-claude-hook: ${why}\n`);
     // A start hook says so to the model, which can tell the user; a Stop hook stays quiet.
-    const off = /^(0|false|no|off)$/i.test((process.env.NB_ENABLED ?? '').trim());
     if (event !== 'stop' && !off) {
       // Inside the plugin the program ships with it: the user is told to reinstall, or that it was slow.
       // Outside, the text is what it always was.
@@ -177,6 +177,13 @@ function main() {
           ? 'agent-notebook: the notebook took too long to start; it will try again next chat.\n'
           : 'agent-notebook: the notebook could not start. Tell the user: reinstall agent-notebook.\n'
         : `agent-notebook: the ${event} hook could not load the notebook index (${why}). Tell the user: install or update agent-notebook (npm i -g agent-notebook), or point NB_BIN at nb.\n`;
+    }
+  }
+
+  if (event === 'session-start' && !off) {
+    const warning = checkBackupHealth(env);
+    if (warning !== '') {
+      text = text === '' ? warning : `${text.replace(/\r?\n$/, '')}\n${warning}`;
     }
   }
 
@@ -468,5 +475,122 @@ function mentionsCopiedHooks() {
     }
   } catch {
     return true;
+  }
+}
+
+/**
+ * Quiet SessionStart smoke alarm for git-backed notebooks: reads only local files
+ * (`.git` lockfiles and `.nb-backup.status`), never spawns subprocesses or hits the
+ * network, emits nothing when healthy or unconfigured, and returns one calm
+ * fixed-template sentence with validated numbers/dates when stuck.
+ */
+function checkBackupHealth(env = process.env, nowMs = Date.now()) {
+  try {
+    const rawDir = (env.NB_DIR ?? '').trim();
+    let nbDir;
+    if (rawDir === '') {
+      nbDir = join(homedir(), '.agent-notebook', 'notebooks');
+    } else if (rawDir === '~') {
+      nbDir = homedir();
+    } else if (rawDir.startsWith('~/') || (process.platform === 'win32' && rawDir.startsWith('~\\'))) {
+      nbDir = join(homedir(), rawDir.slice(2));
+    } else {
+      nbDir = isAbsolute(rawDir) ? rawDir : resolve(rawDir);
+    }
+
+    // Read a small regular file safely without following symlinks or blocking on FIFOs.
+    const readSmallRegular = (file, maxBytes) => {
+      let st;
+      try {
+        st = lstatSync(file);
+      } catch {
+        return null;
+      }
+      if (!st.isFile() || st.size > maxBytes) return null;
+      const fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOFOLLOW ?? 0));
+      try {
+        const fst = fstatSync(fd);
+        if (!fst.isFile() || fst.size > maxBytes) return null;
+        const buf = Buffer.alloc(fst.size);
+        let got = 0;
+        while (got < buf.length) {
+          const n = readSync(fd, buf, got, buf.length - got, got);
+          if (n === 0) break;
+          got += n;
+        }
+        return buf.toString('utf-8', 0, got);
+      } finally {
+        closeSync(fd);
+      }
+    };
+
+    // Resolve .git directory (handles both directory and linked-worktree gitdir: file).
+    const dotGit = join(nbDir, '.git');
+    let gitSt;
+    try {
+      gitSt = lstatSync(dotGit);
+    } catch {
+      return '';
+    }
+    let gitDir = null;
+    if (gitSt.isDirectory()) {
+      gitDir = dotGit;
+    } else if (gitSt.isFile()) {
+      const content = readSmallRegular(dotGit, 4096);
+      if (content === null) return '';
+      const firstLine = content.split(/\r?\n/, 1)[0] ?? '';
+      const m = /^gitdir:\s*(.+?)\s*$/.exec(firstLine);
+      if (!m) return '';
+      const candidate = isAbsolute(m[1]) ? m[1] : resolve(nbDir, m[1]);
+      try {
+        if (statSync(candidate).isDirectory()) gitDir = candidate;
+      } catch {
+        return '';
+      }
+    } else {
+      return '';
+    }
+
+    // 1. Check stale git lockfiles (>15 min untouched).
+    if (gitDir !== null) {
+      const STALE_MS = 15 * 60 * 1000;
+      let oldest = null;
+      for (const rel of ['index.lock', 'HEAD.lock', 'logs/HEAD.lock']) {
+        const lockPath = join(gitDir, ...rel.split('/'));
+        let st;
+        try {
+          st = lstatSync(lockPath);
+        } catch {
+          continue;
+        }
+        if (!st.isFile()) continue;
+        const ageMs = nowMs - st.mtimeMs;
+        if (ageMs > STALE_MS && (oldest === null || ageMs > oldest.ageMs)) {
+          oldest = { name: `.git/${rel}`, mins: Math.floor(ageMs / 60000), ageMs };
+        }
+      }
+      if (oldest !== null) {
+        return `Backup warning: a leftover lock file (${oldest.name}, untouched for ${oldest.mins} min) may be blocking notebook backups. Verify no git process is running before removing it.\n`;
+      }
+    }
+
+    // 2. Check .nb-backup.status receipt (strictly validated; never echo raw free text).
+    const statusText = readSmallRegular(join(nbDir, '.nb-backup.status'), 1024);
+    if (statusText === null) return '';
+    const match = /^(\d{4}-\d{2}-\d{2})T[\d:.]+(?:Z|[+-]\d{2}:?\d{2})\tcommit_rc=(-?\d+)\tpush_rc=(-?\d+)\tdirty=(\d+)\r?\n?$/.exec(statusText);
+    if (!match) return '';
+    const date = match[1];
+    const commitRc = Number.parseInt(match[2], 10);
+    const pushRc = Number.parseInt(match[3], 10);
+    const dirty = Number.parseInt(match[4], 10);
+    if (!Number.isFinite(commitRc) || !Number.isFinite(pushRc) || !Number.isFinite(dirty) || dirty < 0) return '';
+    if (commitRc !== 0 || pushRc !== 0) {
+      const safeLogPath = join(nbDir, '.nb-backup.log').replace(/[\x00-\x1f\x7f]/g, '?');
+      const fileWord = dirty === 1 ? 'file' : 'files';
+      return `Backup warning: your notebook has not saved changes cleanly (last backup failed on ${date}; ${dirty} unsaved ${fileWord}). Check ${safeLogPath}.\n`;
+    }
+    return '';
+  } catch {
+    return '';
   }
 }

@@ -108,32 +108,35 @@ describe('nb-backup.sh refuses to conclude a conflicted merge/rebase (issue #399
     expect(remoteReview()).toBe(before);
   });
 
-  test('git add -A failure skips commit and push and releases lock', () => {
+  test('git add -A failure skips commit and push, unstages partial staging, and releases lock', () => {
     writeFileSync(join(a, 'review.md'), '+1\tbase\n');
     git(a, 'add', '-A');
     git(a, 'commit', '-qm', 'init');
     git(a, 'push', '-q', 'origin', 'main');
     const before = remoteReview();
     writeFileSync(join(a, 'review.md'), '+1\tchanged\n');
+    writeFileSync(join(a, 'partial.md'), '+1\tpartial\n');
     const binDir = join(tmp, 'bin-add');
     mkdirSync(binDir);
     const realGit = git(tmp, '--exec-path').stdout.trim() ? spawnSync('which', ['git'], { encoding: 'utf-8' }).stdout.trim() : 'git';
-    writeFileSync(join(binDir, 'git'), `#!/bin/sh\nif [ "$1" = "add" ] && [ "$2" = "-A" ]; then exit 128; fi\nexec "${realGit}" "$@"\n`);
+    // Stage one file first, then exit 128 to simulate partial staging before git add -A fails (#724).
+    writeFileSync(join(binDir, 'git'), `#!/bin/sh\nif [ "$1" = "add" ] && [ "$2" = "-A" ]; then "${realGit}" add partial.md; exit 128; fi\nexec "${realGit}" "$@"\n`);
     chmodSync(join(binDir, 'git'), 0o755);
     const r = spawnSync('bash', [script], {
       env: isolatedEnv(a, { PATH: `${binDir}:${process.env.PATH ?? ''}` }),
       encoding: 'utf-8',
     });
     const log = readFileSync(join(a, '.nb-backup.log'), 'utf-8');
-    expect(r.status).not.toBe(0);
+    expect(r.status).toBe(1);
     expect(log).toContain('ADD FAILED');
     expect(log).not.toContain('committed straggler');
     expect(log).not.toContain('pushed');
+    expect(git(a, 'diff', '--cached', '--name-only').stdout.trim()).toBe('');
     expect(existsSync(join(a, '.nb-git.lock'))).toBe(false);
     expect(remoteReview()).toBe(before);
   });
 
-  test('git diff --cached --quiet non-1 exit skips commit and push and releases lock', () => {
+  test('git diff --cached --quiet non-1 exit skips commit and push, unstages changes, and releases lock', () => {
     writeFileSync(join(a, 'review.md'), '+1\tbase\n');
     git(a, 'add', '-A');
     git(a, 'commit', '-qm', 'init');
@@ -150,10 +153,11 @@ describe('nb-backup.sh refuses to conclude a conflicted merge/rebase (issue #399
       encoding: 'utf-8',
     });
     const log = readFileSync(join(a, '.nb-backup.log'), 'utf-8');
-    expect(r.status).not.toBe(0);
+    expect(r.status).toBe(1);
     expect(log).toContain('DIFF FAILED (exit 128)');
     expect(log).not.toContain('committed straggler');
     expect(log).not.toContain('pushed');
+    expect(git(a, 'diff', '--cached', '--name-only').stdout.trim()).toBe('');
     expect(existsSync(join(a, '.nb-git.lock'))).toBe(false);
     expect(remoteReview()).toBe(before);
   });
