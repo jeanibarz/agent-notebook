@@ -42,7 +42,11 @@ function statusLayout(r: LayoutRead): StatusLayout | null {
 }
 
 export function handleConfig(call: InspectCall): void {
-  const { sharedDir, place, json, cwd, layout: layoutRead } = call;
+  const { sharedDir, place, args, json, cwd, layout: layoutRead } = call;
+  const extraOperand = args.slice(1)[0];
+  if (extraOperand !== undefined) {
+    throw new NbError('bad_args', `unexpected extra argument "${escapeDiskName(extraOperand)}" for \`nb config\``);
+  }
   // Read-only introspection (issue #188): print every effective, post-clamp
   // tunable as `name=value`, each read from the SAME live getter the hot
   // path uses, so an operator never has to re-derive a value by hand from

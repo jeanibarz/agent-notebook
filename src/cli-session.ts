@@ -478,7 +478,11 @@ function cleanHookLabel(raw: string): string {
 }
 
 export function handleEnabled(call: SessionCall): CommandOutcome {
-  const { flagArgs, json } = call;
+  const { flagArgs, operands, json } = call;
+  const extraOperand = flagArgs.slice(1).filter((a) => a !== '--why').concat(operands)[0];
+  if (extraOperand !== undefined) {
+    throw new NbError('bad_args', `unexpected extra argument "${escapeDiskName(extraOperand)}" for \`nb enabled\``);
+  }
   // Per-repository on/off (issue #514): resolve NB_ENABLED, then
   // `git config nb.enabled` in the working directory, then the default (on).
   // Read-only and fail-open. The hooks compare stdout to the literal word
@@ -497,7 +501,11 @@ export function handleEnabled(call: SessionCall): CommandOutcome {
 }
 
 export function handleProject(call: SessionCall): CommandOutcome {
-  const { flagArgs, json } = call;
+  const { flagArgs, operands, json } = call;
+  const extraOperand = flagArgs.slice(1).filter((a) => a !== '--why').concat(operands)[0];
+  if (extraOperand !== undefined) {
+    throw new NbError('bad_args', `unexpected extra argument "${escapeDiskName(extraOperand)}" for \`nb project\``);
+  }
   // The project name of this directory (issue #540, FR-PROJECT-001):
   // NB_PROJECT_SLUG, then the origin remote, then the repository folder.
   // Read-only; exit 0 in every runtime state. The plain output is the name
