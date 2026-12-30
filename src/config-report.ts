@@ -482,16 +482,19 @@ export function messagesReport(input: MessagesReportInput): MessagesReport | nul
       return false;
     }
   };
-  // nb retro omits NB_RETRO_EXTRA_PROMPT whenever no project name is found (loop.ts).
-  const extraNeedsProject = extra.set && extra.why === null && proj.fills === '';
-  const duplicate = !extraNeedsProject && (dup(rset.global) || dup(rset.project));
+  // nb retro omits NB_RETRO_EXTRA_PROMPT when empty/whitespace-only or when no project name is found (loop.ts).
+  const extraEmpty = extra.set && extra.why === null && extraText === '';
+  const extraNeedsProject = extra.set && extra.why === null && !extraEmpty && proj.fills === '';
+  const duplicate = !extraNeedsProject && !extraEmpty && (dup(rset.global) || dup(rset.project));
   const extraRow = !extra.set
     ? 'retro.env=-  (NB_RETRO_EXTRA_PROMPT is not set)'
     : extra.why !== null
       ? `retro.env=${escapeDiskName(extra.path)}  (env NB_RETRO_EXTRA_PROMPT, not used: ${extra.why})`
-      : extraNeedsProject
-        ? `retro.env=${escapeDiskName(extra.path)}  (env NB_RETRO_EXTRA_PROMPT, not added here: no project name found; ${[...extraText].length} character${[...extraText].length === 1 ? '' : 's'})`
-        : `retro.env=${escapeDiskName(extra.path)}  (env NB_RETRO_EXTRA_PROMPT, in force, ${[...extraText].length} character${[...extraText].length === 1 ? '' : 's'}; added after the message files${duplicate ? '; the nudge carries it twice' : ''})`;
+      : extraEmpty
+        ? `retro.env=${escapeDiskName(extra.path)}  (env NB_RETRO_EXTRA_PROMPT, not used: file is empty)`
+        : extraNeedsProject
+          ? `retro.env=${escapeDiskName(extra.path)}  (env NB_RETRO_EXTRA_PROMPT, not added here: no project name found; ${[...extraText].length} character${[...extraText].length === 1 ? '' : 's'})`
+          : `retro.env=${escapeDiskName(extra.path)}  (env NB_RETRO_EXTRA_PROMPT, in force, ${[...extraText].length} character${[...extraText].length === 1 ? '' : 's'}; added after the message files${duplicate ? '; the nudge carries it twice' : ''})`;
   const noProjectFile = (kind: 'brief' | 'retro', f: MessageFile | null, tag: (f: MessageFile, n: string) => string): string =>
     f === null
       ? `${kind}.project=-  (${proj.why}${kind === 'retro' && proj.fills !== '' ? '; it still fills {project}' : ''})`
@@ -528,7 +531,11 @@ export function messagesReport(input: MessagesReportInput): MessagesReport | nul
           ? { status: 'unset' }
           : extra.why !== null
             ? { status: 'refused', path: extra.path, reason: extra.why }
-            : { status: 'used', path: extra.path, chars: [...extraText].length, duplicate },
+            : extraEmpty
+              ? { status: 'refused', path: extra.path, reason: 'file is empty' }
+              : extraNeedsProject
+                ? { status: 'needs-project', path: extra.path, chars: [...extraText].length }
+                : { status: 'used', path: extra.path, chars: [...extraText].length, duplicate },
       },
       ignored: listing.ignored,
       ignoredTotal: listing.ignoredTotal,

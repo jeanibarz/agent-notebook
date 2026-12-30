@@ -212,7 +212,7 @@ export function handleShow(call: EntryCall): CommandOutcome {
       // Print the one-line description (if any) as a header above the lessons,
       // so a reader sees what the notebook is *for* before its contents.
       const descRaw = getMetaValue(metaLines, DESC_KEY);
-      const desc = descRaw === null ? null : stripLineControls(descRaw).trim();
+      const desc = descRaw === null ? null : stripLineControls(descRaw).trim() || null;
       if (desc) process.stdout.write(`# desc: ${desc}\n`);
       // A shelf that was never created (e.g. a typo) must not read as a real
       // empty notebook — that would mislead (DP-5, issue #166). Say "no
@@ -567,7 +567,7 @@ export async function handleDescribe(call: EntryCall): Promise<CommandOutcome> {
       process.stderr.write(`nb describe: ignoring ${ignored} in read mode (pass a description to set it)\n`);
     }
     const descRaw = getDescription(dir, shelf);
-    const desc = descRaw === null ? null : stripLineControls(descRaw).trim();
+    const desc = descRaw === null ? null : stripLineControls(descRaw).trim() || null;
     if (json) process.stdout.write(JSON.stringify({ role: shelf, shelf, desc, set: false }) + '\n');
     else if (desc) process.stdout.write(desc + '\n');
     else process.stderr.write(`no description set for shelf "${escapeDiskName(shelf)}" — set one with \`nb describe ${escapeDiskName(shelf)} "<text>"\`\n`);

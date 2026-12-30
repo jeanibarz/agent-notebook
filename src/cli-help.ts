@@ -279,8 +279,12 @@ export function scopedHelp(cmd: string): string | null {
     return m !== null && tokens.includes(m[1]);
   });
   const bullets = HELP.slice(notesStart + 'notes:\n'.length, docsStart).split(/\n(?= {2}- )/);
-  const word = new RegExp(`(^|[^\\w-])${cmd}([^\\w-]|$)`);
-  const notes = bullets.filter((b) => word.test(b.split('\n')[0]!));
+  const esc = cmd.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // Match command references (`` `nb <cmd> ``, `` `<cmd>` ``, or slash-joined
+  // command lists like `add/vote/rm/merge/...`) rather than bare English words
+  // such as "path" in `nb search`'s note (#710).
+  const cmdRef = new RegExp(`\`nb ${esc}(?=[\\s\`])|\`${esc}(?=[\\s\`])|(?:^|[\\s/])${esc}/|/${esc}(?=[\\s/]|$)`);
+  const notes = bullets.filter((b) => cmdRef.test(b.split('\n')[0]!));
   return [
     `nb ${cmd} — usage:`,
     ...usage,

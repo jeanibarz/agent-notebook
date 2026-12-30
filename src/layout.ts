@@ -94,6 +94,8 @@ export interface DefaultOutcome {
   shelvesStay: boolean;
   /** The folder has no project name the notebook can tell apart (no git, no remote). */
   noProject: boolean;
+  /** `own`: reason `placeRefusal` refused creating an own folder for this project (#707). */
+  ownRefused?: string | null;
 }
 
 /** The one plain sentence `nb place default <value>` prints for an assistant to relay. It always ends with the way back. */
@@ -114,6 +116,7 @@ export function defaultDone(value: Layout, o: DefaultOutcome): string {
     parts.push('Notes already kept stay where they are.');
   }
   if (o.noProject) parts.push('This folder is not a project the notebook can tell apart, so its notes stay in the shared notebook.');
+  if (o.ownRefused) parts.push(`This project stays in the shared notebook because ${o.ownRefused.replace(/\.$/, '')}.`);
   if (o.nbDirSet) parts.push('Your notes are kept in the folder NB_DIR names here, so this choice applies only where NB_DIR is not set.');
   parts.push('To go back, just ask.');
   return parts.join(' ') + '\n';

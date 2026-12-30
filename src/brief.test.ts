@@ -455,6 +455,22 @@ describe('nb brief validation, trimming and Unicode safety', () => {
     expect(r.out).not.toContain('  s249@acme  ');
     expect(r.out).toMatch(/# \d+ more notebooks not shown \(this index is capped at 4000 characters\) — nb list --limit 250/);
   });
+
+  test('layered nb brief uses listing.total instead of hardcoded 1000 when total > 1000 (#707)', () => {
+    for (let i = 0; i < 1002; i++) writeFileSync(join(store, `s${String(i).padStart(4, '0')}.md`), `+1\tlesson ${i}\n`);
+    const r = nb(['brief'], { NB_PROJECT_SLUG: 'myproj' });
+    expect(r.code).toBe(0);
+    expect(r.out).toContain('`nb list --limit 1002` shows all');
+    expect(r.out).not.toContain('`nb list --limit 1000`');
+  });
+
+  test('flat nb brief truncates description by code points before escaping so \\u000b is never split (#709)', () => {
+    shelf('vt', 1, `${'a'.repeat(77)}\x0bb`);
+    const r = nb(['brief']);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain(`${'a'.repeat(77)}\\u000bb`);
+    expect(r.out).not.toMatch(/\\u[0-9a-f]{0,3}…/i);
+  });
 });
 
 describe('git spawn memoization on brief and retro hot paths (issue #628)', () => {

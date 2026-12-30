@@ -197,7 +197,11 @@ export function handleStats(call: QueryCall): CommandOutcome {
     );
   }
   const windowMs = sawSince ? parseWindowMs(sinceVal) : undefined;
-  const maybeShelf = positional[0] ?? operands[0];
+  const statsOperands = positional.concat(operands);
+  if (statsOperands.length > 1) {
+    throw new NbError('bad_args', `unexpected extra argument "${escapeDiskName(statsOperands[1]!)}" for \`nb stats\``);
+  }
+  const maybeShelf = statsOperands[0];
   setShelf(maybeShelf ?? '-');
   // Compute the report once: both the --json dump and the human render
   // consume it, and the --exit-code gate reads its anomaly count.
@@ -250,7 +254,11 @@ export function handleStats(call: QueryCall): CommandOutcome {
 }
 
 export function handleDoctor(call: QueryCall): CommandOutcome {
-  const { dir, flagArgs, json } = call;
+  const { dir, flagArgs, operands, json } = call;
+  const extraOperand = flagArgs.slice(1).filter((a) => a !== '--exit-code').concat(operands)[0];
+  if (extraOperand !== undefined) {
+    throw new NbError('bad_args', `unexpected extra argument "${escapeDiskName(extraOperand)}" for \`nb doctor\``);
+  }
   // Strictly read-only (issue #338): no lock, no shelf write; the shared
   // `finally` still appends its one standard usage row (shelf column `-`).
   // Like `stats --exit-code`, the gate is opt-in: without the flag the

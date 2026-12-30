@@ -6529,4 +6529,67 @@ describe('CLI flag parsing, -- terminator, concurrent runNbCli context, and merg
     expect(r.err).not.toContain('evil');
     expect(r.err).not.toContain('\x1b');
   });
+
+  test('nb stats header collapses raw newline in shelf operand (#709)', async () => {
+    const r = await run(['stats', 'foo\nFORGED']);
+    expect(r.code).toBe(0);
+    const firstLine = r.out.split('\n')[0]!;
+    expect(firstLine).toContain('shelf foo FORGED,');
+    expect(r.out).not.toContain('\nFORGED');
+  });
+
+  test('describe - multi-line stdin, extra positionals, unknown cmd .nb.json, and scopedHelp path (#710)', async () => {
+    // 1. Multi-line stdin for describe names description (not lesson).
+    const ml = await run(['describe', 'demo', '-'], 'line1\nline2\n');
+    expect(ml.code).toBe(1);
+    expect(ml.err).toContain('a description is one line');
+    expect(ml.err).toContain('pass the description as a single quoted argument');
+    expect(ml.err).not.toContain('a lesson is one line');
+
+    // 2. stats rejects extra positionals and does not let "" mask a post-`--` shelf.
+    const statsMasked = await run(['stats', '--json', '', '--', 'a']);
+    expect(statsMasked.code).toBe(1);
+    expect(statsMasked.err).toContain('unexpected extra argument "a" for `nb stats`');
+    const statsExtra = await run(['stats', 'a', 'b']);
+    expect(statsExtra.code).toBe(1);
+    expect(statsExtra.err).toContain('unexpected extra argument "b" for `nb stats`');
+
+    // 3. doctor, config, enabled, project, and completion reject surplus positionals.
+    for (const [args, cmdName] of [
+      [['doctor', 'x'], 'doctor'],
+      [['config', 'x'], 'config'],
+      [['enabled', 'x'], 'enabled'],
+      [['project', 'x'], 'project'],
+      [['completion', 'bash', 'x'], 'completion'],
+    ] as const) {
+      const r = await run([...args]);
+      expect(r.code, cmdName).toBe(1);
+      expect(r.err, cmdName).toContain(`unexpected extra argument "x" for \`nb ${cmdName}\``);
+    }
+
+    // 4. Unknown command skips readNbJson and emits no .nb.json warning.
+    writeFileSync(join(dir, '.nb.json'), '{bad', 'utf-8');
+    const bogus = await run(['boguscmd']);
+    expect(bogus.code).toBe(2);
+    expect(bogus.err).not.toContain('.nb.json');
+    expect(bogus.err).toContain('unknown command "boguscmd"');
+
+    // 5. scopedHelp('path') does not pull in nb search's unrelated note.
+    const pathHelp = scopedHelp('path')!;
+    expect(pathHelp).not.toContain('nb search');
+    expect(pathHelp).not.toContain('notes:');
+    expect(scopedHelp('list')!).toContain('`nb list`');
+    expect(scopedHelp('ls')!).toContain('`nb list`');
+  });
+
+  test('nb describe read mode --json normalizes whitespace- and invisible-only # desc: to null (#716)', async () => {
+    writeFileSync(join(dir, 'ws.md'), '# desc:    \n+1\tlesson\n', 'utf-8');
+    writeFileSync(join(dir, 'zw.md'), '# desc: \u200b\t\n+1\tlesson\n', 'utf-8');
+    const ws = await run(['describe', 'ws', '--json']);
+    const zw = await run(['describe', 'zw', '--json']);
+    expect(ws.code).toBe(0);
+    expect(zw.code).toBe(0);
+    expect(JSON.parse(ws.out)).toEqual({ role: 'ws', shelf: 'ws', desc: null, set: false });
+    expect(JSON.parse(zw.out)).toEqual({ role: 'zw', shelf: 'zw', desc: null, set: false });
+  });
 });

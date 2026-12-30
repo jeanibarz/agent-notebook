@@ -23,7 +23,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { isWindowsDeviceName, placeRefusal, resolvePlace, sharedWriteRefusal, type Place } from './place.js';
+import { canWriteSharedUsage, isWindowsDeviceName, placeRefusal, resolvePlace, sharedWriteRefusal, type Place } from './place.js';
 import { setCallNoCreateDir, setLockTestHook, withLock } from './notebook.js';
 import { appendUsage } from './usage.js';
 import { runNbCli } from './cli.js';
@@ -717,5 +717,177 @@ describe('symlinked or foreign .agent-notebook parent rejected by scanProjects (
     expect(place({}, st(), tmp, 999_999).p.kind).toBe('own');
     overrideUid.set(parent, 888_888);
     expect(place({}, st(), tmp, 999_999).p).toMatchObject({ kind: 'unknown', dir: null, reason: `the folder ${parent} could not be read (owned by another user)` });
+  });
+
+  test.skipIf(isWin)('symlinked or foreign-owned ~/.agent-notebook or projects/ refuses without creating dirs or writing .nb-usage.log (issue #705)', () => {
+    // 1. Symlinked ~/.agent-notebook via built CLI.
+    const realNb = join(tmp, 'real-nb');
+    const symHome = join(tmp, 'sym-home');
+    mkdirSync(realNb, { recursive: true });
+    mkdirSync(symHome, { recursive: true });
+    symlinkSync(realNb, join(symHome, '.agent-notebook'));
+    const env = { ...process.env };
+    for (const k of Object.keys(env)) if (k.startsWith('NB_') || k.startsWith('GIT_')) delete env[k];
+    const r = spawnSync(process.execPath, [CLI, 'add', 'tips', 'nope'], {
+      cwd: tmp,
+      env: { ...env, HOME: symHome, USERPROFILE: symHome, NB_PROJECT_SLUG: 'demo', TERM: 'dumb' },
+      encoding: 'utf-8',
+      timeout: 20_000,
+    });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('could not tell which notebook this project uses');
+    expect(r.stderr).toContain('a symbolic link');
+    expect(readdirSync(realNb)).toEqual([]);
+
+    // 2. Symlinked projects/ via built CLI.
+    const realProjects = join(tmp, 'real-projects');
+    const projHome = join(tmp, 'proj-home');
+    mkdirSync(realProjects, { recursive: true });
+    mkdirSync(join(projHome, '.agent-notebook'), { recursive: true });
+    symlinkSync(realProjects, join(projHome, '.agent-notebook', 'projects'));
+    const r2 = spawnSync(process.execPath, [CLI, 'add', 'tips', 'nope'], {
+      cwd: tmp,
+      env: { ...env, HOME: projHome, USERPROFILE: projHome, NB_PROJECT_SLUG: 'demo', TERM: 'dumb' },
+      encoding: 'utf-8',
+      timeout: 20_000,
+    });
+    expect(r2.status).toBe(1);
+    expect(r2.stderr).toContain('a symbolic link');
+    expect(existsSync(join(projHome, '.agent-notebook', 'notebooks'))).toBe(false);
+
+    // 3. canWriteSharedUsage: false on symlink/foreign parent or projects/, true on git/cwd unknown.
+    const symPlace: Place = {
+      kind: 'unknown', dir: null, shared: join(symHome, '.agent-notebook', 'notebooks'),
+      projectsDir: join(symHome, '.agent-notebook', 'projects'), project: null, reason: 'sym', folders: [],
+    };
+    expect(canWriteSharedUsage(symPlace)).toBe(false);
+
+    const parent = join(home, '.agent-notebook');
+    mkdirSync(projects, { recursive: true });
+    overrideUid.set(parent, 888_888);
+    const foreignParent: Place = {
+      kind: 'unknown', dir: null, shared, projectsDir: projects, project: null, reason: 'foreign', folders: [],
+    };
+    expect(canWriteSharedUsage(foreignParent, 999_999)).toBe(false);
+    overrideUid.set(parent, 999_999);
+    overrideUid.set(projects, 888_888);
+    expect(canWriteSharedUsage(foreignParent, 999_999)).toBe(false);
+    overrideUid.set(projects, 999_999);
+    expect(canWriteSharedUsage(foreignParent, 999_999)).toBe(true);
+  });
+});
+
+describe('issue #706 CLI regressions (case-clash hint, non-file isNbOwnFile leftover, case-insensitive @oldName)', () => {
+  const childEnv = (extra: Record<string, string> = {}): NodeJS.ProcessEnv => {
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    for (const k of Object.keys(env)) if (k.startsWith('NB_') || k.startsWith('GIT_')) delete env[k];
+    return { ...env, HOME: home, USERPROFILE: home, GIT_CONFIG_NOSYSTEM: '1', GIT_CEILING_DIRECTORIES: tmp, ...extra };
+  };
+
+  test.skipIf(isWin)('nb place shared resuming .old-* emits First free hint on case clash and reports non-file .nb-usage.log dir + left in --json', () => {
+    mkdirSync(shared, { recursive: true });
+    const oldDir = join(projects, '.old-p-999999-0123456789abcdef');
+    mkdirSync(join(oldDir, '.nb-usage.log'), { recursive: true, mode: 0o700 });
+    writeFileSync(join(oldDir, 'notes.md'), '+1\thello\n');
+    writeFileSync(join(shared, 'Notes@p.md'), '+1\texisting\n');
+
+    const human = spawnSync(process.execPath, [CLI, 'place', 'shared'], {
+      cwd: tmp,
+      env: childEnv({ NB_PROJECT_SLUG: 'p' }),
+      encoding: 'utf-8',
+      timeout: 20_000,
+    });
+    expect(human.status).toBe(1);
+    expect(human.stderr).toContain('First free Notes@p in the shared notebook');
+    expect(human.stderr).toContain('nb move Notes@p <other shelf> <id>');
+    expect(human.stderr).toContain('.nb-usage.log');
+
+    const asJson = spawnSync(process.execPath, [CLI, 'place', 'shared', '--json'], {
+      cwd: tmp,
+      env: childEnv({ NB_PROJECT_SLUG: 'p' }),
+      encoding: 'utf-8',
+      timeout: 20_000,
+    });
+    expect(asJson.status).toBe(1);
+    expect(JSON.parse(asJson.stdout)).toMatchObject({ kind: 'shared', removed: false, left: oldDir });
+
+    // 0-shelf .old-* holding only a non-file .nb-usage.log dir is still surfaced by `nb place` (#706).
+    unlinkSync(join(oldDir, 'notes.md'));
+    const placeOut = spawnSync(process.execPath, [CLI, 'place'], {
+      cwd: tmp,
+      env: childEnv({ NB_PROJECT_SLUG: 'p' }),
+      encoding: 'utf-8',
+      timeout: 20_000,
+    });
+    expect(placeOut.status).toBe(0);
+    expect(placeOut.stdout).toContain('.nb-usage.log');
+    expect(placeOut.stdout).toContain('.old-p-999999-0123456789abcdef');
+    expect(placeOut.stdout).toContain('move or remove those entries');
+  });
+
+  test('renderPlace and nb place own match @<oldName> case-insensitively', () => {
+    const oldRepo = join(tmp, 'OldFolder');
+    mkdirSync(oldRepo, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: oldRepo, env: childEnv() });
+    execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/acme/app.git'], { cwd: oldRepo, env: childEnv() });
+    mkdirSync(shared, { recursive: true });
+    writeFileSync(join(shared, 'notes@OldFolder.md'), '+1\tlegacy\n');
+
+    const ownRes = spawnSync(process.execPath, [CLI, 'place', 'own'], {
+      cwd: oldRepo,
+      env: childEnv(),
+      encoding: 'utf-8',
+      timeout: 20_000,
+    });
+    expect(ownRes.status).toBe(0);
+    expect(ownRes.stdout).toContain('1 shelf ending in @oldfolder');
+
+    const placeRes = spawnSync(process.execPath, [CLI, 'place'], {
+      cwd: oldRepo,
+      env: childEnv(),
+      encoding: 'utf-8',
+      timeout: 20_000,
+    });
+    expect(placeRes.status).toBe(0);
+    expect(placeRes.stdout).toContain('1 shelf ending in @oldfolder');
+  });
+
+  test.skipIf(isWin)('placeRefusal, renderPlace, and brief placeLine escape ANSI and line breaks from NB_DIR/HOME (#709)', () => {
+    const badNbDir = join(tmp, 'a\x1b[31mRED\x1b[0m\nbad');
+    const refused = spawnSync(process.execPath, [CLI, 'place', 'shared'], {
+      cwd: tmp,
+      env: childEnv({ NB_DIR: badNbDir }),
+      encoding: 'utf-8',
+      timeout: 20_000,
+    });
+    expect(refused.status).toBe(1);
+    expect(refused.stderr).not.toContain('\x1b');
+    expect(refused.stderr).not.toContain('\nbad');
+    expect(refused.stderr).toContain('\\u001b[31mRED\\u001b[0m\\u000abad');
+
+    const shown = spawnSync(process.execPath, [CLI, 'place'], {
+      cwd: tmp,
+      env: childEnv({ NB_DIR: badNbDir }),
+      encoding: 'utf-8',
+      timeout: 20_000,
+    });
+    expect(shown.status).toBe(0);
+    expect(shown.stdout).not.toContain('\x1b');
+    expect(shown.stdout).not.toContain('\nbad');
+    expect(shown.stdout).toContain('\\u001b[31mRED\\u001b[0m\\u000abad');
+
+    const nlHome = join(tmp, 'home\nFORGED_LINE');
+    const ownDir = join(nlHome, '.agent-notebook', 'projects', 'acme-app');
+    mkdirSync(ownDir, { recursive: true });
+    writeFileSync(join(ownDir, 'tips.md'), '+1\thello\n');
+    const b = spawnSync(process.execPath, [CLI, 'brief'], {
+      cwd: tmp,
+      env: childEnv({ HOME: nlHome, USERPROFILE: nlHome, NB_PROJECT_SLUG: 'acme-app' }),
+      encoding: 'utf-8',
+      timeout: 20_000,
+    });
+    expect(b.status).toBe(0);
+    expect(b.stdout).not.toContain('\nFORGED_LINE');
+    expect(b.stdout).toContain('home\\u000aFORGED_LINE');
   });
 });

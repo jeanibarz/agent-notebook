@@ -25,7 +25,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { appendUsage, logUsage, parseUsage, setUsageTestHook, usageByteBudget, usageFileState, usageNotice, usageTooLargeBytes } from './usage.js';
+import { appendUsage, logUsage, parseUsage, parseUsageWithMeta, setUsageTestHook, usageByteBudget, usageFileState, usageNotice, usageTooLargeBytes } from './usage.js';
+import { stats } from './stats.js';
 import { drainPendingRecovery, isLeftoverTemp, noteRecovery } from './notebook.js';
 import { isNbOwnFile } from './place-ops.js';
 import { runNbCli } from './cli.js';
@@ -828,6 +829,40 @@ describe('the one-line notice (issue #576)', () => {
       else process.env.NB_USAGE_RING = prevRing;
       if (prevMax === undefined) delete process.env.NB_MAX_CHARS;
       else process.env.NB_MAX_CHARS = prevMax;
+    }
+  });
+
+  test('byte-budget truncation below NB_USAGE_RING sets truncated and marks stats coversWindow false (#707)', () => {
+    const prevRing = process.env.NB_USAGE_RING;
+    const prevMax = process.env.NB_MAX_CHARS;
+    const prevLines = process.env.NB_MAX_LINES;
+    process.env.NB_USAGE_RING = '100';
+    process.env.NB_MAX_CHARS = '2000';
+    process.env.NB_MAX_LINES = '50';
+    try {
+      const d = join(tmp, 'multibyte-overflow');
+      mkdirSync(d);
+      writeFileSync(join(d, 's.md'), Array.from({ length: 50 }, (_, i) => `+1\tlesson ${i}`).join('\n') + '\n');
+      const note = '中'.repeat(1999);
+      for (let i = 0; i < 120; i++) {
+        expect(appendUsage(d, 's', 'add', true, 1, { outcome: 'accepted', note, session: note })).toBe('written');
+      }
+      const meta = parseUsageWithMeta(d);
+      expect(meta.rows.length).toBeLessThan(100);
+      expect(meta.truncated).toBe(true);
+      const rep = stats(d, { shelf: 's' });
+      expect(rep.usageRing.cap).toBe(100);
+      expect(rep.usageRing.rows).toBeLessThan(100);
+      expect(rep.usageRing.coversWindow).toBe(false);
+      expect(rep.usageRing.oldest).toBeDefined();
+      expect(rep.notebooks[0]?.retentionDays).toBeNull();
+    } finally {
+      if (prevRing === undefined) delete process.env.NB_USAGE_RING;
+      else process.env.NB_USAGE_RING = prevRing;
+      if (prevMax === undefined) delete process.env.NB_MAX_CHARS;
+      else process.env.NB_MAX_CHARS = prevMax;
+      if (prevLines === undefined) delete process.env.NB_MAX_LINES;
+      else process.env.NB_MAX_LINES = prevLines;
     }
   });
 });

@@ -833,7 +833,7 @@ export function setMetaValue(lines: string[], key: string, value: string): strin
 // to `<lock>/owner` right after the mkdir wins (`null` when that write failed).
 // Release and steal compare it, so a holder that outlived the stale threshold can
 // never free the thief's live lock.
-const held: { lock: string; token: string | null }[] = [];
+const held: { lock: string; token: string | null; id?: LockIdentity }[] = [];
 
 const OWNER_FILE = 'owner';
 const REAP_DIR = 'reap';
@@ -911,7 +911,7 @@ function hasPotentialOwner(lock: string): boolean {
  * our rmdir; if a stealer holds it, we were judged stale and the stealer finishes
  * the job.
  */
-function releaseOwned(lock: string, token: string | null): void {
+function releaseOwned(lock: string, token: string | null, expected?: LockIdentity): void {
   try {
     if (!lstatSync(lock).isDirectory()) return;
   } catch {
@@ -945,6 +945,15 @@ function releaseOwned(lock: string, token: string | null): void {
   // delete `reap` or `lock` out from under it (stale `reap` recovery handles crashes).
   if (!haveMutex && reapBusy) return;
   try {
+    if (token === null && expected !== undefined) {
+      // Even when `owner` is absent or 0-byte (mid-write gen-2 thief), never
+      // remove a replacement lock directory whose identity differs from ours (#716).
+      const cur = lstatSync(lock, { bigint: true });
+      if (!cur.isDirectory() || !sameLockIdentity(cur, expected)) {
+        if (haveMutex) { try { rmdirSync(reap); } catch { /* gone */ } }
+        return;
+      }
+    }
     if (readOwner(lock) !== token || (token === null && hasPotentialOwner(lock))) {
       if (haveMutex) { try { rmdirSync(reap); } catch { /* gone */ } }
       return;
@@ -971,7 +980,7 @@ export function releaseHeldLock(): void {
   // Innermost first; each entry is removed before its release, so a second call is a no-op.
   while (held.length > 0) {
     const h = held.pop()!;
-    releaseOwned(h.lock, h.token);
+    releaseOwned(h.lock, h.token, h.id);
   }
 }
 
@@ -1043,6 +1052,7 @@ export interface LockHandle {
 interface Held extends LockHandle {
   lock: string;
   token: string | null;
+  id?: LockIdentity;
   released: boolean;
 }
 
@@ -1149,7 +1159,15 @@ export async function acquireLock(
  * it. Shared by `acquireLock` and `tryAcquireLock`, so both own a lock the same way.
  */
 function ownLock(dir: string, lock: string, token: string): Held | null {
-  const entry = { lock, token: token as string | null };
+  let id: LockIdentity;
+  try {
+    const st = lstatSync(lock, { bigint: true });
+    if (!st.isDirectory()) return null;
+    id = st.birthtimeNs > 0n ? { dev: st.dev, ino: st.ino, birthtimeNs: st.birthtimeNs } : { dev: st.dev, ino: st.ino };
+  } catch {
+    return null;
+  }
+  const entry: { lock: string; token: string | null; id?: LockIdentity } = { lock, token: token as string | null, id };
   held.push(entry); // we now own this lock (the signal handler may reap it)
   const ownerPath = join(lock, OWNER_FILE);
   let fd: number | undefined;
@@ -1198,6 +1216,7 @@ function ownLock(dir: string, lock: string, token: string): Held | null {
     dir,
     lock,
     token: entry.token,
+    id,
     released: false,
     holds() {
       return this.token === null || readOwner(this.lock) === this.token;
@@ -1294,7 +1313,7 @@ export function releaseLock(handle: LockHandle): void {
   // directly: a signal handler that already reaped it cannot strand anything.
   const i = held.findIndex((e) => e.lock === h.lock);
   if (i >= 0) held.splice(i, 1);
-  releaseOwned(h.lock, h.token);
+  releaseOwned(h.lock, h.token, h.id);
   lockTestHook?.('released', h.dir);
 }
 
@@ -2073,7 +2092,7 @@ function selectIndex(entries: Entry[], selector: string, ids?: readonly string[]
           const both = [byId[0], ...other].sort((a, b) => a.i - b.i).map((x) => x.e);
           throw new NbError(
             'ambiguous_selector',
-            `"${selector}" is the id prefix of one entry and also text in ${other.length === 1 ? 'another' : `${other.length} others`} — pick one by its full id:\n${listHint(both)}`,
+            `${escapeDiskName(JSON.stringify(selector))} is the id prefix of one entry and also text in ${other.length === 1 ? 'another' : `${other.length} others`} — pick one by its full id:\n${listHint(both)}`,
           );
         }
       }
@@ -2089,9 +2108,9 @@ function selectIndex(entries: Entry[], selector: string, ids?: readonly string[]
   // caller re-votes the real lesson by id instead of re-guessing a keyword
   // (the observed failure: agents vote by a topic word absent from the text).
   if (matches.length === 0) {
-    throw new NbError('no_match', `no entry matches ${JSON.stringify(selector)}. Pick the one you mean by its id:\n${listHint(entries)}`);
+    throw new NbError('no_match', `no entry matches ${escapeDiskName(JSON.stringify(selector))}. Pick the one you mean by its id:\n${listHint(entries)}`);
   }
-  throw new NbError('ambiguous_selector', `"${selector}" matches ${matches.length} entries — pick one by its id:\n${listHint(matches.map((x) => x.e))}`);
+  throw new NbError('ambiguous_selector', `${escapeDiskName(JSON.stringify(selector))} matches ${matches.length} entries — pick one by its id:\n${listHint(matches.map((x) => x.e))}`);
 }
 
 export interface VoteResult {
@@ -2720,7 +2739,7 @@ export function listShelves(dir: string): string[] {
     const code = (err as NodeJS.ErrnoException | null)?.code;
     if (code === 'ENOENT') return []; // dir does not exist yet (nothing has been written)
     if (typeof code !== 'string' || code === '') throw err;
-    throw Object.assign(new Error(`cannot read notebooks directory ${JSON.stringify(dir)} (${code})`, { cause: err }), {
+    throw Object.assign(new Error(`cannot read notebooks directory ${escapeDiskName(JSON.stringify(dir))} (${code})`, { cause: err }), {
       code,
     });
   }

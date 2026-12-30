@@ -263,6 +263,24 @@ describe('resolveProject: the order of the rules and every git failure (FR-PROJE
     expect(stBare).toMatchObject({ name: 'r1-line2', source: 'folder', bare: true, undetermined: false, repoFolder: realpathSync.native(real) });
   });
 
+  test.skipIf(process.platform === 'win32')('a repo path ending in space or newline preserves trailing whitespace from --git-common-dir (#706)', () => {
+    const spaceBare = join(tmp, 'bare-space ');
+    mkdirSync(spaceBare, { recursive: true });
+    const stSpace = resolveProject({}, work, (args) => {
+      if (args[0] === 'rev-parse') return { status: 0, signal: null, stdout: `${spaceBare}\ntrue\n`, stderr: '' };
+      return { status: 1, signal: null, stdout: '', stderr: '' };
+    });
+    expect(stSpace).toMatchObject({ name: 'bare-space', source: 'folder', bare: true, undetermined: false, repoFolder: realpathSync.native(spaceBare) });
+
+    const nlBare = join(tmp, 'bare-nl\n');
+    mkdirSync(nlBare, { recursive: true });
+    const stNl = resolveProject({}, work, (args) => {
+      if (args[0] === 'rev-parse') return { status: 0, signal: null, stdout: `${nlBare}\ntrue\n`, stderr: '' };
+      return { status: 1, signal: null, stdout: '', stderr: '' };
+    });
+    expect(stNl).toMatchObject({ name: 'bare-nl', source: 'folder', bare: true, undetermined: false, repoFolder: realpathSync.native(nlBare) });
+  });
+
   test('an env name is never bare nor undetermined, and runs no git', () => {
     const g = fakeGit({});
     expect(resolveProject({ NB_PROJECT_SLUG: 'Acme' }, work, g)).toEqual({ name: 'acme', source: 'env', reason: 'env NB_PROJECT_SLUG', oldName: '', bare: false, undetermined: false });

@@ -504,4 +504,12 @@ describe('nb status, the built CLI (FR-STATUS-001..003)', { timeout: 120_000 }, 
     expect(t.out).not.toContain(home);
     void r;
   });
+
+  test('nb status escapes ANSI and newlines in extraOperand (#709)', () => {
+    const t = nb(['status', '\x1b[31mRED\x1b[0m\nFORGED'], tmp);
+    expect(t.code).toBe(1);
+    expect(t.err).not.toContain('\x1b');
+    expect(t.err).not.toContain('\nFORGED');
+    expect(t.err).toContain('\\u001b[31mRED\\u001b[0m\\u000aFORGED');
+  });
 });

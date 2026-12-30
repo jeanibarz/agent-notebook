@@ -72,6 +72,7 @@ export interface StatusFacts {
     folder: 'ok' | 'missing' | 'unreadable' | 'not-folder';
     log: 'ok' | 'absent' | 'unwritable' | 'not-file' | 'too-large';
     logKind?: 'link' | 'folder' | 'special';
+    tooLargeReason?: 'prev-blocks' | 'dir-unwritable';
   };
   /** The `brief` and `retro` rows of the logs read, oldest first; the newest is last. */
   rows: StatusRow[];
@@ -183,6 +184,7 @@ const LOG_KIND_WORDS = {
   folder: 'a folder instead of a normal file',
   special: 'a special system file instead of a normal file',
   'too-large': 'too large, and a folder named .nb-usage.log.1 keeps it from starting a new one',
+  'too-large-unwritable': 'too large, and the notebook folder cannot be written to so it cannot start a new one',
 } as const;
 
 const LOG_FIX_WORDS = {
@@ -192,7 +194,8 @@ const LOG_FIX_WORDS = {
 } as const;
 
 function logWords(live: StatusFacts['live']): keyof typeof LOG_KIND_WORDS {
-  return live.log === 'too-large' ? 'too-large' : (live.logKind ?? 'special');
+  if (live.log === 'too-large') return live.tooLargeReason === 'dir-unwritable' ? 'too-large-unwritable' : 'too-large';
+  return live.logKind ?? 'special';
 }
 
 const OUT_OF_DATE = (age: string): string => ` Part of the notebook seemed out of date the last time a chat tried (${age}).`;
@@ -424,10 +427,13 @@ export function renderStatus(f: StatusFacts, d: StatusDecision, now: number): st
   lines.push(`Message files: ${msgText === '' ? 'none' : msgText}${f.messages.state === 'unreadable' ? ' (the messages folder cannot be read)' : ''}`);
   if (f.live.log === 'not-file' || f.live.log === 'too-large') {
     const kind = f.live.logKind ?? 'special';
+    const words = logWords(f.live);
     lines.push(
       f.live.log === 'not-file'
         ? `Usage log: ${LOG_KIND_WORDS[kind]}; nb does not write it or read it. The lessons are not in it; ${LOG_FIX_WORDS[kind]} and nb starts a new log.`
-        : `Usage log: ${LOG_KIND_WORDS['too-large']}; nb does not write it. The lessons are not in either; remove .nb-usage.log.1 and nb starts a new log.`,
+        : words === 'too-large-unwritable'
+          ? `Usage log: ${LOG_KIND_WORDS[words]}; nb does not write it. The lessons are not in it; make the notebook folder writable and nb starts a new log.`
+          : `Usage log: ${LOG_KIND_WORDS['too-large']}; nb does not write it. The lessons are not in either; remove .nb-usage.log.1 and nb starts a new log.`,
     );
   }
   lines.push(

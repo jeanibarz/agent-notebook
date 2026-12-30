@@ -446,11 +446,13 @@ function stealStaleFirstStartLock(lock: string, staleMs = FIRST_START_LOCK_STALE
       } catch (err) {
         // Ownerless lock: require a supported birthtime older than `staleMs` so a
         // fresh gen-2 lock (even with recycled inode/birthtimeNs) is never reaped (#702).
+        // When birthtime is unsupported (0n), fall back to `id` (already mtime-checked
+        // above and re-verified under `reap`), mirroring notebook.ts so a crashed
+        // ownerless lock cannot wedge `.first-start.lock` forever (#716).
         stale =
           observed === null &&
           (err as NodeJS.ErrnoException)?.code === 'ENOENT' &&
-          cur.birthtimeMs > 0n &&
-          Date.now() - Number(cur.birthtimeMs) > staleMs;
+          (cur.birthtimeMs > 0n ? Date.now() - Number(cur.birthtimeMs) > staleMs : true);
       }
       if (readLockOwner(lock) !== observed || !stale) {
         try { if (isOwnRealDir(reap)) rmdirSync(reap); } catch { /* gone */ }
@@ -613,6 +615,8 @@ export interface SessionStartDeps {
   switchOn: () => boolean;
   /** Whether the note, as it would be printed, fits `--max-chars`. */
   fits: (note: SetupNote) => boolean;
+  /** Optional check that `nb place own` is allowed for `name` before showing Note B (#707). */
+  canOwn?: (name: string) => boolean;
 }
 
 const blank = (v: string | undefined): boolean => v === undefined || v.trim() === '';
@@ -679,7 +683,7 @@ export function prepareSessionStart(d: SessionStartDeps): SessionStartPlan {
       // Note B: only where the answer is `ask` and the project is new to the shared notebook.
       if (layout.state === 'chosen' && layout.value === 'ask' && d.placeKind === 'shared' && d.switchOn()) {
         const name = d.projectName();
-        if (name !== null && !seenExists(d.projectsDir, name)) {
+        if (name !== null && (d.canOwn === undefined || d.canOwn(name)) && !seenExists(d.projectsDir, name)) {
           let hasShelves: boolean;
           try {
             hasShelves = projectShelves(d.sharedDir, name).length > 0;

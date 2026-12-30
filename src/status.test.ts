@@ -968,7 +968,7 @@ describe('status-facts regressions (issue #683)', () => {
     expect(decideStatus(f, NOW).verdict).toBe('broken');
   });
 
-  test('oversized usage log in an unwritable directory reports too-large', () => {
+  test('oversized usage log in an unwritable directory reports too-large with dir-unwritable wording (#683, #707)', () => {
     const base = okDeps({});
     const f = gatherFacts(input(), {
       ...base,
@@ -979,7 +979,14 @@ describe('status-facts regressions (issue #683)', () => {
       writable: (p) => p !== '/nb/shared',
     });
     expect(f.live.log).toBe('too-large');
-    expect(decideStatus(f, NOW).verdict).toBe('broken');
+    expect(f.live.tooLargeReason).toBe('dir-unwritable');
+    const d = decideStatus(f, NOW);
+    expect(d.verdict).toBe('broken');
+    expect(d.headline).toContain('the notebook folder cannot be written to so it cannot start a new one');
+    expect(d.headline).not.toContain('.nb-usage.log.1');
+    const txt = renderStatus(f, d, NOW);
+    expect(txt).toContain('make the notebook folder writable and nb starts a new log.');
+    expect(txt).not.toContain('remove .nb-usage.log.1');
   });
 
   test('validateRow rejects impossible calendar dates, shown tildifies before truncating, and own lastAddAt ignores shared log', () => {

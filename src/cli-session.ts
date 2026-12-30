@@ -11,7 +11,7 @@ import { describeSource, resolveEnabled, stateWord, type EnabledState } from './
 import { LAYOUT_VALUES, defaultDone, effectiveLayout, layoutJson, layoutLine, renderDefault, type Layout, type LayoutRead } from './layout.js';
 import { confirmFirstStart, prepareSessionStart, readLayout, seenExists, writeLayout, writeSeen, type SessionStartPlan } from './layout-io.js';
 import { BRIEF_MAX_CHARS_DEFAULT, brief, cleanSessionId, existingAbsoluteDir, placeLine, retro, setupNoteFits, setupNoteText } from './loop.js';
-import { acquireLock, escapeDiskName, NbError, releaseLock, stripControlChars } from './notebook.js';
+import { acquireLock, escapeDiskName, NbError, releaseLock } from './notebook.js';
 import { isWindowsDeviceName, placeRefusal, projectsDirOf, resolvePlace, scanProjects, type Place } from './place.js';
 import { allShelves, isGitRepo, isNbOwnFile, placeOwn, placeShared, sharedName, unfinishedMoves, type PlaceMove } from './place-ops.js';
 import { describeProject, projectRecordKey, resolveProject, type ProjectState } from './project.js';
@@ -145,13 +145,11 @@ export function startPlan(place: Place, welcome: boolean, sessionRaw: string | u
   const enabled = memo.enabled ?? resolveEnabled;
   const project = memo.project ?? resolveProject;
   const home = dirname(dirname(place.projectsDir));
-  let name: string | null | undefined;
+  let resolved: ProjectState | null | undefined;
+  const projectState = (): ProjectState | null => (resolved === undefined ? (resolved = projectForLayout(place, project)) : resolved);
   const projectName = (): string | null => {
-    if (name === undefined) {
-      const st = projectForLayout(place, project);
-      name = remoteNamed(st) ? st.name : null;
-    }
-    return name;
+    const st = projectState();
+    return remoteNamed(st) ? st.name : null;
   };
   return prepareSessionStart({
     welcome,
@@ -166,6 +164,10 @@ export function startPlan(place: Place, welcome: boolean, sessionRaw: string | u
     canName: () => cwd !== null && (env.NB_PROJECT_SLUG ? true : gitMayExist(cwd, env)),
     switchOn: () => cwd === null || enabled(env, cwd).enabled,
     fits: (n) => setupNoteFits(setupNoteText(n.kind, n.name), maxChars),
+    canOwn: (n) => {
+      const st = projectState();
+      return remoteNamed(st) && st.name === n && placeRefusal(place, st, 'own') === null;
+    },
   });
 }
 
@@ -263,27 +265,31 @@ export async function placeDefault(p: Place, value: string | undefined, extra: s
   let here = false;
   let shelvesStay = false;
   let noProject = false;
+  let ownRefused: string | null = null;
   if (!nbDirSet && p.kind !== 'unknown') {
     const st = projectForLayout(p);
     noProject = st === null || st.name === '' || st.source === 'folder' || st.bare;
     if (choice === 'own') {
       if (p.kind === 'own') here = true;
-      else if (remoteNamed(st) && placeRefusal(p, st, 'own') === null) {
-        try {
-          const r = await placeOwn(p.shared, p.projectsDir, st.name, {}, { onlyIfNoShelves: true });
-          shelvesStay = r.skipped === true;
-          here = !shelvesStay;
-          if (here) markSeen(p.projectsDir, st);
-        } catch (e) {
-          if (e instanceof NbError && e.errorClass === 'bad_args') throw e;
-          // The choice is recorded; the folder is made by the next chat that starts here.
+      else if (remoteNamed(st)) {
+        ownRefused = placeRefusal(p, st, 'own');
+        if (ownRefused === null) {
+          try {
+            const r = await placeOwn(p.shared, p.projectsDir, st.name, {}, { onlyIfNoShelves: true });
+            shelvesStay = r.skipped === true;
+            here = !shelvesStay;
+            if (here) markSeen(p.projectsDir, st);
+          } catch (e) {
+            if (e instanceof NbError && e.errorClass === 'bad_args') throw e;
+            // The choice is recorded; the folder is made by the next chat that starts here.
+          }
         }
       }
     } else {
       markSeen(p.projectsDir, st);
     }
   }
-  process.stdout.write(json ? JSON.stringify({ default: choice, source: 'chosen' }) + '\n' : defaultDone(choice, { nbDirSet, here, shelvesStay, noProject }));
+  process.stdout.write(json ? JSON.stringify({ default: choice, source: 'chosen' }) + '\n' : defaultDone(choice, { nbDirSet, here, shelvesStay, noProject, ownRefused }));
   return `default-${choice}`;
 }
 
@@ -328,9 +334,26 @@ export function placeJson(p: Place, layout: LayoutRead): object {
   };
 }
 
+function leftoverNonShelfEntries(dir: string, kept: readonly { shelf: string }[] = []): string[] {
+  const isRegular = (p: string): boolean => {
+    try {
+      return lstatSync(p).isFile();
+    } catch {
+      return false;
+    }
+  };
+  try {
+    return readdirSync(dir)
+      .filter((n) => n !== '.nb.lock' && !(isNbOwnFile(n) && isRegular(join(dir, n))) && !kept.some((k) => `${k.shelf}.md` === n))
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
 /** The plain `nb place` text (FR-PLACE-002). Folder names are already `[a-z0-9._-]`; paths are cleaned of control characters. */
 export function renderPlace(p: Place, layout: LayoutRead): string {
-  const clean = stripControlChars;
+  const clean = escapeDiskName;
   const lines: string[] = [];
   if (p.kind === 'env') {
     lines.push(`env: ${clean(p.dir!)}`);
@@ -351,7 +374,7 @@ export function renderPlace(p: Place, layout: LayoutRead): string {
     let oldLeft = 0;
     if (old !== '') {
       try {
-        oldLeft = allShelves(p.shared).filter((x) => x.endsWith(`@${old}`)).length;
+        oldLeft = allShelves(p.shared).filter((x) => x.toLowerCase().endsWith(`@${old}`)).length;
       } catch {
         oldLeft = 0;
       }
@@ -366,11 +389,20 @@ export function renderPlace(p: Place, layout: LayoutRead): string {
     lines.push(p.folders.length === 0 ? `project folders: none (in ${clean(p.projectsDir)})` : `project folders (${p.folders.length}): ${p.folders.join(', ')}`);
   }
   for (const u of unfinishedOf(p)) {
-    lines.push(
-      u.inProgress
-        ? `  a move of this project is in progress: ${escapeDiskName(u.dir)}`
-        : `  an earlier \`nb place shared\` stopped halfway and left ${shelfCount(u.shelves.length)} in ${escapeDiskName(u.dir)}; nothing is lost. Do not delete that folder; run \`nb place shared\` to finish.`,
-    );
+    if (u.inProgress) {
+      lines.push(`  a move of this project is in progress: ${escapeDiskName(u.dir)}`);
+    } else if (u.shelves.length > 0) {
+      lines.push(
+        `  an earlier \`nb place shared\` stopped halfway and left ${shelfCount(u.shelves.length)} in ${escapeDiskName(u.dir)}; nothing is lost. Do not delete that folder; run \`nb place shared\` to finish.`,
+      );
+    } else {
+      const extra = leftoverNonShelfEntries(u.dir);
+      lines.push(
+        extra.length > 0
+          ? `  an earlier \`nb place shared\` stopped halfway and left ${extra.map(escapeDiskName).join(', ')} in ${escapeDiskName(u.dir)}; move or remove those entries, then run \`nb place shared\` to finish.`
+          : `  an earlier \`nb place shared\` left an empty folder ${escapeDiskName(u.dir)}; run \`nb place shared\` to remove it.`,
+      );
+    }
   }
   const ll = layoutLine(layout);
   if (ll !== null) lines.push(ll);
@@ -401,7 +433,7 @@ export function unfinishedOf(p: Place): ReturnType<typeof unfinishedMoves> {
   // The same rule as `hasUnfinished`, so a folder listed here is one `nb place shared` finishes.
   if (st === null || st.name === '' || (st.source !== 'env' && st.source !== 'remote')) return [];
   try {
-    return unfinishedMoves(p.projectsDir, st.name).filter((u) => u.inProgress || u.shelves.length > 0);
+    return unfinishedMoves(p.projectsDir, st.name);
   } catch (e) {
     const code = (e as NodeJS.ErrnoException)?.code;
     if (code === 'ENOENT' || code === 'ENOTDIR') return [];
@@ -419,7 +451,7 @@ const shelfCount = (n: number): string => `${n} ${n === 1 ? 'shelf' : 'shelves'}
 
 /** The text of `nb place own` and `nb place shared` (FR-PLACE-003). */
 export function renderMove(action: 'own' | 'shared', r: PlaceMove, name: string, unversioned: boolean, oldCount: number, oldName: string): string {
-  const clean = stripControlChars;
+  const clean = escapeDiskName;
   const lines: string[] = [];
   const list = (xs: string[]): string => (xs.length > 10 ? `${xs.slice(0, 10).join(', ')}, and ${xs.length - 10} more` : xs.join(', '));
   if (action === 'own') {
@@ -472,7 +504,11 @@ function cleanHookLabel(raw: string): string {
 }
 
 export function handleEnabled(call: SessionCall): CommandOutcome {
-  const { flagArgs, json } = call;
+  const { flagArgs, operands, json } = call;
+  const extraOperand = flagArgs.slice(1).filter((a) => a !== '--why').concat(operands)[0];
+  if (extraOperand !== undefined) {
+    throw new NbError('bad_args', `unexpected extra argument "${escapeDiskName(extraOperand)}" for \`nb enabled\``);
+  }
   // Per-repository on/off (issue #514): resolve NB_ENABLED, then
   // `git config nb.enabled` in the working directory, then the default (on).
   // Read-only and fail-open. The hooks compare stdout to the literal word
@@ -491,7 +527,11 @@ export function handleEnabled(call: SessionCall): CommandOutcome {
 }
 
 export function handleProject(call: SessionCall): CommandOutcome {
-  const { flagArgs, json } = call;
+  const { flagArgs, operands, json } = call;
+  const extraOperand = flagArgs.slice(1).filter((a) => a !== '--why').concat(operands)[0];
+  if (extraOperand !== undefined) {
+    throw new NbError('bad_args', `unexpected extra argument "${escapeDiskName(extraOperand)}" for \`nb project\``);
+  }
   // The project name of this directory (issue #540, FR-PROJECT-001):
   // NB_PROJECT_SLUG, then the origin remote, then the repository folder.
   // Read-only; exit 0 in every runtime state. The plain output is the name
@@ -545,7 +585,7 @@ export async function handlePlace(call: SessionCall): Promise<CommandOutcome> {
     meta.outcome = r.created ? 'own-created' : 'own';
     meta.entries = r.moved.slice(0, 20);
     const unversioned = isGitRepo(p.shared) && !isGitRepo(r.dir);
-    const old = st!.oldName === '' ? [] : allShelves(p.shared).filter((x) => x.endsWith(`@${st!.oldName}`));
+    const old = st!.oldName === '' ? [] : allShelves(p.shared).filter((x) => x.toLowerCase().endsWith(`@${st!.oldName}`));
     if (json) {
       process.stdout.write(JSON.stringify({ kind: 'own', dir: r.dir, created: r.created, moved: r.moved, kept: r.kept, lessons: r.lessons, unversioned }) + '\n');
     } else {
@@ -555,7 +595,7 @@ export async function handlePlace(call: SessionCall): Promise<CommandOutcome> {
     // Nothing to move back: this directory does not use an own notebook.
     meta.outcome = 'shared';
     if (json) process.stdout.write(JSON.stringify({ kind: 'shared', dir: p.shared, moved: [], renamed: [], kept: [], lessons: 0, removed: false }) + '\n');
-    else process.stdout.write(`shared: ${stripControlChars(p.shared)}\n  this directory does not use an own notebook (${stripControlChars(p.reason)}); nothing to move.\n`);
+    else process.stdout.write(`shared: ${escapeDiskName(p.shared)}\n  this directory does not use an own notebook (${escapeDiskName(p.reason)}); nothing to move.\n`);
   } else {
     // In an own notebook, or where an earlier `nb place shared` stopped halfway (its
     // folder renamed away, so the project already resolves to the shared notebook).
@@ -597,7 +637,7 @@ export async function handlePlace(call: SessionCall): Promise<CommandOutcome> {
     if (r.gone === true && r.moved.length === 0 && r.resumed.length === 0 && r.left === undefined) {
       meta.outcome = 'shared';
       if (json) process.stdout.write(JSON.stringify({ kind: 'shared', dir: p.shared, moved: [], renamed: [], kept: [], lessons: 0, removed: false }) + '\n');
-      else process.stdout.write(`shared: ${stripControlChars(p.shared)}\n  nothing to move: this project already uses the shared notebook.\n`);
+      else process.stdout.write(`shared: ${escapeDiskName(p.shared)}\n  nothing to move: this project already uses the shared notebook.\n`);
       return;
     }
     // Done when this run's folder is removed, or (the folder already gone) when every
@@ -606,7 +646,18 @@ export async function handlePlace(call: SessionCall): Promise<CommandOutcome> {
     meta.outcome = done ? 'shared' : 'shared-partial';
     meta.entries = r.moved.slice(0, 20);
     if (json) {
-      process.stdout.write(JSON.stringify({ kind: 'shared', dir: p.shared, moved: r.moved, renamed: r.renamed, kept: r.kept, lessons: r.lessons, removed: done }) + '\n');
+      process.stdout.write(
+        JSON.stringify({
+          kind: 'shared',
+          dir: p.shared,
+          moved: r.moved,
+          renamed: r.renamed,
+          kept: r.kept,
+          lessons: r.lessons,
+          removed: done,
+          ...(r.left !== undefined ? { left: r.left } : {}),
+        }) + '\n',
+      );
     } else {
       process.stdout.write(renderMove('shared', r, st!.name, false, 0, ''));
       for (const x of r.renamed) process.stdout.write(`  renamed ${x.from} to ${x.to}, so it stays this project's\n`);
@@ -617,8 +668,12 @@ export async function handlePlace(call: SessionCall): Promise<CommandOutcome> {
       const rawWhere = r.left ?? own;
       const where = escapeDiskName(rawWhere);
       // A name already taken in the shared notebook needs the user: say how to free it.
-      const taken = r.kept.filter((k) => k.why === 'a shelf of that name is already there').map((k) => sharedName(k.shelf, st!.name));
-      const free = taken.length === 0 ? '' : ` First free ${taken.map(escapeDiskName).join(', ')} in the shared notebook: move its lessons to another shelf (\`nb move ${escapeDiskName(taken[0])} <other shelf> <id>\`, one lesson at a time) or remove the file.`;
+      const taken = r.kept.flatMap((k) => {
+        if (k.why === 'a shelf of that name is already there') return [escapeDiskName(sharedName(k.shelf, st!.name))];
+        const m = /^a shelf differing only by case \((.+)\) is already there$/.exec(k.why);
+        return m ? [m[1]!] : [];
+      });
+      const free = taken.length === 0 ? '' : ` First free ${taken.join(', ')} in the shared notebook: move its lessons to another shelf (\`nb move ${taken[0]} <other shelf> <id>\`, one lesson at a time) or remove the file.`;
       // Detect entries that rerunning `nb place shared` can never move: valid shelves
       // whose `@<project>` name is invalid/over 128 chars, or non-nb leftovers (such
       // as a reserved `README.md`) left inside the hidden `.old-*` folder (issue #692).
@@ -627,16 +682,7 @@ export async function handlePlace(call: SessionCall): Promise<CommandOutcome> {
           k.why.startsWith('would be too long in the shared notebook') ||
           k.why === 'would not be a valid shelf name in the shared notebook',
       );
-      let leftoverEntries: string[] = [];
-      if (r.left !== undefined) {
-        try {
-          leftoverEntries = readdirSync(rawWhere)
-            .filter((n) => n !== '.nb.lock' && !isNbOwnFile(n) && !r.kept.some((k) => `${k.shelf}.md` === n))
-            .sort();
-        } catch {
-          // vanished or unreadable: fall back to the message below
-        }
-      }
+      const leftoverEntries = r.left !== undefined ? leftoverNonShelfEntries(rawWhere, r.kept) : [];
       if (unresumableKept.length > 0 || leftoverEntries.length > 0) {
         const fixes: string[] = [];
         if (unresumableKept.length > 0) {

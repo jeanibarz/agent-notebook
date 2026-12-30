@@ -26,12 +26,22 @@ const fsHook = vi.hoisted(() => ({
   onWrite: null as ((fd: number, data: unknown) => void) | null,
   onClose: null as ((fd: number) => void) | null,
   onRename: null as ((from: string, to: string) => void) | null,
+  zeroBirthtime: false,
 }));
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
     ...actual,
+    lstatSync: ((...args: Parameters<typeof actual.lstatSync>) => {
+      const st = actual.lstatSync(...args);
+      if (!fsHook.zeroBirthtime) return st;
+      const isBig = typeof (st as { mtimeMs: unknown }).mtimeMs === 'bigint';
+      return Object.assign(Object.create(Object.getPrototypeOf(st)), st, {
+        birthtimeMs: isBig ? 0n : 0,
+        birthtimeNs: isBig ? 0n : 0,
+      });
+    }) as typeof actual.lstatSync,
     mkdirSync: ((path: string, opts?: Parameters<typeof actual.mkdirSync>[1]) => {
       const hook = fsHook.onMkdir;
       if (hook !== null) hook(String(path));
@@ -92,6 +102,7 @@ beforeEach(() => {
   fsHook.onWrite = null;
   fsHook.onClose = null;
   fsHook.onRename = null;
+  fsHook.zeroBirthtime = false;
   tmp = realpathSync(mkdtempSync(join(tmpdir(), 'nb-first-start-race-')));
   projects = join(tmp, 'home', '.agent-notebook', 'projects');
 });
@@ -103,6 +114,7 @@ afterEach(() => {
   fsHook.onWrite = null;
   fsHook.onClose = null;
   fsHook.onRename = null;
+  fsHook.zeroBirthtime = false;
   rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -402,5 +414,22 @@ describe('confirmFirstStart race, lock serialization, and fd hygiene (#621)', ()
       `.first-start.113.${'c'.repeat(16)}.tmp`,
       `.first-start.114.${'d'.repeat(16)}.old`,
     ]);
+  });
+
+  test('stealStaleFirstStartLock reaps a stale ownerless lock when birthtimeMs is 0n (#716)', () => {
+    expect(claimFirstStart(projects, SESSION, T0)).toBe(true);
+    const old = new Date(Date.now() - FIRST_START_LOCK_STALE_MS - 5_000);
+    mkdirSync(lockDir(), { mode: 0o700 });
+    fsHook.zeroBirthtime = true;
+
+    // Fresh mtime must still be refused even when birthtime is unsupported.
+    expect(confirmFirstStart(projects, SESSION)).toBe(false);
+    expect(existsSync(lockDir())).toBe(true);
+
+    // Aged mtime ownerless lock is reaped instead of wedging forever.
+    utimesSync(lockDir(), old, old);
+    expect(confirmFirstStart(projects, SESSION)).toBe(true);
+    expect(text()).toBe('done\n');
+    expect(files()).toEqual(['.first-start']);
   });
 });

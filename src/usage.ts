@@ -911,7 +911,13 @@ function openForRead(path: string): number | undefined {
  * opens), so no row is read twice. A refused file (a link, a FIFO, a folder…) gives
  * no rows. Never throws.
  */
-export function parseUsage(dir: string, opts: ParseUsageOptions = {}): UsageRow[] {
+/**
+ * Internal variant of {@link parseUsage} that also reports whether the read was
+ * truncated by the byte budget, a read error, a skipped non-empty `.1`, or the
+ * row cap (`usageRing`), so `stats()` can detect ring overflow even when
+ * multibyte rows fill the byte budget before reaching `usageRing` rows (#707).
+ */
+export function parseUsageWithMeta(dir: string, opts: ParseUsageOptions = {}): { rows: UsageRow[]; truncated: boolean } {
   const budget = opts.maxBytes ?? usageByteBudget();
   const ring = usageRing();
   const live = openForRead(usageFile(dir));
@@ -920,6 +926,7 @@ export function parseUsage(dir: string, opts: ParseUsageOptions = {}): UsageRow[
     let liveText = '';
     let liveTruncated = false;
     let prevText = '';
+    let prevTruncated = false;
     let used = 0;
     if (live !== undefined) {
       try {
@@ -933,21 +940,38 @@ export function parseUsage(dir: string, opts: ParseUsageOptions = {}): UsageRow[
       }
     }
     const liveRows = parseRows(liveText);
-    if (prev !== undefined && !liveTruncated && liveRows.length < ring && used < budget) {
+    if (prev !== undefined) {
       try {
         const a = live === undefined ? null : fstatSync(live, { bigint: true });
         const b = fstatSync(prev, { bigint: true });
-        if (a === null || a.ino !== b.ino || a.dev !== b.dev) prevText = tailText(prev, budget - used).text;
+        if (a === null || a.ino !== b.ino || a.dev !== b.dev) {
+          if (!liveTruncated && liveRows.length < ring && used < budget) {
+            const tail = tailText(prev, budget - used);
+            prevText = tail.text;
+            prevTruncated = tail.truncated;
+          } else if (b.size > 0n) {
+            prevTruncated = true;
+          }
+        }
       } catch {
         prevText = '';
+        prevTruncated = true;
       }
     }
     const rows = prevText === '' ? liveRows : parseRows(prevText).concat(liveRows);
-    return rows.length > ring ? rows.slice(rows.length - ring) : rows;
+    const rowTruncated = rows.length > ring;
+    return {
+      rows: rowTruncated ? rows.slice(rows.length - ring) : rows,
+      truncated: liveTruncated || prevTruncated || rowTruncated,
+    };
   } finally {
     if (live !== undefined) closeQuietly(live);
     if (prev !== undefined) closeQuietly(prev);
   }
+}
+
+export function parseUsage(dir: string, opts: ParseUsageOptions = {}): UsageRow[] {
+  return parseUsageWithMeta(dir, opts).rows;
 }
 
 function parseRows(text: string): UsageRow[] {

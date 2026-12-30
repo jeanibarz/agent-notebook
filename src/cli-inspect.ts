@@ -18,7 +18,7 @@ import {
 import { resolveEnabled, stateWord } from './enabled.js';
 import { layoutJson, layoutLine, type LayoutRead } from './layout.js';
 import { extraPromptStatus, messageProjectName, projectOfCall } from './loop.js';
-import { NbError } from './notebook.js';
+import { escapeDiskName, NbError } from './notebook.js';
 import { isWindowsDeviceName, type Place } from './place.js';
 import { resolveProject } from './project.js';
 import { decideStatus, renderStatus, statusJson, type StatusLayout } from './status.js';
@@ -42,7 +42,11 @@ function statusLayout(r: LayoutRead): StatusLayout | null {
 }
 
 export function handleConfig(call: InspectCall): void {
-  const { sharedDir, place, json, cwd, layout: layoutRead } = call;
+  const { sharedDir, place, args, json, cwd, layout: layoutRead } = call;
+  const extraOperand = args.slice(1)[0];
+  if (extraOperand !== undefined) {
+    throw new NbError('bad_args', `unexpected extra argument "${escapeDiskName(extraOperand)}" for \`nb config\``);
+  }
   // Read-only introspection (issue #188): print every effective, post-clamp
   // tunable as `name=value`, each read from the SAME live getter the hot
   // path uses, so an operator never has to re-derive a value by hand from
@@ -124,7 +128,7 @@ export function handleStatus(call: InspectCall): { code: number; ok: boolean } {
   // lock, no folder created, no usage row (see the `finally`); runs when the place
   // is `unknown`. Exit 0 only for `running`; callers branch on `verdict`.
   const extraOperand = args.slice(1)[0];
-  if (extraOperand !== undefined) throw new NbError('bad_args', `unexpected extra argument "${extraOperand}" for \`nb status\``);
+  if (extraOperand !== undefined) throw new NbError('bad_args', `unexpected extra argument "${escapeDiskName(extraOperand)}" for \`nb status\``);
   const st = place.project ?? projectOfCall(process.env, cwd, resolveProject);
   const now = Date.now();
   const facts = gatherFacts({

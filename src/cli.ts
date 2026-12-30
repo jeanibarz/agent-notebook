@@ -97,7 +97,7 @@ import {
   setCallNoCreateDir,
   withCallContext,
 } from './notebook.js';
-import { resolvePlace, sharedWriteRefusal, type Place } from './place.js';
+import { canWriteSharedUsage, resolvePlace, sharedWriteRefusal, type Place } from './place.js';
 import { appendUsage, usageNotice, type AppendResult, type UsageMeta } from './usage.js';
 
 // Resolve the shipped package.json relative to this module (not the cwd):
@@ -159,8 +159,9 @@ export async function runNbCli(
   return withCallContext(async () => {
     const memo = createHookMemo();
     if (cmd === 'brief' && briefArgsValid(head, operands)) await applyLayoutAtStart(process.env, memo);
+  const knownCmd = (KNOWN_COMMANDS as readonly string[]).includes(cmd);
   const place: Place | null =
-    PLACE_FREE_COMMANDS.has(cmd) || !(KNOWN_COMMANDS as readonly string[]).includes(cmd)
+    PLACE_FREE_COMMANDS.has(cmd) || !knownCmd
       ? null
       : resolvePlace(process.env, currentDir(), { project: memo.project });
   // `unknown` has no folder: the call refuses below, and its usage row goes to the shared log.
@@ -217,7 +218,7 @@ export async function runNbCli(
   // call-scoped override (never `process.env`) and cleared in the `finally` below.
   // `nb status` and place-free commands never use `.nb.json`; skipping it keeps them
   // bounded and non-blocking (FR-STATUS-001) even if `.nb.json` is hostile or unreadable.
-  const nbJson = cmd === 'status' || PLACE_FREE_COMMANDS.has(cmd) ? {} : readNbJson(dir);
+  const nbJson = cmd === 'status' || PLACE_FREE_COMMANDS.has(cmd) || !knownCmd || place?.kind === 'unknown' ? {} : readNbJson(dir);
   if (nbJson.warning !== undefined) process.stderr.write(nbJson.warning + '\n');
   setCallMaxChars(nbJson.maxChars);
   setCallNoCreateDir(place?.kind === 'own' ? dir : undefined);
@@ -281,7 +282,7 @@ export async function runNbCli(
       reasonArg,
       noteArg,
       meta,
-      readStdinLine: async (label?: string) => readOneLine(await readStdin(label)),
+      readStdinLine: async (label?: string) => readOneLine(await readStdin(label), label),
       setShelf: (s) => { shelf = s; },
     });
     const queryCall = (): QueryCall => ({
@@ -350,6 +351,9 @@ export async function runNbCli(
       case 'completion':
         // Print a static, dependency-free shell-completion script to stdout
         // (issue #187). Missing or unknown shell is a handled exit-1 error.
+        if (args.length > 2) {
+          throw new NbError('bad_args', `unexpected extra argument "${escapeDiskName(args[2]!)}" for \`nb completion\``);
+        }
         process.stdout.write(completionScript(need(args[1], 'shell')));
         break;
       default: {
@@ -411,7 +415,7 @@ export async function runNbCli(
       // An own folder removed meanwhile is never re-created by the log (issue #548,
       // #551): the row is written there without `mkdir -p`, else to the shared log.
       // `nb status` writes no usage row in any case, an error included (FR-STATUS-001, FR-USAGE-001).
-      if (cmd !== 'status' && !(ok && skipUsageRow)) {
+      if (cmd !== 'status' && !(ok && skipUsageRow) && (place === null || canWriteSharedUsage(place))) {
         const ms = Date.now() - started;
         // The notice of issue #576 is built from the final result only: at most one line a call.
         let res: AppendResult = place?.kind === 'own' ? appendUsage(dir, shelf, cmd, ok, ms, meta, { noCreate: true }) : 'no-folder';
@@ -452,28 +456,37 @@ const PLACE_REPORTING_COMMANDS = new Set(['place', 'brief', 'retro', 'config', '
 // `\n`: `sanitizeLesson` collapses `\r` to a space exactly like `\n`, so an
 // old-Mac CR line break would otherwise flatten just as silently. An empty
 // stream yields '' and falls through to `addEntry`'s `empty`.
-function readOneLine(raw: string): string {
+function stdinKind(label?: string): { noun: string; sample: string; example: string } {
+  if (label === 'a one-line description') {
+    return { noun: 'description', sample: 'open when debugging builds', example: 'nb describe demo -' };
+  }
+  return { noun: 'lesson', sample: 'run lint first', example: 'nb add reviewer -' };
+}
+
+function readOneLine(raw: string, label?: string): string {
   const body = raw.replace(/\r\n$|\r$|\n$/, '');
   if (/[\r\n]/.test(body)) {
+    const { noun } = stdinKind(label);
     throw new NbError(
       'multiline_refused',
-      'refusing multi-line stdin — a lesson is one line (one entry = one line). ' +
-        'Pipe exactly one line, or pass the lesson as a single quoted argument.',
+      `refusing multi-line stdin — a ${noun} is one line (one entry = one line). ` +
+        `Pipe exactly one line, or pass the ${noun} as a single quoted argument.`,
     );
   }
   return body;
 }
 
 /* c8 ignore start */
-// The real stdin reader for `nb add <shelf> -`. Drains stdin to a string. Guards
+// The real stdin reader for `nb add <shelf> -` / `nb describe <shelf> -`. Drains stdin to a string. Guards
 // against a TTY: with no pipe, reading would block forever waiting for the user,
 // so we fail fast with a message that shows the intended pipe form instead. The
 // test suite injects its own reader, so this branch is excluded from coverage.
 async function readStdinDefault(label?: string): Promise<string> {
   if (process.stdin.isTTY) {
+    const { noun, sample, example } = stdinKind(label);
     throw new Error(
-      "lesson '-' reads from stdin, but stdin is a terminal — pipe the lesson in, " +
-        "e.g. `printf '%s\\n' 'run lint first' | nb add reviewer -`",
+      `${noun} '-' reads from stdin, but stdin is a terminal — pipe the ${noun} in, ` +
+        `e.g. \`printf '%s\\n' '${sample}' | ${example}\``,
     );
   }
   return readBoundedStream(process.stdin, stdinByteBudget(), label);

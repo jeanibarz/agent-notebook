@@ -2589,6 +2589,24 @@ describe('lock ownership (issue #331)', () => {
     writeFileSync(join(lock(), 'owner'), '', 'utf-8');
     releaseLock(hEmpty);
     expect(existsSync(lock())).toBe(false);
+
+    // 5. token=null preserves a brand-new gen-2 lock even while its owner file is absent or 0-byte (#716).
+    fsHook.beforeOwnerOpen = () => {
+      throw Object.assign(new Error('ENOSPC: injected'), { code: 'ENOSPC' });
+    };
+    const hGen1 = await acquireLock(dir);
+    expect((hGen1 as { token?: string | null }).token).toBeNull();
+    const gen1Aside = join(dir, '.nb.lock.gen1-keep');
+    renameSync(lock(), gen1Aside);
+    mkdirSync(lock(), { mode: 0o700 });
+    writeFileSync(join(lock(), 'owner'), '', 'utf-8');
+    const gen2Ino = lstatSync(lock(), { bigint: true }).ino;
+    releaseLock(hGen1);
+    expect(existsSync(lock())).toBe(true);
+    expect(lstatSync(lock(), { bigint: true }).ino).toBe(gen2Ino);
+    expect(existsSync(join(lock(), 'reap'))).toBe(false);
+    rmSync(lock(), { recursive: true, force: true });
+    rmSync(gen1Aside, { recursive: true, force: true });
   });
 });
 
@@ -7578,5 +7596,40 @@ describe('score clamping, overlappingShelves filtering, META_RE/setMetaValue/get
     const stale = staleCandidates(dir, 's1', Number.NaN);
     expect(stale.entries).toHaveLength(1);
     expect(stale.total).toBe(1);
+  });
+
+  test('selectIndex and listShelves escape line breaks, C1, bidi, and Unicode Tag controls (#709)', async () => {
+    await addEntry(dir, 'esc', 'alpha one');
+    await addEntry(dir, 'esc', 'alpha two');
+    // no_match with C1 (U+009B), bidi (U+202E), and Unicode Tag (U+E0001).
+    await expect(vote(dir, 'esc', '\u009b31m\u202e\u{e0001}', 1)).rejects.toSatisfy((e: unknown) => {
+      const msg = (e as Error).message;
+      return !msg.includes('\u009b') && !msg.includes('\u202e') && !msg.includes('\u{e0001}') &&
+        msg.includes('\\u009b') && msg.includes('\\u202e') && msg.includes('\\u{e0001}');
+    });
+    // ambiguous_selector with CR.
+    await expect(vote(dir, 'esc', '\ralpha', 1)).rejects.toSatisfy((e: unknown) => {
+      const msg = (e as Error).message;
+      return !msg.includes('\r') && msg.includes('\\r') && msg.includes('matches 2 entries');
+    });
+    // prefix ambiguity with CR.
+    const id = entryId('alpha one');
+    const prefix = id.slice(0, 2);
+    await addEntry(dir, 'pfx', 'first lesson');
+    await addEntry(dir, 'pfx', `contains ${prefix} word`);
+    const pfxId = entryId('first lesson').slice(0, 2);
+    await addEntry(dir, 'pfx2', 'unique lesson');
+    await addEntry(dir, 'pfx2', `mentions ${entryId('unique lesson').slice(0, 2)} here`);
+    await expect(vote(dir, 'pfx2', `${entryId('unique lesson').slice(0, 2)}\r`, 1)).rejects.toSatisfy((e: unknown) => {
+      const msg = (e as Error).message;
+      return !msg.includes('\r') && msg.includes('\\r') && msg.includes('is the id prefix of one entry');
+    });
+    void pfxId;
+    // listShelves with unreadable file-at-dir path carrying C1/bidi/tag controls.
+    if (process.platform !== 'win32') {
+      const badDir = join(dir, 'bad\u009b\u202e\u{e0001}');
+      writeFileSync(badDir, 'not a dir');
+      expect(() => listShelves(badDir)).toThrowError(/\\u009b\\u202e\\u\{e0001\}/);
+    }
   });
 });
