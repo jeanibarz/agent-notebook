@@ -165,6 +165,12 @@ const SIM = Math.min(1, Math.max(0, Number.parseFloat(trimmedSim)));
 // nb's metadata-line shape (`# key: value`); only the leading run of these is metadata.
 const META_RE = /^#\s*([a-z][a-z0-9_-]*):\s?(.*)$/;
 const CONFLICT_MARKER_RE = /^(?:<<<<<<<|>>>>>>>)(?: |$)|^=======$/;
+// Linear backward loop (avoids backtracking on long trailing `\r` runs).
+function stripTrailingCR(line) {
+  let end = line.length;
+  while (end > 0 && line.charCodeAt(end - 1) === 13) end--;
+  return end === line.length ? line : line.slice(0, end);
+}
 function dedupKey(raw) {
   return raw
     .replace(CONTROL_CHARS_RE, '')
@@ -340,7 +346,7 @@ function readNotebooks(dir) {
         // `\s` itself matches U+FEFF, so collapsing first would turn it into a space and give the
         // lesson a different dedupKey/id here than in nb.
         const clean = text.replace(CONTROL_CHARS_RE, '').replace(/\s+/g, ' ').trim();
-        if (clean !== '') lessons.push({ score, text: clean, marker: CONFLICT_MARKER_RE.test(l) });
+        if (clean !== '') lessons.push({ score, text: clean, marker: CONFLICT_MARKER_RE.test(stripTrailingCR(l)) });
       }
     } catch (e) {
       // Keep unreadable shelves out of `notebooks` so they are never reported as
@@ -428,7 +434,7 @@ function openUsageForRead(file) {
 function readTail(fd, maxBytes) {
   const size = fstatSync(fd).size;
   const len = Math.min(size, Math.max(0, Math.floor(maxBytes)));
-  if (len <= 0) return '';
+  if (len <= 0) return { text: '', truncated: size > 0 };
   const start = size - len;
   const buf = Buffer.alloc(len);
   let got = 0;
@@ -438,9 +444,9 @@ function readTail(fd, maxBytes) {
     got += n;
   }
   const text = buf.subarray(0, got).toString('utf-8');
-  if (start === 0) return text;
+  if (start === 0) return { text, truncated: false };
   const nl = text.indexOf('\n');
-  return nl === -1 ? '' : text.slice(nl + 1);
+  return { text: nl === -1 ? '' : text.slice(nl + 1), truncated: true };
 }
 
 function parseUsageLines(text) {
@@ -486,23 +492,28 @@ function readUsage(dir) {
   const prev = prevOpen.fd;
   try {
     let liveText = '';
+    let liveTruncated = false;
     let used = 0;
     if (live !== null) {
       try {
-        liveText = readTail(live, USAGE_BYTE_BUDGET);
+        const tail = readTail(live, USAGE_BYTE_BUDGET);
+        liveText = tail.text;
+        liveTruncated = tail.truncated;
         used = Buffer.byteLength(liveText);
       } catch (e) {
+        liveText = '';
+        liveTruncated = true;
         warnings.push(`nb-janitor: cannot read ${escapeDiskName(join(dir, '.nb-usage.log'))} (${e?.code ?? 'error'})`);
       }
     }
     const liveRows = parseUsageLines(liveText);
     let prevRows = [];
-    if (prev !== null && liveRows.length < USAGE_RING && used < USAGE_BYTE_BUDGET) {
+    if (prev !== null && !liveTruncated && liveRows.length < USAGE_RING && used < USAGE_BYTE_BUDGET) {
       try {
         const a = live === null ? null : fstatSync(live, { bigint: true });
         const b = fstatSync(prev, { bigint: true });
         if (a === null || a.ino !== b.ino || a.dev !== b.dev) {
-          prevRows = parseUsageLines(readTail(prev, USAGE_BYTE_BUDGET - used));
+          prevRows = parseUsageLines(readTail(prev, USAGE_BYTE_BUDGET - used).text);
         }
       } catch (e) {
         warnings.push(`nb-janitor: cannot read ${escapeDiskName(join(dir, '.nb-usage.log.1'))} (${e?.code ?? 'error'})`);
