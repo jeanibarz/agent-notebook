@@ -656,9 +656,16 @@ export function sanitizeLesson(raw: string): string {
  */
 const CONFLICT_MARKER_RE = /^(?:<<<<<<<|>>>>>>>)(?: |$)|^=======$/;
 
+/** Remove trailing `\r` characters in O(n) (avoids `/\r+$/` backtracking, issue #703). Internal: not on the package root. */
+export function stripTrailingCr(line: string): string {
+  let end = line.length;
+  while (end > 0 && line.charCodeAt(end - 1) === 13) end--;
+  return end === line.length ? line : line.slice(0, end);
+}
+
 /** True when `line` is a git merge-conflict marker (see {@link CONFLICT_MARKER_RE}). Strips trailing `\r` (e.g. `\r\r\n` lines) so every caller agrees (issue #681). */
 export function isConflictMarker(line: string): boolean {
-  return CONFLICT_MARKER_RE.test(line.replace(/\r+$/, ''));
+  return CONFLICT_MARKER_RE.test(stripTrailingCr(line));
 }
 
 function parseLine(line: string): Entry | null {
@@ -1589,9 +1596,9 @@ export function readShelf(dir: string, shelf: string): ShelfContents {
     // A merge-conflict marker is not a lesson (issue #333): record the first one
     // so callers can warn/refuse, but still parse the line below so show/list
     // output stays what a read would have produced before the guard.
-    // Strip trailing `\r` (e.g. `\r\r\n` lines) so bare markers still match (issue #681).
-    const markerLine = line.replace(/\r+$/, '');
-    if (conflict === null && isConflictMarker(markerLine)) conflict = markerLine;
+    // Strip trailing `\r` (e.g. `\r\r\n` lines) once in O(n) so bare markers match (issues #681, #703).
+    const markerLine = stripTrailingCr(line);
+    if (conflict === null && CONFLICT_MARKER_RE.test(markerLine)) conflict = markerLine;
     if (inMeta && META_RE.test(line)) {
       metaLines.push(line);
       continue;

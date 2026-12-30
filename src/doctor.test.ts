@@ -135,3 +135,22 @@ describe('doctor reporting gaps (issue #659)', () => {
     );
   });
 });
+
+describe('doctor linear CR trimming (issue #703)', () => {
+  test('handles long CR runs without O(n^2) stall and reports stripped CRLFCRLF conflict markers', () => {
+    writeFileSync(join(dir, 'cr.md'), '\r'.repeat(40_000) + 'x\n', 'utf-8');
+    writeFileSync(join(dir, 'conf.md'), '=======\r\r\n+1\tok\n', 'utf-8');
+    const t0 = performance.now();
+    const rep = doctor(dir);
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(500);
+    expect(rep.findings).toContainEqual(
+      expect.objectContaining({
+        code: 'conflict-marker',
+        shelf: 'conf',
+        line: 1,
+        message: 'git merge-conflict marker "======="',
+      }),
+    );
+  });
+});

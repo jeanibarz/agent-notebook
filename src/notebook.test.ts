@@ -193,6 +193,7 @@ import {
   renderEntries,
   sanitizeLesson,
   stripControlChars,
+  stripTrailingCr,
   search,
   setDescription,
   setCallMaxChars,
@@ -7468,6 +7469,24 @@ describe('writeEntries byte cap, CRLFCRLF conflict markers, and listNotebooks de
     expect(readShelf(dir, 'conf').conflict).toBe('<<<<<<<');
     await expect(addEntry(dir, 'conf', 'third')).rejects.toMatchObject({ errorClass: 'corrupt' });
     expect(readFileSync(file, 'utf-8')).toBe(raw);
+  });
+
+  test('stripTrailingCr, isConflictMarker, and readShelf run in linear time on CR runs (issue #703)', () => {
+    const crRun = '\r'.repeat(40_000);
+    const crThenX = crRun + 'x';
+    expect(stripTrailingCr('abc')).toBe('abc');
+    expect(stripTrailingCr('abc\r\r\r')).toBe('abc');
+    expect(stripTrailingCr(crRun)).toBe('');
+    expect(stripTrailingCr(crThenX)).toBe(crThenX);
+
+    writeFileSync(join(dir, 'cr.md'), crThenX + '\n', 'utf-8');
+    const t0 = performance.now();
+    expect(isConflictMarker(crThenX)).toBe(false);
+    expect(readShelf(dir, 'cr').conflict).toBeNull();
+    expect(isConflictMarker('=======' + crRun)).toBe(true);
+    const elapsedMs = performance.now() - t0;
+    // O(n^2) took ~1.8-3.8s on this exact input; O(n) completes in <10ms (allow headroom under load).
+    expect(elapsedMs).toBeLessThan(500);
   });
 
   test('listNotebooks normalizes tab/CR/U+2028/U+2029 in desc while preserving VT/FF for nb brief', () => {

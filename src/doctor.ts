@@ -27,6 +27,7 @@ import {
   sanitizeLesson,
   staleLockMs,
   stripControlChars,
+  stripTrailingCr,
   escapeDiskName,
   dedupKey,
   entryId,
@@ -135,10 +136,11 @@ export function doctor(dir: string): DoctorReport {
       if (stripControlChars(line) !== line) {
         findings.push({ code: 'control-char', shelf, line: n, message: 'line holds a control or bidi character' });
       }
-      if (isConflictMarker(line)) {
+      const markerLine = stripTrailingCr(line);
+      if (isConflictMarker(markerLine)) {
         if (!conflictSeen) {
           conflictSeen = true;
-          findings.push({ code: 'conflict-marker', shelf, line: n, message: `git merge-conflict marker ${JSON.stringify(line)}` });
+          findings.push({ code: 'conflict-marker', shelf, line: n, message: `git merge-conflict marker ${JSON.stringify(markerLine)}` });
         }
         inMeta = false;
         return;
