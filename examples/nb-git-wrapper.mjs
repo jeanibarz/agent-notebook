@@ -490,7 +490,7 @@ const REASON_COMMANDS = new Set(['add', 'merge', 'rm', 'split', 'describe', 'mov
 // Accepted value-taking flags per command (mirrors KNOWN_FLAGS ∩ VALUE_FLAGS in src/cli-args.ts).
 const COMMAND_VALUE_FLAGS = {
   stale: new Set(['--limit']),
-  add: new Set(['--reason', '--note']),
+  add: new Set(['--reason', '--note', '--desc']),
   merge: new Set(['--reason', '--note']),
   split: new Set(['--reason', '--note']),
   rm: new Set(['--reason', '--note']),

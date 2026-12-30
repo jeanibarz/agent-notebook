@@ -214,6 +214,7 @@ export async function runNbCli(
   // `normalizeReason` validates the code against the op's seed-and-grow enum.
   let reasonArg: string | undefined;
   let noteArg: string | undefined;
+  let descArg: string | undefined;
   // The folder's `.nb.json` `maxChars` (RFC 0530): read once per call, held as a
   // call-scoped override (never `process.env`) and cleared in the `finally` below.
   // `nb status` and place-free commands never use `.nb.json`; skipping it keeps them
@@ -234,12 +235,20 @@ export async function runNbCli(
     if (Object.hasOwn(KNOWN_FLAGS, cmd) && KNOWN_FLAGS[cmd].includes('--reason')) {
       // Inside the try so a malformed flag (e.g. `--reason` with no value)
       // becomes a handled exit-1 error, not an uncaught rejection.
-      // Two-phase extraction removes both flags before checking repeats so a
+      // Two-phase extraction removes all flags before checking repeats so a
       // later flag's value (e.g. `--note --reason`) is accepted (issue #378).
-      const { values: reasonFlags, rest: afterReason } = extractSingleOptions(args, ['--reason', '--note'], cmd);
-      reasonArg = reasonFlags['--reason'];
-      noteArg = reasonFlags['--note'];
-      args = afterReason;
+      if (cmd === 'add') {
+        const { values: addFlags, rest: afterAdd } = extractSingleOptions(args, ['--reason', '--note', '--desc'], cmd);
+        reasonArg = addFlags['--reason'];
+        noteArg = addFlags['--note'];
+        descArg = addFlags['--desc'];
+        args = afterAdd;
+      } else {
+        const { values: reasonFlags, rest: afterReason } = extractSingleOptions(args, ['--reason', '--note'], cmd);
+        reasonArg = reasonFlags['--reason'];
+        noteArg = reasonFlags['--note'];
+        args = afterReason;
+      }
     }
     // `flagArgs` is the flag-eligible region: the command plus the pre-`--`
     // positionals, with the global `--json`/`--reason`/`--note` already removed.
@@ -281,6 +290,7 @@ export async function runNbCli(
       json,
       reasonArg,
       noteArg,
+      descArg,
       meta,
       readStdinLine: async (label?: string) => readOneLine(await readStdin(label), label),
       setShelf: (s) => { shelf = s; },

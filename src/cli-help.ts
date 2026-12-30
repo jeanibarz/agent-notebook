@@ -29,7 +29,7 @@ For developers who run AI agents and want them to carry a few durable lessons ac
 usage:
   nb show   <shelf>... [--json]            print one or more notebooks (highest-scored first; --json emits {shelf,description,entries} — a lone object for one shelf, an array for several; each entry carries a dedup key)
   nb stale  <shelf> [--limit N] [--json]   list cull candidates to downvote/rm, most disposable first (lowest score, then stalest; default ${STALE_DEFAULT_LIMIT})
-  nb add    <shelf> "<lesson>"             add a lesson (exact dup skipped; a near-dup still adds but warns; rejected if too long, never truncated)
+  nb add    <shelf> "<lesson>" [--desc "<text>"]  add a lesson (exact dup skipped; a near-dup still adds but warns; rejected if too long, never truncated; --desc sets description only if absent)
   nb add    <shelf> -                      read the lesson from stdin (one line; multi-line is refused)
   nb vote   <shelf> <id|query> +1|-1       upvote/downvote an entry you used
   nb vote   <shelf> <id1,id2,…> +1|-1      batch: vote several ids at once with one delta (one lock, one write)

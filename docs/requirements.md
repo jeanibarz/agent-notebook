@@ -333,18 +333,24 @@ library `addEntry` or a non-dash quoted argument. *(See [DP-5](#dp-5).)*
 
 <a id="fr-add-008"></a>
 **FR-ADD-008 (Should).** An accepted add whose lesson is *not* an exact-normal-form
-duplicate ([FR-ADD-003](#fr-add-003)) but whose trigram-Jaccard `similarity` to an
-existing entry is ≥ the near-duplicate threshold (`NB_NEAR_DUP`, default `0.5`;
+duplicate ([FR-ADD-003](#fr-add-003)) but whose lexical `similarity` to an
+existing entry is ≥ the near-duplicate threshold (`NB_NEAR_DUP`, default `0.42`;
 `0` disables the advisory) SHALL still be stored, and SHALL additionally surface a
 **non-blocking advisory** that names the resembling entry (the most similar; ties
-resolved to the earliest in storage order) and suggests a `merge`. The advisory SHALL NOT block, reject,
+resolved to the earliest in storage order) and suggests a `merge` while stating that
+it is word overlap and may be different. Leading boilerplate prefixes (`[tag]`,
+`TRAP:`, `GOTCHA:`, `WORKS:`, `NOTE:`, `WARN:`, `BUG:`, case-insensitive) are
+stripped for similarity scoring only (`dedupKey` and `entryId` stay untouched); on
+shelves with ≥ 10 entries, shelf-local IDF downweighting (`log((N + 1) / (df + 1))`)
+is used with empty/zero-weight guards. The advisory SHALL NOT block, reject,
 reorder, or otherwise alter the add — a fuzzy match must never cause a silent loss
 ([DP-5](#dp-5)). The resembling entry's id SHALL be recorded in the usage log's
 `collided` field on the (still `accepted`) row, so an accept-with-resemblance is a
 measurable near-duplicate / paraphrase-miss signal, distinct from a hard
 `dedup-blocked`. The check SHALL be deterministic, offline, and dependency-free — a
 lexical overlap, not embeddings or semantic ranking ([NG-001](#ng-001)). *(On the CLI
-the advisory goes to stderr so stdout stays pipe-clean; `--json` carries `nearId`.)*
+the advisory goes to stderr with shared content words so stdout stays pipe-clean;
+`--json` carries `nearId` without adding extra fields.)*
 When the resembling entry is the very one this add evicts from a full shelf, the result
 SHALL carry `nearEvicted: true`, the CLI SHALL print a note that does not suggest an
 `nb merge` naming the (no longer present) id, and the usage log's `collided` field SHALL
@@ -3002,7 +3008,7 @@ to the default (integer vars also fall back on a non-numeric string).
 | `NB_SESSION` | _(unset → blank)_ | — | Session id a caller/hook sets; recorded per usage row ([FR-USAGE-002](#fr-usage-002)) to group a session's calls. |
 | `NB_MAX_LINES` | 50 | 1–5000 | `maxLines` — entries per notebook (a deliberately tight default so eviction pressure stays meaningful and a notebook keeps only what earns its place; raise it for a shelf that genuinely needs more). |
 | `NB_MAX_CHARS` | 200 | 20–2000 | `maxChars` — characters per lesson. A `maxChars` in the folder's `.nb.json` wins over it ([FR-CONFIG-003](#fr-config-003)). |
-| `NB_NEAR_DUP` | 0.5 | 0–1 | `nearThreshold` — trigram-Jaccard similarity at/above which an accepted `add` prints a non-blocking merge advisory ([FR-ADD-008](#fr-add-008)); `0` disables it. |
+| `NB_NEAR_DUP` | 0.42 | 0–1 | `nearThreshold` — lexical similarity at/above which an accepted `add` prints a non-blocking merge advisory ([FR-ADD-008](#fr-add-008)); `0` disables it. |
 | `NB_USAGE_RING` | 5000 | 100–100000 | `usageRing` — rows in the usage log. |
 | `NB_LOOP_N` | 10 | 2–1000 | Loop anomaly: call count threshold. |
 | `NB_LOOP_WINDOW_S` | 120 | 5–86400 | Loop anomaly: window (seconds). |

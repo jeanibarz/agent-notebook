@@ -178,8 +178,9 @@ export function formatListing(
   const nameWidth = names.reduce((w, n) => Math.max(w, n.length), 0);
   const countWidth = rows.reduce((w, r) => Math.max(w, String(r.lessons).length), 0);
   rows.forEach((r, i) => {
-    const trigger = r.desc ?? r.auto; // explicit description, else the (auto) top lesson
-    const descPart = trigger ? `  ${clean(truncateCol(trigger))}${r.desc === null ? '  (auto)' : ''}` : '';
+    const trigger = r.desc ?? r.inheritedDesc ?? r.auto; // explicit description, else inherited base desc, else (auto) top lesson
+    const tag = r.desc !== null ? '' : r.inheritedDesc !== undefined ? '  (inherited)' : '  (auto)';
+    const descPart = trigger ? `  ${clean(truncateCol(trigger))}${tag}` : '';
     lines.push(`  ${names[i]!.padEnd(nameWidth)}  ${String(r.lessons).padStart(countWidth)}${descPart}`);
   });
   if (opts.footer !== undefined) {

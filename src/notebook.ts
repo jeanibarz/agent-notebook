@@ -47,7 +47,7 @@ export interface RateTunable {
 
 export const MAX_LINES: IntTunable = { env: 'NB_MAX_LINES', dflt: 50, lo: 1, hi: 5000 };
 export const MAX_CHARS: IntTunable = { env: 'NB_MAX_CHARS', dflt: 200, lo: 20, hi: 2000 };
-export const NEAR_DUP: RateTunable = { env: 'NB_NEAR_DUP', dflt: 0.5 };
+export const NEAR_DUP: RateTunable = { env: 'NB_NEAR_DUP', dflt: 0.42 };
 export const USAGE_RING: IntTunable = { env: 'NB_USAGE_RING', dflt: 5000, lo: 100, hi: 100000 };
 export const STALE_LOCK_MS: IntTunable = { env: 'NB_STALE_LOCK_MS', dflt: 10_000, lo: 100, hi: 600_000 };
 export const LOCK_GRACE_MS: IntTunable = { env: 'NB_LOCK_GRACE_MS', dflt: 2_000, lo: 0, hi: 600_000 };
@@ -707,23 +707,93 @@ export function dedupKey(text: string): string {
 }
 
 /**
- * Character-trigram Jaccard similarity of two lessons' normal forms, in [0,1].
- * Deterministic, offline, zero-dependency, sub-millisecond on bounded lessons —
- * it is NOT embeddings, semantic search, or a learned/vector ranker ([NG-001]):
- * a cheap lexical overlap used ONLY to raise a *non-blocking* advisory, never to
- * block, reject, or rank. Trigrams are robust to word reordering and small
- * morphological changes ("claiming"/"claim"), which the exact-normal-form dedup
- * key misses.
+ * Leading boilerplate prefixes stripped for similarity scoring ONLY — never
+ * touched by `dedupKey()` or `entryId()` (DP-4 stable IDs).
+ */
+const SIM_PREFIX_RE = /^(?:\[[^\]\n]{1,32}\]|(?:trap|gotcha|works|note|warn|bug)\s*:)\s*/i;
+
+function stripSimilarityPrefix(text: string): string {
+  let cur = text.trimStart();
+  for (let i = 0; i < 4; i++) {
+    const m = SIM_PREFIX_RE.exec(cur);
+    if (!m) break;
+    const rest = cur.slice(m[0].length).trimStart();
+    if (rest === '') break;
+    cur = rest;
+  }
+  return cur;
+}
+
+/**
+ * Character-trigram Jaccard similarity of two lessons' prefix-stripped normal
+ * forms, in [0,1]. Deterministic, offline, zero-dependency, sub-millisecond on
+ * bounded lessons — it is NOT embeddings, semantic search, or a learned/vector
+ * ranker ([NG-001]): a cheap lexical overlap used ONLY to raise a *non-blocking*
+ * advisory, never to block, reject, or rank. Trigrams are robust to word
+ * reordering and small morphological changes ("claiming"/"claim"), which the
+ * exact-normal-form dedup key misses.
  */
 export function similarity(a: string, b: string): number {
-  const ta = trigrams(dedupKey(a));
-  const tb = trigrams(dedupKey(b));
-  // `trigrams` pads its input, so each set holds ≥1 element even for an empty
-  // string; the Jaccard denominator (|A|+|B|−|A∩B| ≥ max(|A|,|B|) ≥ 1) is thus
-  // never zero and needs no guard.
+  const ka = dedupKey(stripSimilarityPrefix(a));
+  const kb = dedupKey(stripSimilarityPrefix(b));
+  // Guard empty remaining sets after prefix stripping so padded empty trigrams
+  // never cause a false 1.0 spike. Preserve similarity('', '') === 1.
+  if (ka === '' || kb === '') {
+    return ka === '' && kb === '' && dedupKey(a) === dedupKey(b) ? 1 : 0;
+  }
+  const ta = trigrams(ka);
+  const tb = trigrams(kb);
   let inter = 0;
   for (const g of ta) if (tb.has(g)) inter++;
   return inter / (ta.size + tb.size - inter);
+}
+
+/** Content tokens (len >= 2) of a lesson after stripping leading boilerplate prefixes. */
+function similarityTokens(text: string): Set<string> {
+  const k = dedupKey(stripSimilarityPrefix(text));
+  if (k === '') return new Set();
+  return new Set(k.split(' ').filter((w) => w.length >= 2));
+}
+
+/** Minimum shelf entry count before shelf-local IDF downweighting activates. */
+const IDF_MIN_ENTRIES = 10;
+
+/**
+ * Build a shelf-local IDF weight lookup: `log((N + 1) / (df + 1))`.
+ * Downweights boilerplate words shared across many entries on the shelf.
+ */
+function buildShelfIdf(entries: readonly Entry[]): (tok: string) => number {
+  const n = entries.length;
+  const df = new Map<string, number>();
+  for (const e of entries) {
+    for (const tok of similarityTokens(e.text)) {
+      df.set(tok, (df.get(tok) ?? 0) + 1);
+    }
+  }
+  return (tok: string): number => Math.log((n + 1) / ((df.get(tok) ?? 0) + 1));
+}
+
+/**
+ * IDF-weighted token Jaccard similarity for shelves with >= 10 entries.
+ * Guards against empty remaining token sets and zero total weight (no div-by-zero
+ * or false 1.0 spike).
+ */
+function idfWeightedSimilarity(a: string, b: string, idf: (tok: string) => number): number {
+  const ta = similarityTokens(a);
+  const tb = similarityTokens(b);
+  if (ta.size === 0 || tb.size === 0) return 0;
+  let inter = 0;
+  let union = 0;
+  for (const tok of ta) {
+    const w = idf(tok);
+    union += w;
+    if (tb.has(tok)) inter += w;
+  }
+  for (const tok of tb) {
+    if (!ta.has(tok)) union += idf(tok);
+  }
+  if (union <= 0) return 0;
+  return inter / union;
 }
 
 /** The set of character trigrams of `s`, padded so boundary characters still form trigrams. */
@@ -1949,7 +2019,7 @@ export function overlappingShelves(dir: string, shelf: string, cap = 3): string[
     .map((x) => x.o);
 }
 
-export function addEntry(dir: string, shelf: string, lesson: string): Promise<AddResult> {
+export function addEntry(dir: string, shelf: string, lesson: string, opts?: { desc?: string }): Promise<AddResult> {
   return withLock(dir, () => {
     const text = sanitizeLesson(lesson);
     assertSafeShelf(shelf);
@@ -1958,9 +2028,27 @@ export function addEntry(dir: string, shelf: string, lesson: string): Promise<Ad
     // below so the mutation reads the shelf once, not twice (issue #251).
     const { metaLines, entries, conflict } = readShelf(dir, shelf);
     assertNotConflicted(shelf, conflict);
+    const cap = maxChars();
+    let cleanDesc: string | undefined;
+    if (opts?.desc !== undefined) {
+      cleanDesc = sanitizeLesson(opts.desc);
+      if (cleanDesc === '') {
+        throw new NbError('bad_args', '--desc must not be empty');
+      }
+      if (cleanDesc.length > cap) {
+        throw new NbError('too_long', `description is ${cleanDesc.length} chars; max is ${cap} — shorten it`);
+      }
+      const existingDescRaw = getMetaValue(metaLines, DESC_KEY);
+      const existingDesc = existingDescRaw === null ? null : stripLineControls(existingDescRaw).trim() || null;
+      if (existingDesc !== null) {
+        throw new NbError(
+          'bad_args',
+          `shelf "${escapeDiskName(shelf)}" already has a description — refusing --desc to avoid overwriting it (use \`nb describe ${escapeDiskName(shelf)} "<text>"\` to change it)`,
+        );
+      }
+    }
     if (text === '') return { added: false, reason: 'empty', evicted: null, evictedAll: [], decayed: null, size: entries.length };
     const id = entryId(text);
-    const cap = maxChars();
     if (text.length > cap) {
       // Reject rather than truncate: a cut-off lesson is often useless, so the
       // agent should retry with a shorter *complete* one. Report the overflow
@@ -1987,10 +2075,13 @@ export function addEntry(dir: string, shelf: string, lesson: string): Promise<Ad
       // something). The threshold is inclusive (`s >= thr`); among entries that
       // clear it the most similar wins, and a tie resolves to the FIRST in
       // storage order (`s > nearSim`, seeded below threshold) — the earliest,
-      // more-established lesson, deterministically.
+      // more-established lesson, deterministically. On shelves with >= 10 entries
+      // use shelf-local IDF word-rarity downweighting so shared boilerplate does
+      // not drown rare signal words.
+      const idf = entries.length >= IDF_MIN_ENTRIES ? buildShelfIdf(entries) : null;
       let nearSim = -1;
       for (const e of entries) {
-        const s = similarity(text, e.text);
+        const s = idf ? idfWeightedSimilarity(text, e.text, idf) : similarity(text, e.text);
         if (s >= thr && s > nearSim) {
           near = e;
           nearSim = s;
@@ -2007,7 +2098,8 @@ export function addEntry(dir: string, shelf: string, lesson: string): Promise<Ad
     // line (never the newcomer), then docks its stalest survivor and moves that
     // line to the end, after the newcomer. See enforceCap.
     const { kept, evicted, decayed } = enforceCap(entries, 1);
-    writeEntries(dir, shelf, kept, metaLines);
+    const nextMeta = cleanDesc !== undefined ? setMetaValue(metaLines, DESC_KEY, cleanDesc) : metaLines;
+    writeEntries(dir, shelf, kept, nextMeta);
     const nearEvicted = near !== null && evicted.some((e) => entryId(e.text) === entryId(near.text));
     return {
       added: true,
@@ -2044,14 +2136,17 @@ export function entryId(text: string): string {
 }
 
 /** A compact "id  text" list of candidate entries, for an actionable selector error. */
-function listHint(items: Entry[], cap = 10): string {
+function listHint(items: Entry[], cap = 10, shelf?: string): string {
   if (items.length === 0) return '  (none)';
   const lines = items.slice(0, cap).map((e) => {
     const cps = [...e.text];
     const shown = cps.length > 60 ? `${cps.slice(0, 60).join('')}…` : e.text;
     return `  ${entryId(e.text)}  ${shown}`;
   });
-  if (items.length > cap) lines.push(`  …(${items.length - cap} more — run \`nb show\`)`);
+  if (items.length > cap) {
+    const showCmd = shelf ? `nb show ${escapeDiskName(shelf)}` : 'nb show';
+    lines.push(`  …(${items.length - cap} more — run \`${showCmd}\`)`);
+  }
   return lines.join('\n');
 }
 
@@ -2072,10 +2167,10 @@ function listHint(items: Entry[], cap = 10): string {
  * resolving many selectors against one array hashes each lesson once instead of
  * once per selector (issue #463). Resolution is identical either way.
  */
-function selectIndex(entries: Entry[], selector: string, ids?: readonly string[]): number {
+function selectIndex(entries: Entry[], selector: string, ids?: readonly string[], shelf?: string): number {
   const sel = selector.trim();
   if (sel === '') {
-    throw new NbError('bad_args', `empty selector — pick an entry by its id:\n${listHint(entries)}`);
+    throw new NbError('bad_args', `empty selector — pick an entry by its id:\n${listHint(entries, 10, shelf)}`);
   }
   // 1) stable id — use only when it UNIQUELY identifies one entry.
   if (/^[0-9a-f]+$/i.test(sel)) {
@@ -2092,7 +2187,7 @@ function selectIndex(entries: Entry[], selector: string, ids?: readonly string[]
           const both = [byId[0], ...other].sort((a, b) => a.i - b.i).map((x) => x.e);
           throw new NbError(
             'ambiguous_selector',
-            `${escapeDiskName(JSON.stringify(selector))} is the id prefix of one entry and also text in ${other.length === 1 ? 'another' : `${other.length} others`} — pick one by its full id:\n${listHint(both)}`,
+            `${escapeDiskName(JSON.stringify(selector))} is the id prefix of one entry and also text in ${other.length === 1 ? 'another' : `${other.length} others`} — pick one by its full id:\n${listHint(both, 10, shelf)}`,
           );
         }
       }
@@ -2108,9 +2203,9 @@ function selectIndex(entries: Entry[], selector: string, ids?: readonly string[]
   // caller re-votes the real lesson by id instead of re-guessing a keyword
   // (the observed failure: agents vote by a topic word absent from the text).
   if (matches.length === 0) {
-    throw new NbError('no_match', `no entry matches ${escapeDiskName(JSON.stringify(selector))}. Pick the one you mean by its id:\n${listHint(entries)}`);
+    throw new NbError('no_match', `no entry matches ${escapeDiskName(JSON.stringify(selector))}. Pick the one you mean by its id:\n${listHint(entries, 10, shelf)}`);
   }
-  throw new NbError('ambiguous_selector', `${escapeDiskName(JSON.stringify(selector))} matches ${matches.length} entries — pick one by its id:\n${listHint(matches.map((x) => x.e))}`);
+  throw new NbError('ambiguous_selector', `${escapeDiskName(JSON.stringify(selector))} matches ${matches.length} entries — pick one by its id:\n${listHint(matches.map((x) => x.e), 10, shelf)}`);
 }
 
 export interface VoteResult {
@@ -2126,7 +2221,7 @@ export function vote(dir: string, shelf: string, selector: string, delta: number
     const { metaLines, entries, conflict } = readShelf(dir, shelf);
     assertNotConflicted(shelf, conflict);
     if (entries.length === 0) throw new NbError('no_match', `notebook for shelf "${shelf}" is empty`);
-    const idx = selectIndex(entries, selector);
+    const idx = selectIndex(entries, selector, undefined, shelf);
     entries[idx].score = clampScore(entries[idx].score + delta);
     // A vote is a touch: move the entry to the fresh END so storage stays in
     // recency order (least-recently-touched-or-docked first). Both signs count — a
@@ -2190,7 +2285,7 @@ export function voteMany(dir: string, shelf: string, selectors: string[], delta:
     const hits: { idx: number; selector: string }[] = [];
     for (const selector of selectors) {
       try {
-        hits.push({ idx: selectIndex(entries, selector, ids), selector });
+        hits.push({ idx: selectIndex(entries, selector, ids, shelf), selector });
       } catch (err) {
         results.push({ selector, error: err instanceof Error ? err.message : String(err) });
       }
@@ -2234,6 +2329,8 @@ export interface MergeResult extends AddResult {
    * own score is NOT inherited — this field is how the caller learns of the loss.
    */
   absorbed: Entry[];
+  /** Original scores of the two merged source entries, aligned with `sources`. */
+  sourceScores?: [number, number];
 }
 
 export function merge(dir: string, shelf: string, selA: string, selB: string, mergedLesson: string): Promise<MergeResult> {
@@ -2242,10 +2339,11 @@ export function merge(dir: string, shelf: string, selA: string, selB: string, me
     // below so the mutation reads the shelf once, not twice (issue #251).
     const { metaLines, entries, conflict } = readShelf(dir, shelf);
     assertNotConflicted(shelf, conflict);
-    const ia = selectIndex(entries, selA);
-    const ib = selectIndex(entries, selB);
+    const ia = selectIndex(entries, selA, undefined, shelf);
+    const ib = selectIndex(entries, selB, undefined, shelf);
     if (ia === ib) throw new NbError('bad_args', 'merge needs two different entries');
     const sources: [string, string] = [entryId(entries[ia].text), entryId(entries[ib].text)];
+    const sourceScores: [number, number] = [entries[ia].score, entries[ib].score];
     const text = sanitizeLesson(mergedLesson);
     if (text === '') throw new NbError('bad_args', 'merged lesson is empty');
     if (text.length > maxChars()) {
@@ -2264,7 +2362,7 @@ export function merge(dir: string, shelf: string, selA: string, selB: string, me
     // lesson is protected like any newcomer.
     const { kept, evicted, decayed } = enforceCap(deduped, 1);
     writeEntries(dir, shelf, kept, metaLines);
-    return { added: true, reason: 'added', evicted: evicted[0] ?? null, evictedAll: evicted, decayed, size: kept.length, id: entryId(text), sources, absorbed };
+    return { added: true, reason: 'added', evicted: evicted[0] ?? null, evictedAll: evicted, decayed, size: kept.length, id: entryId(text), sources, sourceScores, absorbed };
   });
 }
 
@@ -2273,6 +2371,8 @@ export interface SplitResult {
   size: number;
   /** Stable id of the original (overloaded) entry that was split out and removed. */
   source: string;
+  /** Original score of the entry that was split out (inherited by both halves). */
+  sourceScore?: number;
   /** Stable ids of the two entries the split produced, in A,B order. */
   ids: [string, string];
   /** The first (stalest) entry the split's growth (1 → 2) pushed out to stay under cap, or `null`. For the FULL set after a cap decrease, read `evictedAll` (issue #306). */
@@ -2304,7 +2404,7 @@ export function split(
     const { metaLines, entries, conflict } = readShelf(dir, shelf);
     assertNotConflicted(shelf, conflict);
     if (entries.length === 0) throw new NbError('no_match', `notebook for shelf "${shelf}" is empty`);
-    const idx = selectIndex(entries, selector);
+    const idx = selectIndex(entries, selector, undefined, shelf);
     const original = entries[idx];
     const score = original.score; // both halves inherit the overloaded entry's score
 
@@ -2340,7 +2440,7 @@ export function split(
     // are protected (admitted) and the stalest OTHER line ages/evicts.
     const { kept, evicted, decayed } = enforceCap(remaining, 2);
     writeEntries(dir, shelf, kept, metaLines);
-    return { size: kept.length, source: entryId(original.text), ids: [entryId(textA), entryId(textB)], evicted: evicted[0] ?? null, evictedAll: evicted, decayed };
+    return { size: kept.length, source: entryId(original.text), sourceScore: score, ids: [entryId(textA), entryId(textB)], evicted: evicted[0] ?? null, evictedAll: evicted, decayed };
   });
 }
 
@@ -2351,7 +2451,7 @@ export function remove(dir: string, shelf: string, selector: string): Promise<Vo
     const { metaLines, entries, conflict } = readShelf(dir, shelf);
     assertNotConflicted(shelf, conflict);
     if (entries.length === 0) throw new NbError('no_match', `notebook for shelf "${shelf}" is empty`);
-    const idx = selectIndex(entries, selector);
+    const idx = selectIndex(entries, selector, undefined, shelf);
     const [gone] = entries.splice(idx, 1);
     // An emptied UNDESCRIBED shelf is reaped by writeEntries (issues #209, #355).
     writeEntries(dir, shelf, entries, metaLines);
@@ -2418,7 +2518,7 @@ export function move(dir: string, fromShelf: string, toShelf: string, selector: 
     assertNotConflicted(fromShelf, sourceRead.conflict);
     const source = sourceRead.entries;
     if (source.length === 0) throw new NbError('no_match', `notebook for shelf "${fromShelf}" is empty`);
-    const idx = selectIndex(source, selector);
+    const idx = selectIndex(source, selector, undefined, fromShelf);
     const moving = source[idx];
     const id = entryId(moving.text);
     assertNoCaseVariant(dir, toShelf);
@@ -2763,6 +2863,12 @@ export interface NotebookSummary {
   desc: string | null;
   /** When `desc` is `null`, the top-scored lesson used as an `(auto)` fallback trigger; `null` when the notebook has no lessons. */
   auto: string | null;
+  /**
+   * Read-only display fallback for `<base>@<slug>` when it has no explicit `# desc:`
+   * and bare `<base>` in the same store has one (`<baseDesc> — in <slug>`). Absent
+   * when the shelf has its own `# desc:` or does not inherit from a base shelf.
+   */
+  inheritedDesc?: string;
 }
 
 /**
@@ -2881,7 +2987,15 @@ export function listNotebooks(dir: string, opts: ListOptions = {}): NotebookList
   const prefix = opts.prefix ?? '';
   const skipped: SkippedShelf[] = [];
   const conflicts: ConflictShelf[] = [];
-  const matches = listShelves(dir)
+  const allShelves = listShelves(dir);
+  const allShelfSet = new Set(allShelves);
+  const explicitBaseDescs = new Map<string, string | null>();
+  const cleanDesc = (raw: string | null): string | null => {
+    if (raw === null) return null;
+    const cleaned = stripControlChars(raw).replace(/[\t\r\n\u2028\u2029]+/g, ' ').replace(/^ +| +$/g, '');
+    return cleaned === '' ? null : cleaned;
+  };
+  const matches = allShelves
     .filter((shelf) => shelf.startsWith(prefix))
     .map((shelf): NotebookSummary | null => {
       // One read per shelf for both the lesson count and the description (issue
@@ -2898,9 +3012,8 @@ export function listNotebooks(dir: string, opts: ListOptions = {}): NotebookList
       // Keep VT/FF here so `nb brief` can escape them visibly as `\u000b`/`\u000c`
       // (FR-BRIEF-003); normalize tab/CR/LF/U+2028/U+2029 to spaces like
       // `showJson`/`search` (issue #681), and `renderList` cleans VT/FF for `nb list`.
-      const descRaw = getMetaValue(metaLines, DESC_KEY);
-      const descClean = descRaw === null ? null : stripControlChars(descRaw).replace(/[\t\r\n\u2028\u2029]+/g, ' ').replace(/^ +| +$/g, '');
-      const desc = descClean === '' ? null : descClean;
+      const desc = cleanDesc(getMetaValue(metaLines, DESC_KEY));
+      if (!shelf.includes('@')) explicitBaseDescs.set(shelf, desc);
       // Fall back to the top-scored lesson only when there is no explicit
       // description; `ordered` is score-desc with an insertion-order tie-break.
       const auto = desc === null && entries.length > 0 ? stripControlChars(ordered(entries)[0].e.text) : null;
@@ -2908,6 +3021,25 @@ export function listNotebooks(dir: string, opts: ListOptions = {}): NotebookList
     })
     .filter((n): n is NotebookSummary => n !== null)
     .filter((n) => n.lessons > 0 || n.desc !== null);
+  // Read-only base-shelf `# desc:` inheritance for `<base>@<slug>` shelves with
+  // no explicit description. Zero file writes; keeps `desc: null` truthful.
+  for (const row of matches) {
+    if (row.desc !== null) continue;
+    const at = row.shelf.lastIndexOf('@');
+    if (at <= 0 || at === row.shelf.length - 1) continue;
+    const base = row.shelf.slice(0, at);
+    const slug = row.shelf.slice(at + 1);
+    if (!explicitBaseDescs.has(base)) {
+      if (!allShelfSet.has(base)) {
+        explicitBaseDescs.set(base, null);
+      } else {
+        const baseRead = skipUnreadable(base, () => getDescription(dir, base));
+        explicitBaseDescs.set(base, baseRead.error ? null : cleanDesc(baseRead.value ?? null));
+      }
+    }
+    const baseDesc = explicitBaseDescs.get(base);
+    if (baseDesc) row.inheritedDesc = `${baseDesc} — in ${slug}`;
+  }
   matches.sort((a, b) => b.lessons - a.lessons || a.shelf.localeCompare(b.shelf));
   const { limit } = opts;
   const rows = limit != null && !Number.isNaN(limit) ? matches.slice(0, Math.max(0, limit)) : matches;

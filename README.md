@@ -249,7 +249,7 @@ Early. This started as an internal tool for a multi-agent orchestrator and is be
 ```
 nb show   <shelf>... [--json]            print one or more notebooks (highest-scored first; --json emits {shelf,description,entries} — a lone object for one shelf, an array for several; each entry carries a dedup key)
 nb stale  <shelf> [--limit N] [--json]   list cull candidates to downvote/rm, most disposable first (lowest score, then stalest; default 10)
-nb add    <shelf> "<lesson>"             add a lesson (exact dup skipped; a near-dup still adds but warns; rejected if too long, never truncated)
+nb add    <shelf> "<lesson>" [--desc "<text>"]  add a lesson (exact dup skipped; a near-dup still adds but warns; rejected if too long, never truncated; --desc sets description only if absent)
 nb add    <shelf> -                      read the lesson from stdin (one line; multi-line is refused)
 nb vote   <shelf> <id|query> +1|-1       upvote/downvote an entry you used
 nb vote   <shelf> <id1,id2,…> +1|-1      batch: vote several ids at once with one delta (one lock, one write)
@@ -306,7 +306,7 @@ Every `show` line starts with a short stable id — pass that id (or a unique pr
 | `NB_DIR` | `~/.agent-notebook/notebooks` | where the notebooks and the usage log live; set, it is used for every project, and the project folders under `~/.agent-notebook/projects/` are not used (`nb place`) |
 | <a id="nb-max-lines"></a>`NB_MAX_LINES` | `50` | lines per shelf, the cap (1–5000) |
 | `NB_MAX_CHARS` | `200` | characters per lesson (20–2000); a `maxChars` in `<notebooks folder>/.nb.json` wins over it |
-| `NB_NEAR_DUP` | `0.5` | how similar an add must be to an existing lesson to print a merge note; `0` turns it off |
+| `NB_NEAR_DUP` | `0.42` | how similar an add must be to an existing lesson to print a merge note; `0` turns it off |
 | `NB_SESSION` | unset | a session id logged with each call; four of the five `nb stats` signals and the surfacing metrics need it |
 | `NB_ENABLED` | unset | `0`/`false`/`no`/`off` switches the agent loop off for one process, over `git config nb.enabled` |
 | `NB_RETRO_EXTRA_PROMPT` | unset | `nb retro`: absolute path of a text file (at most 64 KiB) appended to the retrospective, with `{project}` and `{session}` filled in |
