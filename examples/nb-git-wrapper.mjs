@@ -684,10 +684,18 @@ async function autoCommit(dir, argv, sessionTrailer = '', paths = null) {
         run(['diff', '--cached', '--quiet']); // exit 0 → nothing staged → nothing to commit
         return;
       } catch (e) {
-        if (e?.status !== 1) return; // only exit 1 means staged changes; timeout/error/ENOENT must not commit
+        if (e?.status !== 1) {
+          try { run(['reset', '-q']); } catch { /* fail-open */ }
+          return; // only exit 1 means staged changes; timeout/error/ENOENT must not commit
+        }
       }
       const msg = `nb ${cmd}${shelf ? ` ${shelf}` : ''}`.slice(0, 72);
-      run(['commit', '--quiet', '-m', msg, ...(sessionTrailer ? ['-m', sessionTrailer] : [])]);
+      try {
+        run(['commit', '--quiet', '-m', msg, ...(sessionTrailer ? ['-m', sessionTrailer] : [])]);
+      } catch (e) {
+        try { run(['reset', '-q']); } catch { /* fail-open */ }
+        throw e;
+      }
     } catch {
       /* fail-open: never fail an nb call because the backup commit failed */
     }
@@ -717,7 +725,15 @@ async function sessionTrailerFor(entry, dir) {
     } finally {
       nbm.setCallMaxChars?.(undefined);
     }
-    if (session.length > cap) session = session.slice(0, cap - 1) + '…';
+    if (session.length > cap) {
+      let end = cap - 1;
+      if (end > 0) {
+        const prev = session.charCodeAt(end - 1);
+        const next = session.charCodeAt(end);
+        if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end--;
+      }
+      session = session.slice(0, end) + '…';
+    }
     return session.trim() ? `Nb-Session: ${session}` : '';
   } catch {
     return '';

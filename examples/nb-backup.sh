@@ -60,6 +60,7 @@ set -uo pipefail
 unset GIT_ALTERNATE_OBJECT_DIRECTORIES \
     GIT_CEILING_DIRECTORIES \
     GIT_COMMON_DIR \
+    GIT_CONFIG \
     GIT_CONFIG_COUNT \
     GIT_CONFIG_PARAMETERS \
     GIT_DIR \
@@ -309,7 +310,7 @@ lock_birthtime() {
 read_lock_owner() {
     local owner="$1/owner" val=""
     is_real_file "$owner" || return 1
-    IFS= read -r val < "$owner" 2>/dev/null || [ -n "$val" ] || return 1
+    { IFS= read -r val < "$owner"; } 2>/dev/null || [ -n "$val" ] || return 1
     val="${val#"${val%%[![:space:]]*}"}"
     val="${val%"${val##*[![:space:]]}"}"
     [ -n "$val" ] || return 1
@@ -677,7 +678,7 @@ fi
 CFG_REMOTE="$(git config --get "branch.${BRANCH}.pushRemote" 2>/dev/null || true)"
 [ -n "$CFG_REMOTE" ] || CFG_REMOTE="$(git config --get remote.pushDefault 2>/dev/null || true)"
 [ -n "$CFG_REMOTE" ] || CFG_REMOTE="$(git config --get "branch.${BRANCH}.remote" 2>/dev/null || true)"
-if [ -n "$CFG_REMOTE" ] && git remote get-url -- "$CFG_REMOTE" >/dev/null 2>&1; then
+if [ -n "$CFG_REMOTE" ]; then
     REMOTE="$CFG_REMOTE"
 elif git remote get-url origin >/dev/null 2>&1; then
     REMOTE="origin"

@@ -1610,4 +1610,72 @@ printf 'rc=%s fail=%s held=%s exists=%s' "$rc" "$GIT_LOCK_FAIL" "$GIT_LOCK_HELD"
       rmSync(outside, { recursive: true, force: true });
     }
   });
+
+  test.skipIf(process.platform === 'win32')('scrubs GIT_CONFIG, honors URL/path pushRemote without silent origin fallback, and silences unreadable lock owner (#711)', () => {
+    const base = mkdtempSync(join(tmpdir(), 'agent-notebook-backup-711-'));
+    try {
+      const orig = join(base, 'orig.git');
+      const evil = join(base, 'evil.git');
+      const dest = join(base, 'dest.git');
+      const nb = join(base, 'nb');
+      for (const r of [orig, evil, dest]) execFileSync('git', ['init', '-q', '-b', 'main', '--bare', r]);
+      execFileSync('git', ['init', '-q', '-b', 'main', nb]);
+      execFileSync('git', ['-C', nb, 'config', 'user.email', 't@t']);
+      execFileSync('git', ['-C', nb, 'config', 'user.name', 't']);
+      execFileSync('git', ['-C', nb, 'remote', 'add', 'origin', orig]);
+      execFileSync('git', ['-C', nb, 'remote', 'add', 'evil', evil]);
+      writeFileSync(join(nb, 's.md'), '+1\tv1\n');
+      execFileSync('git', ['-C', nb, 'add', '.']);
+      execFileSync('git', ['-C', nb, 'commit', '-qm', 'init']);
+
+      // Inherited GIT_CONFIG must not divert push from origin to evil.
+      const cfg = join(base, 'evil.gitconfig');
+      writeFileSync(cfg, '[branch "main"]\n\tpushRemote = evil\n');
+      const env: NodeJS.ProcessEnv = { ...process.env, NB_DIR: nb, GIT_CONFIG: cfg };
+      delete env.XDG_RUNTIME_DIR;
+      let r = spawnSync('bash', [script], { env, encoding: 'utf-8' });
+      expect(r.status).toBe(0);
+      expect(spawnSync('git', ['-C', orig, 'rev-parse', '--verify', 'refs/heads/main'], { encoding: 'utf-8' }).status).toBe(0);
+      expect(spawnSync('git', ['-C', evil, 'rev-parse', '--verify', 'refs/heads/main'], { encoding: 'utf-8' }).status).not.toBe(0);
+
+      // Configured filesystem path pushRemote pushes directly to dest.git, not origin.
+      const cleanEnv: NodeJS.ProcessEnv = { ...process.env, NB_DIR: nb };
+      delete cleanEnv.XDG_RUNTIME_DIR;
+      execFileSync('git', ['-C', nb, 'config', 'branch.main.pushRemote', dest]);
+      writeFileSync(join(nb, 's.md'), '+1\tv2\n');
+      r = spawnSync('bash', [script], { env: cleanEnv, encoding: 'utf-8' });
+      expect(r.status).toBe(0);
+      expect(execFileSync('git', ['-C', dest, 'show', 'refs/heads/main:s.md'], { encoding: 'utf-8' })).toBe('+1\tv2\n');
+      expect(execFileSync('git', ['-C', orig, 'show', 'refs/heads/main:s.md'], { encoding: 'utf-8' })).toBe('+1\tv1\n');
+
+      // Missing/typo'd configured pushRemote fails loudly instead of silently pushing to origin.
+      execFileSync('git', ['-C', nb, 'config', 'branch.main.pushRemote', 'no-such-remote']);
+      writeFileSync(join(nb, 's.md'), '+1\tv3\n');
+      r = spawnSync('bash', [script], { env: cleanEnv, encoding: 'utf-8' });
+      expect(r.status).toBe(1);
+      expect(execFileSync('git', ['-C', orig, 'show', 'refs/heads/main:s.md'], { encoding: 'utf-8' })).toBe('+1\tv1\n');
+
+      // Unreadable <lock>/owner does not leak "Permission denied" to stderr.
+      const src = readFileSync(script, 'utf-8');
+      const fnStart = src.indexOf('is_real_file()');
+      const fnEnd = src.indexOf('# Write `<lock>/owner`');
+      const lockDir = join(base, 'lock');
+      mkdirSync(lockDir);
+      const ownerPath = join(lockDir, 'owner');
+      writeFileSync(ownerPath, '123.deadbeef\n');
+      chmodSync(ownerPath, 0o000);
+      try {
+        const ownRes = spawnSync(
+          'bash',
+          ['-c', `set -uo pipefail\n${src.slice(fnStart, fnEnd)}\nread_lock_owner ${JSON.stringify(lockDir)}`],
+          { encoding: 'utf-8' },
+        );
+        expect(ownRes.stderr).toBe('');
+      } finally {
+        chmodSync(ownerPath, 0o600);
+      }
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
 });

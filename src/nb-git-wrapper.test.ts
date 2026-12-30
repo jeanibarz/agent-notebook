@@ -679,4 +679,47 @@ describe('nb-git-wrapper commit safety guards', () => {
     expect(files).toContain('dst.md');
     expect(files).not.toContain('src.md');
   });
+
+  test('autoCommit unstages on commit or non-1 diff failure and sessionTrailerFor does not split surrogate pairs (#711)', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'nb-git-wrap-711-'));
+    try {
+      // Pre-commit hook failure must not leave alpha.md or .gitignore staged for the next command.
+      const hookDir = join(nbDir, '.git', 'hooks');
+      mkdirSync(hookDir, { recursive: true });
+      const hook = join(hookDir, 'pre-commit');
+      writeFileSync(hook, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+      const rFail = runWrapper(['add', 'alpha', 'alpha lesson']);
+      expect(rFail.status).toBe(0);
+      const stagedAfterFail = execFileSync('git', ['-C', nbDir, 'diff', '--cached', '--name-only'], { encoding: 'utf-8' }).trim();
+      expect(stagedAfterFail).toBe('');
+      rmSync(hook);
+
+      // Non-1 exit from `git diff --cached --quiet` must also unstage changes.
+      const binDir = join(tmp, 'bin');
+      mkdirSync(binDir);
+      const realGit = execFileSync('which', ['git'], { encoding: 'utf-8' }).trim();
+      writeFileSync(
+        join(binDir, 'git'),
+        `#!/bin/sh\ncase "$*" in *"diff --cached --quiet"*) exit 128;; esac\nexec "${realGit}" "$@"\n`,
+        { mode: 0o755 },
+      );
+      const rDiff = runWrapper(['add', 'gamma', 'gamma lesson'], { PATH: `${binDir}:${process.env.PATH ?? ''}` });
+      expect(rDiff.status).toBe(0);
+      expect(execFileSync('git', ['-C', nbDir, 'diff', '--cached', '--name-only'], { encoding: 'utf-8' }).trim()).toBe('');
+
+      // Next normal command commits only beta.md, not previously failed alpha.md/gamma.md.
+      // Also exercise sessionTrailerFor surrogate-pair boundary when capping NB_SESSION.
+      const rBeta = runWrapper(['add', 'beta', 'beta lesson'], {
+        NB_GIT_SESSION_TRAILER: '1',
+        NB_MAX_CHARS: '20',
+        NB_SESSION: `${'a'.repeat(18)}😀x`,
+      });
+      expect(rBeta.status).toBe(0);
+      const body = execFileSync('git', ['-C', nbDir, 'log', '-1', '--format=%B'], { encoding: 'utf-8' });
+      expect(body).toContain(`Nb-Session: ${'a'.repeat(18)}…`);
+      expect(body).not.toContain('\uFFFD');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
