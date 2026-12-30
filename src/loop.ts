@@ -551,9 +551,10 @@ function layeredBody(
   const domainHeading = hadDomain ? '### ' + LAYERED_TEXT.domainTitle : null;
   const globalHeading = hadGlobal ? '### ' + LAYERED_TEXT.globalTitle : null;
   const notes = derived ? LAYERED_TEXT_DERIVED : LAYERED_TEXT;
+  const listAllLimit = Math.max(LAYERED_LIMIT, listing.total);
   const tail = [''];
-  if (unread > 0) tail.push(LAYERED_TEXT.unclassified(unread));
-  tail.push(hidden > 0 && !hadProject && unread === 0 ? notes.noneForSlug(hidden, cSlug) : notes.hidden(hidden, cSlug));
+  if (unread > 0) tail.push(LAYERED_TEXT.unclassified(unread, listAllLimit));
+  tail.push(hidden > 0 && !hadProject && unread === 0 ? notes.noneForSlug(hidden, cSlug, listAllLimit) : notes.hidden(hidden, cSlug, listAllLimit));
 
   // Fixed cost of everything except the kept rows and optional cut line.
   // A layer heading stays whenever it had rows before the cut (FR-BRIEF-002).

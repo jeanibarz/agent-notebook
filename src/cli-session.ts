@@ -145,13 +145,11 @@ export function startPlan(place: Place, welcome: boolean, sessionRaw: string | u
   const enabled = memo.enabled ?? resolveEnabled;
   const project = memo.project ?? resolveProject;
   const home = dirname(dirname(place.projectsDir));
-  let name: string | null | undefined;
+  let resolved: ProjectState | null | undefined;
+  const projectState = (): ProjectState | null => (resolved === undefined ? (resolved = projectForLayout(place, project)) : resolved);
   const projectName = (): string | null => {
-    if (name === undefined) {
-      const st = projectForLayout(place, project);
-      name = remoteNamed(st) ? st.name : null;
-    }
-    return name;
+    const st = projectState();
+    return remoteNamed(st) ? st.name : null;
   };
   return prepareSessionStart({
     welcome,
@@ -166,6 +164,10 @@ export function startPlan(place: Place, welcome: boolean, sessionRaw: string | u
     canName: () => cwd !== null && (env.NB_PROJECT_SLUG ? true : gitMayExist(cwd, env)),
     switchOn: () => cwd === null || enabled(env, cwd).enabled,
     fits: (n) => setupNoteFits(setupNoteText(n.kind, n.name), maxChars),
+    canOwn: (n) => {
+      const st = projectState();
+      return remoteNamed(st) && st.name === n && placeRefusal(place, st, 'own') === null;
+    },
   });
 }
 
@@ -263,27 +265,31 @@ export async function placeDefault(p: Place, value: string | undefined, extra: s
   let here = false;
   let shelvesStay = false;
   let noProject = false;
+  let ownRefused: string | null = null;
   if (!nbDirSet && p.kind !== 'unknown') {
     const st = projectForLayout(p);
     noProject = st === null || st.name === '' || st.source === 'folder' || st.bare;
     if (choice === 'own') {
       if (p.kind === 'own') here = true;
-      else if (remoteNamed(st) && placeRefusal(p, st, 'own') === null) {
-        try {
-          const r = await placeOwn(p.shared, p.projectsDir, st.name, {}, { onlyIfNoShelves: true });
-          shelvesStay = r.skipped === true;
-          here = !shelvesStay;
-          if (here) markSeen(p.projectsDir, st);
-        } catch (e) {
-          if (e instanceof NbError && e.errorClass === 'bad_args') throw e;
-          // The choice is recorded; the folder is made by the next chat that starts here.
+      else if (remoteNamed(st)) {
+        ownRefused = placeRefusal(p, st, 'own');
+        if (ownRefused === null) {
+          try {
+            const r = await placeOwn(p.shared, p.projectsDir, st.name, {}, { onlyIfNoShelves: true });
+            shelvesStay = r.skipped === true;
+            here = !shelvesStay;
+            if (here) markSeen(p.projectsDir, st);
+          } catch (e) {
+            if (e instanceof NbError && e.errorClass === 'bad_args') throw e;
+            // The choice is recorded; the folder is made by the next chat that starts here.
+          }
         }
       }
     } else {
       markSeen(p.projectsDir, st);
     }
   }
-  process.stdout.write(json ? JSON.stringify({ default: choice, source: 'chosen' }) + '\n' : defaultDone(choice, { nbDirSet, here, shelvesStay, noProject }));
+  process.stdout.write(json ? JSON.stringify({ default: choice, source: 'chosen' }) + '\n' : defaultDone(choice, { nbDirSet, here, shelvesStay, noProject, ownRefused }));
   return `default-${choice}`;
 }
 

@@ -27,7 +27,7 @@ import {
   usageRing,
 } from './notebook.js';
 import type { ConflictShelf, SkippedShelf } from './notebook.js';
-import { parseUsage } from './usage.js';
+import { parseUsageWithMeta } from './usage.js';
 import type { UsageRow } from './usage.js';
 
 export interface CommandStat {
@@ -942,7 +942,7 @@ export function stats(
   const now = opts.now ?? Date.now();
   const rawWindowMs = opts.windowMs ?? DEFAULT_WINDOW_MS;
   const windowMs = Number.isFinite(rawWindowMs) && rawWindowMs > 0 && rawWindowMs <= MAX_WINDOW_MS ? rawWindowMs : DEFAULT_WINDOW_MS;
-  const parsed = parseUsage(dir);
+  const { rows: parsed, truncated: usageTruncated } = parseUsageWithMeta(dir);
   // Parse each row's timestamp once per stats() call and reuse it across windowing,
   // loop detection, went-silent, failed-search sorting, ring coverage, and activity.
   const tsOf = new Map<UsageRow, number>();
@@ -1228,7 +1228,7 @@ export function stats(
   // here, before the inventory, because it also sets the add-rate divisor (#511).
   const ringCap = usageRing();
   let uncoveredOldest: number | null = null;
-  if (parsed.length >= ringCap) {
+  if (parsed.length >= ringCap || usageTruncated) {
     let oldest: number | null = null;
     for (const r of parsed) {
       const t = rowTs(r);

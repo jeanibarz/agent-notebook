@@ -99,12 +99,12 @@ export const LAYERED_TEXT = {
     `(none yet — a new project shelf is created by your first \`nb add <situation>@${slug} …\`)`,
   domainTitle: 'Domain layer (bare shelves)',
   globalTitle: 'Global layer',
-  unclassified: (n: number): string =>
-    `  (${n} more shelf(s) were not classified, and a shelf for this project may be among them; \`nb list --limit 1000\` shows all)`,
-  noneForSlug: (hidden: number, slug: string): string =>
-    `  (NOTE: ${hidden} shelf(s) for other projects hidden and NONE end in @${slug} — if that slug is wrong, run \`nb list --limit 1000\` to see them all)`,
-  hidden: (hidden: number, slug: string): string =>
-    `  (${hidden} shelf(s) for other projects hidden (slug: ${slug}); \`nb list --limit 1000\` shows all)`,
+  unclassified: (n: number, total = 1000): string =>
+    `  (${n} more shelf(s) were not classified, and a shelf for this project may be among them; \`nb list --limit ${total}\` shows all)`,
+  noneForSlug: (hidden: number, slug: string, total = 1000): string =>
+    `  (NOTE: ${hidden} shelf(s) for other projects hidden and NONE end in @${slug} — if that slug is wrong, run \`nb list --limit ${total}\` to see them all)`,
+  hidden: (hidden: number, slug: string, total = 1000): string =>
+    `  (${hidden} shelf(s) for other projects hidden (slug: ${slug}); \`nb list --limit ${total}\` shows all)`,
 };
 
 /**
@@ -113,10 +113,10 @@ export const LAYERED_TEXT = {
  * `nb project --why`, which shows where the name comes from.
  */
 export const LAYERED_TEXT_DERIVED = {
-  noneForSlug: (hidden: number, name: string): string =>
-    `  (NOTE: ${hidden} shelf(s) for other projects hidden and NONE end in @${name} — \`nb project --why\` shows where this project name comes from; \`nb list --limit 1000\` shows them all)`,
-  hidden: (hidden: number, name: string): string =>
-    `  (${hidden} shelf(s) for other projects hidden (project name: ${name}, from \`nb project\`); \`nb list --limit 1000\` shows all)`,
+  noneForSlug: (hidden: number, name: string, total = 1000): string =>
+    `  (NOTE: ${hidden} shelf(s) for other projects hidden and NONE end in @${name} — \`nb project --why\` shows where this project name comes from; \`nb list --limit ${total}\` shows them all)`,
+  hidden: (hidden: number, name: string, total = 1000): string =>
+    `  (${hidden} shelf(s) for other projects hidden (project name: ${name}, from \`nb project\`); \`nb list --limit ${total}\` shows all)`,
 };
 
 /**

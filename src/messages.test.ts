@@ -1105,6 +1105,17 @@ describe('nb config describes the retro files and the extra prompt (FR-CONFIG-00
       extra: { status: 'used', path: x, chars: 3, duplicate: false },
     });
     expect(j.messages.brief.global).toEqual({ file: 'brief.txt', status: 'absent' });
+
+    // Without a project name, --json matches human text instead of reporting "used" (#707).
+    const noProj = JSON.parse(nb(['config', '--json'], { NB_RETRO_EXTRA_PROMPT: x }).out) as Record<string, any>;
+    expect(noProj.messages.retro.extra).toEqual({ status: 'needs-project', path: x, chars: 3 });
+
+    // Whitespace-only file is omitted by retro(), so both text and --json report not used / refused (#707).
+    const blank = extraFile('   \n\t  ');
+    const blankTxt = rows(nb(['config'], { NB_PROJECT_SLUG: 'acme', NB_RETRO_EXTRA_PROMPT: blank }).out).find((l) => l.startsWith('retro.env='))!;
+    expect(blankTxt).toBe(`retro.env=${blank}  (env NB_RETRO_EXTRA_PROMPT, not used: file is empty)`);
+    const blankJson = JSON.parse(nb(['config', '--json'], { NB_PROJECT_SLUG: 'acme', NB_RETRO_EXTRA_PROMPT: blank }).out) as Record<string, any>;
+    expect(blankJson.messages.retro.extra).toEqual({ status: 'refused', path: blank, reason: 'file is empty' });
   });
 
   test('without messages/, the variable alone changes nothing in nb config (text and --json)', () => {

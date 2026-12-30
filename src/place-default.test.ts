@@ -611,4 +611,18 @@ describe('a start never undoes what nb place chose, decided under the lock (FR-S
     expect(listing(projects)).toEqual(['.layout', '.seen-acme-app']);
     expect(nb(['place']).out).toMatch(/^shared: /);
   });
+
+  test('Note B is suppressed and no .seen-* is written when placeRefusal rejects own; place default own explains refusal (#707)', () => {
+    setLayout('ask\n');
+    const longRepo = mkRepo('long-repo', 'https://github.com/my-org-name/a-very-long-repository-name-exceeding-sixty-four-characters-total.git');
+    const b = nb(['brief', '--welcome', '--session', 'sess12345678'], longRepo, { NB_ENABLED: '1' });
+    expect(b.code).toBe(0);
+    expect(b.out).not.toContain('Where should the notes for this project be kept?');
+    expect(listing(projects)).toEqual(['.layout']);
+
+    const defaultRepo = mkRepo('default-repo', 'https://example.com/default.git');
+    const d = nb(['place', 'default', 'own'], defaultRepo);
+    expect(d.code).toBe(0);
+    expect(d.out).toContain('This project stays in the shared notebook because "default" cannot be the name of a project notebook');
+  });
 });

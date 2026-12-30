@@ -337,6 +337,7 @@ export function gatherFacts(input: FactsInput, overrides: Partial<FactsDeps> = {
   let folder: StatusFacts['live']['folder'] = 'ok';
   let log: StatusFacts['live']['log'] = 'absent';
   let logKind: StatusFacts['live']['logKind'];
+  let tooLargeReason: StatusFacts['live']['tooLargeReason'];
   let shelves: number | null = null;
   if (dir !== null) {
     try {
@@ -372,12 +373,19 @@ export function gatherFacts(input: FactsInput, overrides: Partial<FactsDeps> = {
         if (state !== 'file' && state !== 'absent') {
           log = 'not-file';
           logKind = state.refused;
-        } else if (Number(st.size) >= usageTooLargeBytes() && (prevBlocks(deps, dir) || !safe(() => deps.writable(dir), false))) log = 'too-large';
-        else {
-          try {
-            log = deps.writable(file) ? 'ok' : 'unwritable';
-          } catch {
-            log = 'unwritable';
+        } else {
+          const tooLarge = Number(st.size) >= usageTooLargeBytes();
+          const prevBlocked = tooLarge && prevBlocks(deps, dir);
+          const dirUnwritable = tooLarge && !prevBlocked && !safe(() => deps.writable(dir), false);
+          if (prevBlocked || dirUnwritable) {
+            log = 'too-large';
+            tooLargeReason = prevBlocked ? 'prev-blocks' : 'dir-unwritable';
+          } else {
+            try {
+              log = deps.writable(file) ? 'ok' : 'unwritable';
+            } catch {
+              log = 'unwritable';
+            }
           }
         }
       } catch (e) {
@@ -449,7 +457,12 @@ export function gatherFacts(input: FactsInput, overrides: Partial<FactsDeps> = {
       keyKind: keyKindOf(key),
       key,
     },
-    live: { folder, log, ...(logKind !== undefined ? { logKind } : {}) },
+    live: {
+      folder,
+      log,
+      ...(logKind !== undefined ? { logKind } : {}),
+      ...(tooLargeReason !== undefined ? { tooLargeReason } : {}),
+    },
     rows,
     rowsRead: all.length,
     since,
