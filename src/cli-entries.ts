@@ -2,6 +2,7 @@
 // Sits strictly below `src/cli.ts`; exact internal imports: cli-args, notebook, render, suggest, usage.
 
 import {
+  assertOperandCount,
   extractSingleOptions,
   need,
   parseDelta,
@@ -23,6 +24,7 @@ import {
   maxChars,
   merge,
   move,
+  moveAll,
   NbError,
   notebookExists,
   readShelf,
@@ -199,6 +201,23 @@ function hasEffectiveDesc(dir: string, shelf: string): boolean {
     // Post-write advisory check only: an unreadable/hostile base shelf must never fail an already-committed add.
   }
   return false;
+}
+
+function findLongerSlugTwin(dir: string, shelf: string): string | null {
+  const at = shelf.lastIndexOf('@');
+  if (at <= 0 || at >= shelf.length - 1) return null;
+  const base = shelf.slice(0, at);
+  const shortSlug = shelf.slice(at + 1).toLowerCase();
+  const suffix = `-${shortSlug}`;
+  for (const s of listShelves(dir)) {
+    if (s === shelf) continue;
+    const sat = s.lastIndexOf('@');
+    if (sat <= 0 || sat >= s.length - 1) continue;
+    if (s.slice(0, sat) !== base) continue;
+    const candSlug = s.slice(sat + 1).toLowerCase();
+    if (candSlug.length > suffix.length && candSlug.endsWith(suffix)) return s;
+  }
+  return null;
 }
 
 /**
@@ -465,6 +484,14 @@ export async function handleAdd(call: EntryCall): Promise<CommandOutcome> {
   else if (r.reason === 'too-long') throw new Error(`lesson too long: ${r.length} chars, ${r.overflow} over the ${maxChars()} limit — trim at least ${r.overflow} and retry as ONE complete line; it was NOT truncated or stored.`);
   else {
     process.stdout.write(`added — ${plural(r.size, 'line')}${formatCapSideEffects(r)}\n`);
+    const votedEvicted = r.evictedAll.filter((e) => e.score >= 2);
+    if (votedEvicted.length > 0) {
+      const first = votedEvicted[0]!;
+      const more = votedEvicted.length - 1;
+      process.stderr.write(
+        `note: evicted a voted lesson [${fmt(first.score)}] "${stripLineControls(first.text)}"${more > 0 ? ` (+${more} more voted)` : ''} — shelf is full; raise NB_MAX_LINES if needed.\n`,
+      );
+    }
     // Non-blocking near-duplicate advisory: the lesson WAS stored (stdout
     // above), and this hint goes to stderr so stdout stays pipe-clean. It
     // surfaces the resembling lesson at the moment of re-derivation, so the
@@ -495,7 +522,15 @@ export async function handleAdd(call: EntryCall): Promise<CommandOutcome> {
     // `add` the agent is not otherwise told about. stderr, so stdout stays
     // pipe-clean; the exit code is unchanged.
     if (r.created) {
-      writeCreatedNote(shelf, r.similarShelves ?? [], r.id, descArg === undefined);
+      writeCreatedNote(shelf, r.similarShelves ?? [], r.id, descArg === undefined && !hasEffectiveDesc(dir, shelf));
+      const twin = findLongerSlugTwin(dir, shelf);
+      if (twin !== null) {
+        const safeShelf = escapeDiskName(shelf);
+        const safeTwin = escapeDiskName(twin);
+        process.stderr.write(
+          `note: "${safeTwin}" already exists (longer project name) — add there instead, or combine with: nb move --all ${safeShelf} ${safeTwin}\n`,
+        );
+      }
     } else if (descArg === undefined && r.size >= 5 && !hasEffectiveDesc(dir, shelf)) {
       const safeShelf = escapeDiskName(shelf);
       process.stderr.write(
@@ -576,7 +611,7 @@ export async function handleVote(call: EntryCall): Promise<CommandOutcome> {
     if (json) {
       process.stdout.write(JSON.stringify(results) + '\n');
     } else {
-      for (const r of landed) process.stdout.write(`${sign} → [${fmt(r.score as number)}] ${r.text}\n`);
+      for (const r of landed) process.stdout.write(`${sign} → [${fmt(r.score as number)}]${r.capped ? ' (max)' : ''} ${r.text}\n`);
       // Failures go to stderr so stdout stays a clean list of the votes
       // that landed; the first line of each selector's error is enough.
       for (const r of failed) {
@@ -632,7 +667,7 @@ export async function handleVote(call: EntryCall): Promise<CommandOutcome> {
   meta.entries = [entryId(r.text)];
   meta.outcome = delta > 0 ? 'up' : 'down';
   if (json) process.stdout.write(JSON.stringify(r) + '\n');
-  else process.stdout.write(`${delta > 0 ? '+1' : '-1'} → [${fmt(r.score)}] ${r.text}\n`);
+  else process.stdout.write(`${delta > 0 ? '+1' : '-1'} → [${fmt(r.score)}]${r.capped ? ' (max)' : ''} ${r.text}\n`);
 }
 
 export async function handleMerge(call: EntryCall): Promise<CommandOutcome> {
@@ -773,54 +808,145 @@ export async function handleRm(call: EntryCall): Promise<CommandOutcome> {
 }
 
 export async function handleMove(call: EntryCall): Promise<CommandOutcome> {
-  const { dir, args, json, reasonArg, noteArg, meta, setShelf } = call;
-  const from = need(args[1], 'from-shelf');
-  setShelf(from);
-  rejectIdInShelfSlot(call, from, 'usage: nb move <from-shelf> <to-shelf> <id|query>', (m, id) =>
-    `nb move ${m} ${escapeDiskName(args[2] ?? '<to-shelf>')} ${escapeDiskName(id)}`,
-  );
-  const to = need(args[2], 'to-shelf');
-  const selector = need(args[3], 'id|query');
-  // Usage log: attribute the call to the SOURCE shelf (the one the entry
-  // leaves); the moved id is in `meta.entries`, so a reader sees which
-  // lesson relocated even though the op spans two shelves.
-  // Only the SOURCE is guarded: `move` auto-creates the target like `add`,
-  // so a never-created target is intentional, but a never-created source is
-  // the same typo the core would mislabel "is empty" (issue #200).
-  requireExistingShelf(dir, from, 'move', setShelf);
-  let r;
-  try {
-    r = await move(dir, from, to, selector);
-  } catch (err) {
-    if (err instanceof NbError && err.errorClass === 'no_match' && SIX_HEX_RE.test(selector.trim())) {
-      const id = selector.trim();
-      const matches = findIdShelves(dir, id, from);
-      if (matches.length > 0) {
-        throw new NbError(
-          'no_match',
-          `${err.message}${idLocatorSuffix(matches, (m) => `nb move ${m} ${escapeDiskName(to)} ${escapeDiskName(id)}`)}`,
-        );
-      }
+  const { dir, flagArgs, operands, json, reasonArg, noteArg, meta, setShelf } = call;
+  let wantAll = false;
+  let wantDryRun = false;
+  let wantAllowEvict = false;
+  const rest: string[] = [flagArgs[0]!];
+  for (let i = 1; i < flagArgs.length; i++) {
+    const tok = flagArgs[i]!;
+    if (tok === '--all') {
+      if (wantAll) throw new NbError('bad_args', '--all given more than once for `nb move` — pass it once');
+      wantAll = true;
+      continue;
     }
-    throw err;
+    if (tok === '--dry-run') {
+      if (wantDryRun) throw new NbError('bad_args', '--dry-run given more than once for `nb move` — pass it once');
+      wantDryRun = true;
+      continue;
+    }
+    if (tok === '--allow-evict') {
+      if (wantAllowEvict) throw new NbError('bad_args', '--allow-evict given more than once for `nb move` — pass it once');
+      wantAllowEvict = true;
+      continue;
+    }
+    rest.push(tok);
   }
-  meta.entries = [r.id];
-  meta.outcome = r.reason === 'moved' ? 'moved' : 'move-blocked';
-  if (r.collidedId) meta.collided = r.collidedId;
-  recordEvictionUsage(meta, r);
-  // Reason lives in the usage log only (move enum: consolidate · other).
-  recordReasonUsage(meta, 'move', reasonArg, noteArg);
-  if (json) process.stdout.write(JSON.stringify(r) + '\n');
-  else if (r.reason === 'duplicate') {
-    process.stdout.write(
-      `skipped (an exact duplicate already lives in "${to}") — "${from}" unchanged, "${to}" still ${plural(r.toSize, 'line')}\n`,
+  const moveArgs = rest.concat(operands);
+  if (!wantAll) {
+    if (wantDryRun || wantAllowEvict) {
+      throw new NbError('bad_args', '--dry-run and --allow-evict require --all on `nb move`');
+    }
+    assertOperandCount('move', moveArgs, 4);
+    const from = need(moveArgs[1], 'from-shelf');
+    setShelf(from);
+    rejectIdInShelfSlot(call, from, 'usage: nb move <from-shelf> <to-shelf> <id|query>', (m, id) =>
+      `nb move ${m} ${escapeDiskName(moveArgs[2] ?? '<to-shelf>')} ${escapeDiskName(id)}`,
     );
+    const to = need(moveArgs[2], 'to-shelf');
+    const selector = need(moveArgs[3], 'id|query');
+    // Usage log: attribute the call to the SOURCE shelf (the one the entry
+    // leaves); the moved id is in `meta.entries`, so a reader sees which
+    // lesson relocated even though the op spans two shelves.
+    // Only the SOURCE is guarded: `move` auto-creates the target like `add`,
+    // so a never-created target is intentional, but a never-created source is
+    // the same typo the core would mislabel "is empty" (issue #200).
+    requireExistingShelf(dir, from, 'move', setShelf);
+    let r;
+    try {
+      r = await move(dir, from, to, selector);
+    } catch (err) {
+      if (err instanceof NbError && err.errorClass === 'no_match' && SIX_HEX_RE.test(selector.trim())) {
+        const id = selector.trim();
+        const matches = findIdShelves(dir, id, from);
+        if (matches.length > 0) {
+          throw new NbError(
+            'no_match',
+            `${err.message}${idLocatorSuffix(matches, (m) => `nb move ${m} ${escapeDiskName(to)} ${escapeDiskName(id)}`)}`,
+          );
+        }
+      }
+      throw err;
+    }
+    meta.entries = [r.id];
+    meta.outcome = r.reason === 'moved' ? 'moved' : 'move-blocked';
+    if (r.collidedId) meta.collided = r.collidedId;
+    recordEvictionUsage(meta, r);
+    // Reason lives in the usage log only (move enum: consolidate · other).
+    recordReasonUsage(meta, 'move', reasonArg, noteArg);
+    if (json) process.stdout.write(JSON.stringify(r) + '\n');
+    else if (r.reason === 'duplicate') {
+      process.stdout.write(
+        `skipped (an exact duplicate already lives in "${to}") — "${from}" unchanged, "${to}" still ${plural(r.toSize, 'line')}\n`,
+      );
+    } else {
+      process.stdout.write(
+        `moved [${fmt(r.score)}] ${r.text} — "${from}" now ${plural(r.fromSize, 'line')}, "${to}" now ${plural(r.toSize, 'line')}${formatCapSideEffects(r, to)}\n`,
+      );
+    }
+    if (!json && r.created) writeCreatedNote(to, r.similarShelves ?? [], r.id, !hasEffectiveDesc(dir, to));
+    return;
+  }
+
+  assertOperandCount('move', moveArgs, 3);
+  const from = need(moveArgs[1], 'from-shelf');
+  setShelf(from);
+  rejectIdInShelfSlot(call, from, 'usage: nb move --all <from-shelf> <to-shelf> [--dry-run] [--allow-evict]', (m, _id) =>
+    `nb move --all ${m} ${escapeDiskName(moveArgs[2] ?? '<to-shelf>')}`,
+  );
+  const to = need(moveArgs[2], 'to-shelf');
+  requireExistingShelf(dir, from, 'move', setShelf);
+  const r = await moveAll(dir, from, to, { dryRun: wantDryRun, allowEvict: wantAllowEvict });
+  meta.entries = r.movedIds.slice(0, 20);
+  if (r.reason === 'moved') {
+    meta.outcome = 'moved';
+    recordEvictionUsage(meta, { evictedAll: r.evicted, decayed: r.decayed });
+    recordReasonUsage(meta, 'move', reasonArg, noteArg);
+  } else if (r.reason === 'dry-run') {
+    meta.outcome = 'dry-run';
   } else {
-    process.stdout.write(
-      `moved [${fmt(r.score)}] ${r.text} — "${from}" now ${plural(r.fromSize, 'line')}, "${to}" now ${plural(r.toSize, 'line')}${formatCapSideEffects(r, to)}\n`,
-    );
+    meta.outcome = 'move-blocked';
+    meta.errorClass = 'other';
   }
-  if (!json && r.created) writeCreatedNote(to, r.similarShelves ?? [], r.id, true);
+
+  const entriesCount = (n: number): string => `${n} ${n === 1 ? 'entry' : 'entries'}`;
+  if (r.reason === 'evict-refused') {
+    if (json) {
+      process.stdout.write(JSON.stringify(r) + '\n');
+    } else {
+      process.stderr.write(
+        `nb move: refused — moving "${escapeDiskName(from)}" into "${escapeDiskName(to)}" would evict ${entriesCount(r.wouldEvict.length)} from "${escapeDiskName(to)}" (pass --allow-evict to proceed, or raise NB_MAX_LINES); nothing was written.\n`,
+      );
+    }
+    return { code: 1, ok: false };
+  }
+
+  if (json) {
+    process.stdout.write(JSON.stringify(r) + '\n');
+    return;
+  }
+  const dupNote =
+    r.duplicates > 0
+      ? `, ${plural(r.duplicates, 'duplicate')} skipped${r.duplicateScoresRaised > 0 ? ` (${r.duplicateScoresRaised} score${r.duplicateScoresRaised === 1 ? '' : 's'} raised)` : ''}`
+      : '';
+  const descNote = r.descCopied ? ', description copied' : '';
+  if (r.reason === 'dry-run') {
+    const evNote =
+      r.wouldEvict.length > 0
+        ? `, would evict ${entriesCount(r.wouldEvict.length)} from "${to}"`
+        : '';
+    process.stdout.write(
+      `dry run: would move ${entriesCount(r.moved)} from "${from}" to "${to}"${dupNote}${descNote}${evNote}\n`,
+    );
+    return;
+  }
+  const srcNote = r.sourceRemoved ? ` ("${from}" removed)` : '';
+  process.stdout.write(
+    `moved ${entriesCount(r.moved)} from "${from}" to "${to}"${dupNote}${descNote} — "${to}" now ${plural(r.toSize, 'line')}${srcNote}${formatCapSideEffects({ evicted: r.evicted[0] ?? null, evictedAll: r.evicted, decayed: r.decayed }, to)}\n`,
+  );
+  if (r.created) {
+    writeCreatedNote(to, r.similarShelves ?? [], r.movedIds[0], !r.descCopied && !hasEffectiveDesc(dir, to));
+  }
 }
 
 export async function handleDescribe(call: EntryCall): Promise<CommandOutcome> {

@@ -48,7 +48,7 @@ $ nb vote reviewer acf179 +1
 
 ```
 $ nb merge reviewer acf179 "linter first" "run lint before every commit"
-merged two entries into one — 1 line
+merged two entries into one (acf179 [+2], dce866 [+1] → 8ddce2) — 1 line
 
 $ nb show reviewer
 8ddce2  [+2]  run lint before every commit
@@ -59,7 +59,7 @@ $ nb show reviewer
 
 ```
 $ nb rm reviewer "lint before every commit"
-removed — [+2] run lint before every commit
+removed — 8ddce2 [+2] 'run lint before every commit'
 ```
 
 `rm` takes effect immediately and there is **no in-tool undo** — the line is gone from the notebook. Because a notebook is just a plain text file, though, a deleted lesson is recoverable with `git checkout`/`git revert` when the notebooks directory is under git (the [per-change git-versioning hook](harness-setup.md#git-versioning) sets that up).
@@ -74,7 +74,7 @@ added — 1 line
 note: created new shelf "build-and-test"; it has no description, so the index shows its top lesson. Say when to open the shelf: nb describe build-and-test "<when to open this shelf>"
 
 $ nb split build-and-test build "run the build first" "run vitest after the build" --reason overloaded
-split one entry into two — 2 lines
+split one entry into two (replaced 16305a [+1] → 900971, 66e1b2) — 2 lines
 ```
 
 ## Reason codes

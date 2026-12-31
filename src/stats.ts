@@ -54,6 +54,10 @@ export interface ErrorCause {
   command: string;
   /** Total miss events for this command in the window (the breakdown's denominator): error rows plus, for `vote`, the batch partial selector misses (issue #310) that each exit 0 yet skip a stale id. */
   errors: number;
+  /** Whole failed calls (`!ok` rows) included in `errors`. */
+  failed?: number;
+  /** Batch-vote selector misses (`ok=true` rows with `misses > 0`) folded into `errors`. */
+  missedIds?: number;
   /** Dominant-first cause → share of this command's errors, as an integer percent. */
   breakdown: { cause: string; pct: number }[];
 }
@@ -397,6 +401,12 @@ export interface StatsReport {
    * `STATS_SCHEMA_VERSION` does not bump (#172 additive-field policy).
    */
   crashRecovery: { lockSteals: number; tempReaps: number };
+  /**
+   * Recent 24h vs full-window latency readout (additive; `STATS_SCHEMA_VERSION` stays 1).
+   * `calls`, `p50ms`, and `p95ms` cover scoped rows in the last 24h (clamped to the
+   * requested window); `windowP50ms` and `windowP95ms` cover all scoped rows in the window.
+   */
+  last24h: { calls: number; p50ms: number; p95ms: number; windowP50ms: number; windowP95ms: number };
 }
 
 function percentile(sorted: number[], p: number): number {
@@ -661,6 +671,16 @@ function errorClassBreakdown(errRows: UsageRow[]): string {
 }
 
 /**
+ * Group optional `<task>/<actor>` swarm sessions under `<task>` (leaving plain
+ * sessions and leading-slash strings unchanged) so sibling workers sharing a
+ * task contribute to one task's engagement and browse-without-use accounting.
+ */
+function sessionTask(session: string): string {
+  const slash = session.indexOf('/');
+  return slash > 0 ? session.slice(0, slash) : session;
+}
+
+/**
  * Free diagnostic signals (issue #72): five memory-quality observations read
  * straight from the windowed, shelf-scoped `recent` rows — no new agent action.
  * Each is implied by behavior the agent already performs for its own reasons.
@@ -690,7 +710,7 @@ function diagnosticSignals(recent: UsageRow[], existingShelves: ReadonlySet<stri
       if (r.command !== 'show' && !(r.command === 'vote' && (r.outcome === 'up' || r.outcome === 'down'))) continue;
       if (r.command === 'show' && r.outcome === 'no-shelf') continue;
       if (!existingShelves.has(r.role)) continue;
-      const k = `${r.session}\u0000${r.role}`;
+      const k = `${sessionTask(r.session)}\u0000${r.role}`;
       const cur = browsed.get(k) ?? { shown: false, voted: false };
       if (r.command === 'show') cur.shown = true;
       else cur.voted = true;
@@ -781,32 +801,32 @@ function diagnosticSignals(recent: UsageRow[], existingShelves: ReadonlySet<stri
     }
   }
 
-  // (C) vote-reversal across sessions: the same entry upvoted in one session and
-  //     downvoted in a DIFFERENT session → correct but mis-aimed. Needs a session
-  //     on both votes; same-session reversals don't count (not "across sessions").
+  // (C) vote-reversal across sessions: the same entry upvoted (net > 0) in one
+  //     session and downvoted (net < 0) in a DIFFERENT session → correct but mis-aimed.
+  //     Same-session votes collapse to their net sign (ups - downs), so a quick
+  //     +1/-1 self-undo (net 0) does not fire a false reversal.
   {
-    const ups = new Map<string, Set<string>>(); // shelf \u0000 id → sessions it was upvoted in
-    const downs = new Map<string, Set<string>>(); // shelf \u0000 id → sessions it was downvoted in
+    const nets = new Map<string, Map<string, number>>(); // shelf \u0000 id → session → net
     for (const r of recent) {
       if (r.command !== 'vote' || r.session === '') continue;
-      const target = r.outcome === 'up' ? ups : r.outcome === 'down' ? downs : null;
-      if (!target) continue;
+      const sign = r.outcome === 'up' ? 1 : r.outcome === 'down' ? -1 : 0;
+      if (sign === 0) continue;
       for (const id of r.entries) {
         const k = `${r.role}\u0000${id}`;
-        let s = target.get(k);
-        if (!s) { s = new Set(); target.set(k, s); }
-        s.add(r.session);
+        let bySess = nets.get(k);
+        if (!bySess) { bySess = new Map(); nets.set(k, bySess); }
+        bySess.set(r.session, (bySess.get(r.session) ?? 0) + sign);
       }
     }
-    for (const [k, upSessions] of ups) {
-      const downSessions = downs.get(k);
-      if (!downSessions) continue;
-      // Reversal "across sessions" ⇔ some up-session differs from some down-session (O(1) on non-empty sets).
-      const crossSession =
-        upSessions.size > 1 ||
-        downSessions.size > 1 ||
-        upSessions.values().next().value !== downSessions.values().next().value;
-      if (!crossSession) continue;
+    for (const [k, bySess] of nets) {
+      let hasUp = false;
+      let hasDown = false;
+      for (const net of bySess.values()) {
+        if (net > 0) hasUp = true;
+        else if (net < 0) hasDown = true;
+        if (hasUp && hasDown) break;
+      }
+      if (!hasUp || !hasDown) continue;
       const sep = k.indexOf('\u0000');
       const shelf = k.slice(0, sep);
       const id = k.slice(sep + 1);
@@ -835,7 +855,7 @@ function diagnosticSignals(recent: UsageRow[], existingShelves: ReadonlySet<stri
       arr.push(r);
       bySession.set(r.session, arr);
     }
-    const seen = new Set<string>(); // dedup repeat (session, added-entry) pairs
+    const seen = new Set<string>(); // dedup repeat (session, query) pairs
     for (const [session, rowsRaw] of bySession) {
       const rows = rowsRaw
         .map((r) => ({ r, t: tsOf.get(r) ?? Date.parse(r.ts) }))
@@ -851,7 +871,7 @@ function diagnosticSignals(recent: UsageRow[], existingShelves: ReadonlySet<stri
           const query = lastFailedQuery;
           lastFailedQuery = null;
           const addId = r.entries[0] ?? '';
-          const k = `${session}\u0000${addId}`;
+          const k = `${session}\u0000${query}`;
           if (seen.has(k)) continue;
           seen.add(k);
           signals.push({
@@ -911,12 +931,12 @@ function diagnosticSignals(recent: UsageRow[], existingShelves: ReadonlySet<stri
   return signals;
 }
 
-/** Sessions that cast at least one `up` or `down` vote among `rows` — the engagement gate. */
+/** Sessions (grouped by `sessionTask`) that cast at least one `up` or `down` vote among `rows` — the engagement gate. */
 function engagedSessions(rows: UsageRow[]): Set<string> {
   const engaged = new Set<string>();
   for (const r of rows) {
     if (r.command === 'vote' && r.session !== '' && (r.outcome === 'up' || r.outcome === 'down')) {
-      engaged.add(r.session);
+      engaged.add(sessionTask(r.session));
     }
   }
   return engaged;
@@ -997,7 +1017,12 @@ export function stats(
       const breakdown = [...counts.entries()]
         .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
         .map(([cause, n]) => ({ cause, pct: Math.round((n / errors) * 100) }));
-      return { command, errors, breakdown };
+      return {
+        command,
+        errors,
+        ...(partialMisses > 0 ? { failed: errRows.length, missedIds: partialMisses } : {}),
+        breakdown,
+      };
     })
     .filter((e) => e.errors >= ERROR_CAUSE_MIN)
     .sort((a, b) => b.errors - a.errors || a.command.localeCompare(b.command));
@@ -1140,10 +1165,11 @@ export function stats(
   const searchedBySession = new Map<string, Set<string>>();
   for (const r of recentAll) {
     if (r.command !== 'search' || r.session === '' || r.entries.length === 0) continue;
-    let set = searchedBySession.get(r.session);
+    const task = sessionTask(r.session);
+    let set = searchedBySession.get(task);
     if (!set) {
       set = new Set<string>();
-      searchedBySession.set(r.session, set);
+      searchedBySession.set(task, set);
     }
     for (const id of r.entries) set.add(id);
   }
@@ -1155,7 +1181,9 @@ export function stats(
   let down = 0;
   let pushUp = 0; // upvotes with NO same-session search-pull evidence (serendipity numerator, #114)
   for (const r of recent) {
-    if (r.session === '' || !engaged.has(r.session)) continue;
+    if (r.session === '') continue;
+    const task = sessionTask(r.session);
+    if (!engaged.has(task)) continue;
     if (r.command === 'add') {
       if (r.outcome === 'accepted') accepted++;
       else if (r.outcome === 'dedup-blocked') dedupBlocked++;
@@ -1170,7 +1198,7 @@ export function stats(
           up++;
           // Pushed (candidate serendipity) unless a search in THIS session returned
           // this entry id — then the agent reached it by search, i.e. a pull.
-          const pulled = id !== '' && (searchedBySession.get(r.session)?.has(id) ?? false);
+          const pulled = id !== '' && (searchedBySession.get(task)?.has(id) ?? false);
           if (!pulled) pushUp++;
         }
       } else if (r.outcome === 'down') down += ids.length;
@@ -1188,12 +1216,17 @@ export function stats(
   const coverageHiThr = coverageHi();
   const recallMissHiThr = recallMissHi();
   // The 2×2: novel-adds (coverage) LOW/HIGH × dedup-blocks (recall-miss) LOW/HIGH.
+  // Under always-admit (`rejectedFull === 0`), `coverage + recallMiss === 1`, so
+  // `!coverageHigh && !recallHigh` is unreachable with defaults (0.5 + 0.2 < 1).
+  // In the low-recall-miss, high-novel-share branch, treat steady-state reuse as
+  // `healthy` once voting/reuse dominates novel adds (`accepted / (addAttempts + votesActedOn) < coverageHi`).
   let readout: SurfacingMetrics['readout'] = null;
   if (coverage !== null && recallMiss !== null) {
     const coverageHigh = coverage >= coverageHiThr;
     const recallHigh = recallMiss >= recallMissHiThr;
+    const novelPace = accepted / (addAttempts + votesActedOn);
     readout = coverageHigh
-      ? (recallHigh ? 'churny' : 'coverage-building')
+      ? (recallHigh ? 'churny' : novelPace < coverageHiThr ? 'healthy' : 'coverage-building')
       : (recallHigh ? 'surfacing-failure' : 'healthy');
   }
   const window =
@@ -1336,6 +1369,17 @@ export function stats(
     ringReport.coversWindow = false;
   }
 
+  // Recent 24h vs full-window latency over the scoped rows (`recent`).
+  const winLat = recent.map((r) => r.ms).sort((a, b) => a - b);
+  const lat24 = recent.filter((r) => now - rowTs(r) <= 86_400_000).map((r) => r.ms).sort((a, b) => a - b);
+  const last24h = {
+    calls: lat24.length,
+    p50ms: percentile(lat24, 50),
+    p95ms: percentile(lat24, 95),
+    windowP50ms: percentile(winLat, 50),
+    windowP95ms: percentile(winLat, 95),
+  };
+
   return {
     schemaVersion: STATS_SCHEMA_VERSION,
     window,
@@ -1361,5 +1405,6 @@ export function stats(
     // of the two silent recovery events, so "are agents crashing mid-write?" is
     // answerable from `nb stats`. Shown even at {0,0} (healthy) — see the field doc.
     crashRecovery: { lockSteals: crashLockSteals, tempReaps: crashTempReaps },
+    last24h,
   };
 }

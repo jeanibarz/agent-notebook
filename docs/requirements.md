@@ -38,7 +38,7 @@ One definition per term, used identically in requirements, code, and tests.
 | **Notebook** | The tool and its set of shelves; also the general word for a shelf's file (a bounded, newline-separated list of entries). Say *shelf* when you mean one file, one name or one argument. |
 | **Entry** | One lesson = one line `"<score>\t<text>"`. The in-memory shape is `{ score: number; text: string }`. |
 | **Lesson** / **text** | The single-line content of an entry, at most `maxChars` characters, no tab/newline. |
-| **Score** | A signed integer: the running sum of +1/-1 votes on an entry. |
+| **Score** | A signed integer: the capped running sum of +1/-1 votes on an entry (upvotes stop raising it at `NB_MAX_SCORE`, default `20`; `0` = uncapped). |
 | **File order** / **recency order** | The order entries physically appear in the file — least-recently-*touched* first. A *touch* (a vote of either sign, an add, or a merge/split's new lesson) moves its entry to the end, and so does the staleness dock, so the top of the file is the **stalest** entry: the one that has gone longest since it was touched or docked. |
 | **Touch** | An engagement with a specific entry that refreshes its recency: a `vote` (±1), an `add`, or the new lesson(s) a `merge`/`split` creates. A read (`show`/`search`) is not a touch. |
 | **Display order** | The order `nb show` / `render` presents entries: score descending, ties broken by ascending file order (stalest first: least recently touched or docked). |
@@ -405,6 +405,16 @@ downvoted entry to the fresh end never shields it. *(See [DP-3](#dp-3).)*
 **FR-VOTE-003 (Should).** Scores MAY go negative (a repeatedly downvoted lesson), and
 such entries SHALL be evicted first under [FR-ADD-005](#fr-add-005).
 
+<a id="fr-vote-004"></a>
+**FR-VOTE-004 (Should).** Upvotes (`delta > 0`) in `vote` and `voteMany` SHALL stop
+raising an entry's score at `maxScore` (`NB_MAX_SCORE`, default `20`, range `0`–`10000`;
+`0` = uncapped). When `maxScore > 0` and an entry's score is already `>= maxScore`, an
+upvote SHALL leave the score unchanged (so legacy entries above the ceiling descend gently
+via normal aging docks without a cliff), still move the entry to the fresh end, log
+`outcome: 'up'`, and return `capped: true` (emitted on `--json` when `true`). `nb show`
+SHALL display `(max)` beside `[+N]` when `maxScore > 0 && score >= maxScore`.
+*Proven by:* `notebook.test.ts` → `describe('score ceiling (NB_MAX_SCORE)')`.
+
 ### 4.4 Selector resolution (shared by vote/rm/merge/split/move)
 
 <a id="fr-sel-001"></a>
@@ -510,6 +520,19 @@ duplicate). On success it SHALL persist the target before removing from the sour
 an interruption between the two writes duplicates the lesson across shelves rather than
 losing it (a "no loss of a voted lesson" guarantee).
 *Proven by:* `notebook.test.ts` → `describe('move …')` and `cli.test.ts` → `describe('nb move …')`.
+
+<a id="fr-move-003"></a>
+**FR-MOVE-003 (Should).** `moveAll(dir, fromShelf, toShelf, { dryRun?, allowEvict? })`
+(`nb move --all <from> <to> [--dry-run] [--allow-evict]`) SHALL relocate every entry of
+`fromShelf` into `toShelf` inside a single lock: exact-duplicate collisions keep the
+target entry with `max(target.score, source.score)`; `fromShelf`'s `# desc:` is copied to
+`toShelf` only when `toShelf` lacks one; any eviction is refused by default (exit `1`,
+writing nothing) unless `--allow-evict` is set; `--dry-run` writes nothing and reports the
+counts and any entries that would be evicted; the target is persisted before unlinking
+`<from>.md` (unlinked only when 0 entries remain, never on refusal or dry-run). Usage
+rows cap `entries` at the first 20 moved IDs.
+*Proven by:* `notebook.test.ts` → `describe('moveAll (transactional nb move --all)')` and
+`cli.test.ts` → `describe('nb move --all (transactional shelf consolidation)')`.
 
 ### 4.8 `show` / `render`
 
@@ -1206,8 +1229,8 @@ then not computed; a `retro` row holds its cleaned `--session` instead, see [FR-
 `outcome` is `accepted`/`dedup-blocked`/`empty`/`too-long` for `add` (plus
 `rejected-full` in logs predating the always-admit policy; `add` no longer emits it),
 `up`/`down` for `vote`, `removed` for `rm`, `merged` for `merge`, `split` for `split`,
-`moved`/`move-blocked` for `move` (the latter when the target already held a
-near-duplicate), `no-shelf` for a `show` of a shelf with no notebook file (issue #480;
+`moved`/`move-blocked` for `move` (the latter when the target already held an
+exact duplicate, or when `nb move --all` refused an eviction), `no-shelf` for a `show` of a shelf with no notebook file (issue #480;
 for `nb show a b` the row names the first shelf, so the outcome is about that one), `off` for a
 text `nb list` that printed the switched-off line ([FR-ENABLED-004](#fr-enabled-004)),
 `nudge`/`off`/`off-work-dir`/`deferred` for `retro` ([FR-RETRO-001](#fr-retro-001)), `index`/`layered`/`empty`/`broken`/`off`
@@ -1418,7 +1441,9 @@ no field added to a lesson ([NG-004](#ng-004)):
 - a **readout** placing (coverage, recallMiss) on the coverage×surfacing 2×2 —
   `healthy` / `surfacing-failure` / `coverage-building` / `churny` (a heuristic hint,
   not a verdict), with the LOW/HIGH cutoffs `NB_COVERAGE_HI` (default 0.5) and
-  `NB_RECALL_MISS_HI` (default 0.2).
+  `NB_RECALL_MISS_HI` (default 0.2). Under always-admit (`rejectedFull === 0`),
+  `healthy` is also reached when `recallMiss < recallMissHi` and voting/reuse dominates
+  novel adds (`accepted / (addAttempts + votesActedOn) < coverageHi`).
 
 Each rate SHALL be conditioned on **attempts** (`addAttempts` = `accepted` +
 `dedup-blocked` + `rejected-full`, excluding the malformed `empty`/`too-long`;
@@ -1459,7 +1484,8 @@ or description needs attention; these named rates say whether the notebook is co
 and surfacing at all. The recall-miss rate is the clearest failure (re-learning what you
 already stored); precision-miss is its counterweight so "surface everything" is not free
 ([DP-8](#dp-8)). All derived from behaviour the agent already performs.
-*Proven by:* `notebook.test.ts` → `describe('surfacing metrics (issue #81)')` and
+*Proven by:* `notebook.test.ts` → `describe('surfacing metrics (issue #81)')`,
+`describe('stats honesty fixes (readout, failed-search, vote-reversal, sessionTask, last24h)')`, and
 `cli.test.ts` → the surfacing-metrics table/`--json` tests.
 
 <a id="fr-stats-005"></a>
@@ -3052,6 +3078,7 @@ to the default (integer vars also fall back on a non-numeric string).
 | `NB_SESSION` | _(unset → blank)_ | — | Session id a caller/hook sets; recorded per usage row ([FR-USAGE-002](#fr-usage-002)) to group a session's calls. |
 | `NB_MAX_LINES` | 50 | 1–5000 | `maxLines` — entries per notebook (a deliberately tight default so eviction pressure stays meaningful and a notebook keeps only what earns its place; raise it for a shelf that genuinely needs more). |
 | `NB_MAX_CHARS` | 200 | 20–2000 | `maxChars` — characters per lesson. A `maxChars` in the folder's `.nb.json` wins over it ([FR-CONFIG-003](#fr-config-003)). |
+| `NB_MAX_SCORE` | 20 | 0–10000 | `maxScore` — maximum score an upvote can raise an entry to ([FR-VOTE-004](#fr-vote-004)); `0` = uncapped. |
 | `NB_NEAR_DUP` | 0.42 | 0–1 | `nearThreshold` — lexical similarity at/above which an accepted `add` prints a non-blocking merge advisory ([FR-ADD-008](#fr-add-008)); `0` disables it. |
 | `NB_USAGE_RING` | 5000 | 100–100000 | `usageRing` — rows in the usage log. |
 | `NB_LOOP_N` | 10 | 2–1000 | Loop anomaly: call count threshold. |

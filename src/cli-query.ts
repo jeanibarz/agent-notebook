@@ -166,6 +166,7 @@ export function handleStats(call: QueryCall): CommandOutcome {
   // as `--since`'s value (issue #655) while preserving bare trailing `--since`.
   const preTerm = flagArgs.slice(1);
   let wantExitCode = false;
+  let wantVerbose = false;
   let sawSince = false;
   let sinceVal: string | undefined;
   const positional: string[] = [];
@@ -173,6 +174,10 @@ export function handleStats(call: QueryCall): CommandOutcome {
     const tok = preTerm[i]!;
     if (tok === '--exit-code') {
       wantExitCode = true;
+      continue;
+    }
+    if (tok === '--verbose') {
+      wantVerbose = true;
       continue;
     }
     if (tok === '--since') {
@@ -240,7 +245,7 @@ export function handleStats(call: QueryCall): CommandOutcome {
   if (json) {
     process.stdout.write(JSON.stringify(rep) + '\n');
   } else {
-    process.stdout.write(renderStats(rep, maybeShelf) + '\n');
+    process.stdout.write(renderStats(rep, maybeShelf, { verbose: wantVerbose }) + '\n');
   }
   // Report any shelf the inventory skipped (issue #332) on stderr, so the
   // health scan still succeeds but never hides why a shelf is missing.

@@ -37,10 +37,11 @@ usage:
   nb split  <shelf> <id|query> "<a>" "<b>" cut one overloaded entry into two (reverse of merge)
   nb rm     <shelf> <id|query>             delete an entry
   nb move   <from> <to> <id|query>         move an entry to another shelf, keeping its score (consolidate shelves)
+  nb move   --all <from> <to> [--dry-run] [--allow-evict]  move every entry transactionally (dedups keeping max score, refuses evictions by default)
   nb describe <shelf> ["<text>"]           set the notebook's one-line description (no text → print the current one)
   nb describe <shelf> -                    read the description from stdin (one line; multi-line is refused)
   nb search <query> [prefix] [--any] [--limit N]  SECONDARY keyword fallback — scan all notebooks (surfacing is the primary path)
-  nb stats  [<shelf>] [--since 7d] [--json] [--exit-code] usage analytics + anomaly & diagnostic-signal flags (--json emits the raw StatsReport)
+  nb stats  [<shelf>] [--since 7d] [--verbose] [--json] [--exit-code] usage analytics + anomaly & diagnostic-signal flags (--json emits the raw StatsReport)
   nb doctor [--json] [--exit-code]         read-only check of the notebooks dir for structural problems (conflict markers, lines without a score, control chars, case-colliding shelves, over-cap, 0-byte files, leftover temps, stale lock); --exit-code exits 3 if any are found
   nb path   [<shelf>] [--json]             print the notebooks dir, or a shelf's resolved file path (--json emits a {dir, shelf, path} object)
   nb path   --usage [--json]               print the resolved usage-log path (to tail -F or back it up)
@@ -130,7 +131,8 @@ notes:
   - \`nb list\` (aliases \`ls\`, \`shelves\`; \`roles\` is the deprecated old name) is the notebook index: one richest-first line per notebook —
     name, lesson count, and description — so you can pick which notebook to open WITHOUT reading any
     of them. Richest-first = most lessons first (ties by name). A notebook with no \`# desc:\` falls back
-    to its top-scored lesson, marked \`(auto)\`. A bare \`prefix\` filters by name (the \`.\` namespace
+    to its bare base shelf's description marked \`(inherited)\` (when named \`<base>@<slug>\`), else its
+    top-scored lesson marked \`(auto)\`. A bare \`prefix\` filters by name (the \`.\` namespace
     convention, e.g. \`nb list review.\`); \`--limit N\` bounds the rows (default ${LIST_DEFAULT_LIMIT}) so discovery
     cost stays flat as notebooks grow; \`--json\` emits the raw NotebookListing. An empty (zero-lesson,
     no-description) notebook is hidden — it is phantom debris with nothing to discover.

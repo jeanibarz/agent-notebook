@@ -22,6 +22,7 @@ import {
   LOOP_WINDOW_S,
   MAX_CHARS,
   MAX_LINES,
+  MAX_SCORE,
   NEAR_DUP,
   notebooksDir,
   RECALL_MISS_HI,
@@ -121,6 +122,7 @@ function rateTunable(name: string, t: RateTunable): TunableSpec {
 const TUNABLE_REGISTRY: readonly TunableSpec[] = [
   intTunable('maxLines', MAX_LINES),
   intTunable('maxChars', MAX_CHARS),
+  intTunable('maxScore', MAX_SCORE),
   rateTunable('nearThreshold', NEAR_DUP),
   intTunable('usageRing', USAGE_RING),
   intTunable('staleLockMs', STALE_LOCK_MS),

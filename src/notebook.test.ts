@@ -171,8 +171,11 @@ import {
   maxChars,
   MAX_CHARS,
   maxLines,
+  maxScore,
+  MAX_SCORE,
   merge,
   move,
+  moveAll,
   nearThreshold,
   NbError,
   ERROR_CLASSES,
@@ -3909,6 +3912,7 @@ describe('usage log + stats', () => {
         'crashRecovery',
         'errorCauses',
         'generatedAt',
+        'last24h',
         'notebookTotals',
         'notebooks',
         'perCommand',
@@ -7722,5 +7726,246 @@ describe('score clamping, overlappingShelves filtering, META_RE/setMetaValue/get
       writeFileSync(badDir, 'not a dir');
       expect(() => listShelves(badDir)).toThrowError(/\\u009b\\u202e\\u\{e0001\}/);
     }
+  });
+});
+
+describe('score ceiling (NB_MAX_SCORE)', () => {
+  afterEach(() => {
+    delete process.env.NB_MAX_SCORE;
+    delete process.env.NB_MAX_LINES;
+  });
+
+  test('vote and voteMany cap upvotes at default 20, set capped: true, and still refresh recency', async () => {
+    expect(MAX_SCORE.dflt).toBe(20);
+    expect(maxScore()).toBe(20);
+    writeFileSync(join(dir, 'cap.md'), '+19\thot lesson\n+1\tsecond lesson\n', 'utf-8');
+    const r1 = await vote(dir, 'cap', 'hot lesson', 1);
+    expect(r1.score).toBe(20);
+    expect(r1.capped).toBeUndefined();
+
+    // Move 'hot lesson' away from the fresh end by voting 'second lesson'.
+    await vote(dir, 'cap', 'second lesson', 1);
+    expect(readEntries(dir, 'cap').map((e) => e.text)).toEqual(['hot lesson', 'second lesson']);
+
+    // Voting +1 at ceiling leaves score at 20, sets capped: true, and refreshes recency to fresh end.
+    const r2 = await vote(dir, 'cap', 'hot lesson', 1);
+    expect(r2).toEqual({ text: 'hot lesson', score: 20, capped: true });
+    expect(readEntries(dir, 'cap').map((e) => e.text)).toEqual(['second lesson', 'hot lesson']);
+
+    // voteMany reports capped: true only on entries already >= maxScore.
+    const idHot = entryId('hot lesson');
+    const idSec = entryId('second lesson');
+    const many = await voteMany(dir, 'cap', [idHot, idSec], 1);
+    expect(many.find((m) => m.id === idHot)).toMatchObject({ score: 20, capped: true });
+    expect(many.find((m) => m.id === idSec)!.score).toBe(3);
+    expect(many.find((m) => m.id === idSec)!.capped).toBeUndefined();
+  });
+
+  test('legacy entries > maxScore stay unchanged on +1 and descend gently on aging or -1', async () => {
+    process.env.NB_MAX_LINES = '2';
+    writeFileSync(join(dir, 'leg.md'), '+25\tlegacy hero\n+1\tordinary tip\n', 'utf-8');
+    const up = await vote(dir, 'leg', 'legacy hero', 1);
+    expect(up).toEqual({ text: 'legacy hero', score: 25, capped: true });
+    expect(renderEntries('leg', readEntries(dir, 'leg'))).toContain('[+25] (max)  legacy hero');
+    expect(renderEntries('leg', readEntries(dir, 'leg'))).not.toContain('ordinary tip (max)');
+
+    // Move legacy hero to top (stalest) via voting ordinary tip, then add to trigger normal -1 aging dock (NO -2 double-dock!).
+    await vote(dir, 'leg', 'ordinary tip', 1);
+    const added = await addEntry(dir, 'leg', 'brand new entry');
+    expect(added.decayed?.text).toBe('legacy hero');
+    expect(added.decayed?.score).toBe(24);
+
+    // Explicit -1 lowers normally.
+    const down = await vote(dir, 'leg', 'legacy hero', -1);
+    expect(down.score).toBe(23);
+    expect(down.capped).toBeUndefined();
+  });
+
+  test('NB_MAX_SCORE=0 disables the ceiling and move/merge/split preserve legacy scores', async () => {
+    process.env.NB_MAX_SCORE = '0';
+    writeFileSync(join(dir, 'uncap.md'), '+25\tlegacy hero\n', 'utf-8');
+    const up = await vote(dir, 'uncap', 'legacy hero', 1);
+    expect(up).toEqual({ text: 'legacy hero', score: 26 });
+    expect(renderEntries('uncap', readEntries(dir, 'uncap'))).not.toContain('(max)');
+
+    delete process.env.NB_MAX_SCORE;
+    const mv = await move(dir, 'uncap', 'dest', 'legacy hero');
+    expect(mv.score).toBe(26);
+    await addEntry(dir, 'dest', 'smaller companion');
+    const mg = await merge(dir, 'dest', entryId('legacy hero'), entryId('smaller companion'), 'combined hero');
+    expect(mg.added).toBe(true);
+    expect(readEntries(dir, 'dest')[0]!.score).toBe(26);
+  });
+});
+
+describe('moveAll (transactional nb move --all)', () => {
+  afterEach(() => {
+    delete process.env.NB_MAX_LINES;
+  });
+
+  test('moves all entries keeping scores, dedups with max(score), copies # desc: only if target lacks one, and unlinks source', async () => {
+    await setDescription(dir, 'src', 'source trigger');
+    writeFileSync(join(dir, 'src.md'), '# desc: source trigger\n+4\tshared lesson\n+2\tunique source\n', 'utf-8');
+    writeFileSync(join(dir, 'dst.md'), '+1\tShared Lesson!\n+3\tunique target\n', 'utf-8');
+
+    const r = await moveAll(dir, 'src', 'dst');
+    expect(r.reason).toBe('moved');
+    expect(r.moved).toBe(1);
+    expect(r.duplicates).toBe(1);
+    expect(r.duplicateScoresRaised).toBe(1);
+    expect(r.descCopied).toBe(true);
+    expect(r.sourceRemoved).toBe(true);
+    expect(r.fromSize).toBe(0);
+    expect(r.toSize).toBe(3);
+    expect(existsSync(join(dir, 'src.md'))).toBe(false);
+    expect(getDescription(dir, 'dst')).toBe('source trigger');
+    const entries = readEntries(dir, 'dst');
+    expect(entries.find((e) => e.text === 'Shared Lesson!')?.score).toBe(4);
+    expect(entries.find((e) => e.text === 'unique source')?.score).toBe(2);
+    expect(entries.find((e) => e.text === 'unique target')?.score).toBe(3);
+  });
+
+  test('never overwrites an existing target # desc:', async () => {
+    await setDescription(dir, 'src', 'source trigger');
+    await addEntry(dir, 'src', 'from src');
+    await setDescription(dir, 'dst', 'target trigger');
+    await addEntry(dir, 'dst', 'from dst');
+
+    const r = await moveAll(dir, 'src', 'dst');
+    expect(r.descCopied).toBe(false);
+    expect(getDescription(dir, 'dst')).toBe('target trigger');
+  });
+
+  test('dry-run and eviction refusal write nothing; allowEvict proceeds under cap', async () => {
+    process.env.NB_MAX_LINES = '2';
+    writeFileSync(join(dir, 'src.md'), '+2\talpha\n+3\tbeta\n', 'utf-8');
+    writeFileSync(join(dir, 'dst.md'), '+1\tgamma\n', 'utf-8');
+
+    const dry = await moveAll(dir, 'src', 'dst', { dryRun: true });
+    expect(dry.reason).toBe('dry-run');
+    expect(dry.moved).toBe(2);
+    expect(dry.wouldEvict.map((e) => e.text)).toEqual(['gamma']);
+    expect(existsSync(join(dir, 'src.md'))).toBe(true);
+    expect(readEntries(dir, 'dst').map((e) => e.text)).toEqual(['gamma']);
+
+    const refused = await moveAll(dir, 'src', 'dst');
+    expect(refused.reason).toBe('evict-refused');
+    expect(refused.wouldEvict.map((e) => e.text)).toEqual(['gamma']);
+    expect(existsSync(join(dir, 'src.md'))).toBe(true);
+    expect(readEntries(dir, 'dst').map((e) => e.text)).toEqual(['gamma']);
+
+    const ok = await moveAll(dir, 'src', 'dst', { allowEvict: true });
+    expect(ok.reason).toBe('moved');
+    expect(ok.evicted.map((e) => e.text)).toEqual(['gamma']);
+    expect(ok.sourceRemoved).toBe(true);
+    expect(existsSync(join(dir, 'src.md'))).toBe(false);
+    expect(readEntries(dir, 'dst').map((e) => e.text).sort()).toEqual(['alpha', 'beta']);
+  });
+
+  test('refuses same shelf, empty source, and conflicted shelf; all-duplicate source unlinks cleanly', async () => {
+    await addEntry(dir, 'dup', 'only one');
+    await expect(moveAll(dir, 'dup', 'dup')).rejects.toThrow(/two different shelves/);
+    await expect(moveAll(dir, 'missing', 'dup')).rejects.toThrow(/is empty/);
+
+    writeFileSync(join(dir, 'conf.md'), '<<<<<<< HEAD\n+1\ta\n=======\n+1\tb\n>>>>>>> main\n', 'utf-8');
+    await expect(moveAll(dir, 'conf', 'dup')).rejects.toThrow(/merge-conflict marker/);
+
+    // All entries already in target -> 0 added, target not evicted, source unlinked.
+    writeFileSync(join(dir, 'src.md'), '# desc: old\n+5\tonly one\n', 'utf-8');
+    const r = await moveAll(dir, 'src', 'dup');
+    expect(r.reason).toBe('moved');
+    expect(r.moved).toBe(0);
+    expect(r.duplicates).toBe(1);
+    expect(r.duplicateScoresRaised).toBe(1);
+    expect(r.sourceRemoved).toBe(true);
+    expect(existsSync(join(dir, 'src.md'))).toBe(false);
+    expect(readEntries(dir, 'dup')[0]!.score).toBe(5);
+  });
+});
+
+describe('stats honesty fixes (readout, failed-search, vote-reversal, sessionTask, last24h)', () => {
+  test('steady-state reuse reaches healthy readout when rejectedFull is 0', () => {
+    // 10 upvotes + 2 accepted adds + 0 dedup-blocks:
+    // coverage = 1.0 (>= 0.5), recallMiss = 0 (< 0.2), novelPace = 2/12 = 0.167 (< 0.5) => healthy.
+    for (let i = 0; i < 10; i++) {
+      logUsage(dir, 's', 'vote', true, 1, { session: 'sess1', outcome: 'up', entries: [`v${i}`] });
+    }
+    logUsage(dir, 's', 'add', true, 1, { session: 'sess1', outcome: 'accepted', entries: ['a1'] });
+    logUsage(dir, 's', 'add', true, 1, { session: 'sess1', outcome: 'accepted', entries: ['a2'] });
+    const sf = stats(dir, { now: Date.now() }).surfacing;
+    expect(sf.coverage).toBe(1);
+    expect(sf.recallMiss).toBe(0);
+    expect(sf.readout).toBe('healthy');
+  });
+
+  test('failed-search is capped at 1 signal per (session, query)', () => {
+    logUsage(dir, '-', 'search', true, 1, { session: 's1', outcome: 'no-match', note: 'flaky lock' });
+    logUsage(dir, 'r', 'add', true, 1, { session: 's1', outcome: 'accepted', entries: ['a1'] });
+    logUsage(dir, '-', 'search', true, 1, { session: 's1', outcome: 'no-match', note: 'flaky lock' });
+    logUsage(dir, 'r', 'add', true, 1, { session: 's1', outcome: 'accepted', entries: ['a2'] });
+    const sigs = stats(dir, { now: Date.now() }).signals.filter((s) => s.kind === 'failed-search');
+    expect(sigs).toHaveLength(1);
+  });
+
+  test('vote-reversal collapses same-session votes to net sign (self-undo ignored)', () => {
+    // Session s1 upvotes then immediately downvotes (net 0); session s2 downvotes (net -1) -> NO reversal.
+    logUsage(dir, 'r', 'vote', true, 1, { session: 's1', outcome: 'up', entries: ['abc123'] });
+    logUsage(dir, 'r', 'vote', true, 1, { session: 's1', outcome: 'down', entries: ['abc123'] });
+    logUsage(dir, 'r', 'vote', true, 1, { session: 's2', outcome: 'down', entries: ['abc123'] });
+    expect(stats(dir, { now: Date.now() }).signals.filter((s) => s.kind === 'vote-reversal')).toHaveLength(0);
+
+    // Session s3 gives net +1 on a different entry while s2 gives net -1 -> reversal fires.
+    logUsage(dir, 'r', 'vote', true, 1, { session: 's3', outcome: 'up', entries: ['def456'] });
+    logUsage(dir, 'r', 'vote', true, 1, { session: 's2', outcome: 'down', entries: ['def456'] });
+    const revs = stats(dir, { now: Date.now() }).signals.filter((s) => s.kind === 'vote-reversal');
+    expect(revs.map((s) => s.entry)).toEqual(['def456']);
+  });
+
+  test('<task>/<actor> sessions share engagement and browse-without-use, while loop stays on full session', async () => {
+    await addEntry(dir, 'r', 'one lesson');
+    process.env.NB_LOOP_N = '3';
+    try {
+      logUsage(dir, 'r', 'show', true, 1, { session: 'taskA/worker-1' });
+      logUsage(dir, 'r', 'vote', true, 1, { session: 'taskA/worker-2', outcome: 'up', entries: ['e1'] });
+      logUsage(dir, 'r', 'add', true, 1, { session: 'taskA/worker-1', outcome: 'accepted', entries: ['e2'] });
+      // Two calls per actor (< LOOP_N=3) even though taskA has 4 total show calls -> no loop!
+      logUsage(dir, 'r', 'show', true, 1, { session: 'taskA/worker-1' });
+      logUsage(dir, 'r', 'show', true, 1, { session: 'taskA/worker-2' });
+      logUsage(dir, 'r', 'show', true, 1, { session: 'taskA/worker-2' });
+      const rep = stats(dir, { now: Date.now() });
+      expect(rep.signals.filter((s) => s.kind === 'browse-without-use')).toHaveLength(0);
+      expect(rep.surfacing.engagedSessions).toBe(1);
+      expect(rep.surfacing.addAttempts).toBe(1);
+      expect(rep.anomalies.filter((a) => a.kind === 'loop')).toHaveLength(0);
+    } finally {
+      delete process.env.NB_LOOP_N;
+    }
+  });
+
+  test('last24h compares recent 24h latency against full window, and errorCauses splits failed vs missedIds', () => {
+    const now = Date.parse('2026-12-30T12:00:00Z');
+    const oldTs = new Date(now - 3 * 86_400_000).toISOString();
+    const recentTs = new Date(now - 2 * 3_600_000).toISOString();
+    writeFileSync(
+      join(dir, '.nb-usage.log'),
+      [
+        `${oldTs}\tr\tshow\tok\t100ms`,
+        `${oldTs}\tr\tshow\tok\t100ms`,
+        `${recentTs}\tr\tshow\tok\t10ms`,
+        `${recentTs}\tr\tvote\terr\t5ms\t\t\t\t\t\t\t\tno_match`,
+        `${recentTs}\tr\tvote\tok\t5ms\t\t\tup\t\t\t\t\t\t\t\t2`,
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+    const rep = stats(dir, { now, windowMs: 7 * 86_400_000 });
+    expect(rep.last24h).toEqual({ calls: 3, p50ms: 5, p95ms: 10, windowP50ms: 10, windowP95ms: 100 });
+    const voteCause = rep.errorCauses.find((c) => c.command === 'vote')!;
+    expect(voteCause).toEqual({
+      command: 'vote',
+      errors: 3,
+      failed: 1,
+      missedIds: 2,
+      breakdown: [{ cause: 'no_match', pct: 100 }],
+    });
   });
 });

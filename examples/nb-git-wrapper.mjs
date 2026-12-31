@@ -544,6 +544,7 @@ function cliPositionals(argv) {
   for (let i = 0; i < head.length; i++) {
     const tok = head[i];
     if (i > 0 && tok === '--json') continue;
+    if (i > 0 && cmd === 'move' && (tok === '--all' || tok === '--dry-run' || tok === '--allow-evict')) continue;
     if (
       i > 0 &&
       takesReason &&
@@ -625,6 +626,16 @@ function shouldAutoCommit(argv) {
   const cmd = (argv[0] ?? '').trim();
   if (!MUTATING.has(cmd)) return false;
   if (cmd === 'describe' && cliPositionals(argv).length < 3) return false;
+  if (cmd === 'move') {
+    const termIdx = findTerminatorIndex(argv);
+    const limit = termIdx === -1 ? argv.length : termIdx;
+    const valueFlags = COMMAND_VALUE_FLAGS.move;
+    for (let i = 1; i < limit; i++) {
+      const tok = argv[i];
+      if (valueFlags.has(tok)) { i++; continue; }
+      if (tok === '--dry-run') return false;
+    }
+  }
   return true;
 }
 
