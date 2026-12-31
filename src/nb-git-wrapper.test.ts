@@ -779,4 +779,26 @@ exec "${realGit}" "$@"
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  test('nb move --all --allow-evict commits real shelves and --dry-run creates no commit', () => {
+    expect(runWrapper(['add', 'old-src', 'lesson one']).status).toBe(0);
+    expect(runWrapper(['add', 'new-dst', 'lesson two']).status).toBe(0);
+
+    const beforeDry = commitCount(nbDir);
+    const dry = runWrapper(['move', '--all', '--dry-run', 'old-src', 'new-dst']);
+    expect(dry.status).toBe(0);
+    expect(commitCount(nbDir)).toBe(beforeDry);
+
+    const moved = runWrapper(['move', '--all', '--allow-evict', 'old-src', 'new-dst']);
+    expect(moved.status).toBe(0);
+    expect(commitCount(nbDir)).toBe(beforeDry + 1);
+    expect(lastSubject(nbDir)).toBe('nb move old-src');
+    const files = execFileSync('git', ['-C', nbDir, 'show', '--name-only', '--format=', 'HEAD'], { encoding: 'utf-8' })
+      .trim()
+      .split('\n');
+    expect(files).toContain('new-dst.md');
+    expect(files).toContain('old-src.md'); // tracked deletion
+    expect(files).not.toContain('--all.md');
+    expect(files).not.toContain('--allow-evict.md');
+  });
 });

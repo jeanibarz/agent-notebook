@@ -509,14 +509,31 @@ function layeredBody(
   const listing = listNotebooks(dir, { limit: LAYERED_LIMIT });
   const err = renderSkipped('brief', listing.skipped) + renderConflicts('brief', listing.conflicts);
   const slugKey = slug.toLowerCase();
-  const layerOf = (r: NotebookSummary): 'project' | 'domain' | 'global' | 'hidden' => {
+  const projectShelfMap = new Map<string, string>();
+  for (const r of listing.rows) {
     const at = r.shelf.lastIndexOf('@');
-    if (at >= 0) return r.shelf.slice(at + 1).toLowerCase() === slugKey ? 'project' : 'hidden';
+    if (at > 0 && r.shelf.slice(at + 1).toLowerCase() === slugKey) {
+      projectShelfMap.set(r.shelf.slice(0, at), r.shelf);
+    }
+  }
+  const layerOf = (r: NotebookSummary): 'project' | 'domain' | 'global' | 'twin' | 'hidden' => {
+    const at = r.shelf.lastIndexOf('@');
+    if (at >= 0) {
+      const sSlug = r.shelf.slice(at + 1).toLowerCase();
+      if (sSlug === slugKey) return 'project';
+      const base = r.shelf.slice(0, at);
+      const suffix = `-${sSlug}`;
+      if (at > 0 && slugKey.length > suffix.length && slugKey.endsWith(suffix) && projectShelfMap.has(base)) {
+        return 'twin';
+      }
+      return 'hidden';
+    }
     return r.shelf === globalName ? 'global' : 'domain';
   };
   type PreparedRow = { layer: 'project' | 'domain' | 'global'; text: string; len: number };
   const prepared: PreparedRow[] = [];
   let hidden = 0;
+  const twins: Array<{ from: string; to: string }> = [];
   let hadProject = false;
   let hadDomain = false;
   let hadGlobal = false;
@@ -524,6 +541,11 @@ function layeredBody(
     const layer = layerOf(r);
     if (layer === 'hidden') {
       hidden++;
+      continue;
+    }
+    if (layer === 'twin') {
+      const base = r.shelf.slice(0, r.shelf.lastIndexOf('@'));
+      twins.push({ from: r.shelf, to: projectShelfMap.get(base) ?? `${base}@${slug}` });
       continue;
     }
     if (layer === 'project') hadProject = true;
@@ -548,6 +570,12 @@ function layeredBody(
   const notes = derived ? LAYERED_TEXT_DERIVED : LAYERED_TEXT;
   const listAllLimit = Math.max(LAYERED_LIMIT, listing.total);
   const tail = [''];
+  if (twins.length > 0) {
+    const firstTwin = twins[0]!;
+    tail.push(
+      `  ${twins.length} ${twins.length === 1 ? 'shelf' : 'shelves'} under an older project name — combine with: nb move --all ${clean(firstTwin.from)} ${clean(firstTwin.to)}`,
+    );
+  }
   if (unread > 0) tail.push(LAYERED_TEXT.unclassified(unread, listAllLimit));
   tail.push(hidden > 0 && !hadProject && unread === 0 ? notes.noneForSlug(hidden, cSlug, listAllLimit) : notes.hidden(hidden, cSlug, listAllLimit));
 

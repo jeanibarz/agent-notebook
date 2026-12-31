@@ -37,6 +37,7 @@ const MANAGED_ENV = [
   'NB_DIR',
   'NB_MAX_LINES',
   'NB_MAX_CHARS',
+  'NB_MAX_SCORE',
   'NB_ROLE',
   'NB_LOOP_N',
   'NB_LOOP_WINDOW_S',
@@ -1467,16 +1468,17 @@ describe('runNbCli', () => {
     const s = await run(['stats', 'reviewer']);
     expect(s.code).toBe(0);
     expect(s.out).toContain('  signals:'); // the header branch, not the "none" line
-    // Shown in one session only: below the rating minimum, so it folds into the
-    // summary line (issue #480).
-    expect(s.out).toContain('[browse-without-use] 1 more shelf shown without a vote, each in fewer than 3 sessions');
+    // Shown in one session only: omitted by default (needs >= 5 opens and < 25% voted share).
+    expect(s.out).toContain('[browse-without-use] 1 quieter shelf omitted (shown < 5 times or voted >= 25%) — pass `--verbose` to show all (or `--json` for every pair)');
     expect(s.out).not.toContain('signals: none');
+    const v = await run(['stats', 'reviewer', '--verbose']);
+    expect(v.out).toContain('[browse-without-use] shelf reviewer: shown in 1 sessions, voted in 0 (0%)');
   });
 
   test('the human stats table folds browse-without-use to one line per shelf; --json keeps every pair (issue #415)', async () => {
     await run(['add', 'busy', 'x']);
     await run(['add', 'quiet', 'y']);
-    for (const n of [1, 2, 3]) {
+    for (const n of [1, 2, 3, 4, 5]) {
       process.env.NB_SESSION = `sess-${n}`;
       await run(['show', 'busy']);
     }
@@ -1485,27 +1487,32 @@ describe('runNbCli', () => {
     const s = await run(['stats']);
     const lines = s.out.split('\n').filter((l) => l.includes('[browse-without-use]'));
     expect(lines).toEqual([
-      "    [browse-without-use] shelf busy: shown in 3 sessions, voted in 0 (0%) — the notebook's description may over-promise",
-      '    [browse-without-use] 1 more shelf shown without a vote, each in fewer than 3 sessions — run `nb stats --json` for every pair',
+      "    [browse-without-use] shelf busy: shown in 5 sessions, voted in 0 (0%) — the notebook's description may over-promise",
+      '    [browse-without-use] 1 quieter shelf omitted (shown < 5 times or voted >= 25%) — pass `--verbose` to show all (or `--json` for every pair)',
     ]);
     expect(s.out).not.toContain('session "sess-');
+    const vLines = (await run(['stats', '--verbose'])).out.split('\n').filter((l) => l.includes('[browse-without-use]'));
+    expect(vLines).toEqual([
+      "    [browse-without-use] shelf busy: shown in 5 sessions, voted in 0 (0%) — the notebook's description may over-promise",
+      "    [browse-without-use] shelf quiet: shown in 1 sessions, voted in 0 (0%) — the notebook's description may over-promise",
+    ]);
     const rep = JSON.parse((await run(['stats', '--json'])).out);
-    expect(rep.signals.filter((x: { kind: string }) => x.kind === 'browse-without-use')).toHaveLength(4);
+    expect(rep.signals.filter((x: { kind: string }) => x.kind === 'browse-without-use')).toHaveLength(6);
   });
 
   test('browse-without-use lines give both counts and sort by voted share, lowest first (issue #480)', async () => {
     // The issue's example plus a third shelf: by raw unvoted count A (5) would
-    // lead B (4); by share B (0%) leads A (50%), and C (80%, 2 unvoted) comes last.
+    // lead B (5); by share B (0%) leads A (50%), and C (80%, 2 unvoted) comes last.
     const shows: [string, number, number][] = [
       ['shelf-a', 10, 5],
-      ['shelf-b', 4, 0],
+      ['shelf-b', 5, 0],
       ['shelf-c', 10, 8],
-      ['shelf-q', 4, 1], // exactly 25%: rated, but not "low" — no over-promise hint
-      ['shelf-r', 3, 0], // exactly the minimum: rated
-      ['shelf-p', 3, 0], // same counts as shelf-r: the name breaks the tie
-      ['shelf-u', 53, 13], // 24.5% prints as 25%: no hint, like an exact 25%
-      ['shelf-s', 2, 0], // one below the minimum: folded into the summary
-      ['shelf-t', 1, 0], // also folded
+      ['shelf-q', 6, 2], // 33%: omitted in default mode, shown in --verbose
+      ['shelf-r', 5, 0], // >= 5 and 0%: shown in default mode
+      ['shelf-p', 5, 0], // same counts as shelf-r: the name breaks the tie
+      ['shelf-u', 53, 13], // 24.5% prints as 25%: omitted in default mode, no hint in --verbose
+      ['shelf-s', 2, 0], // below 5: omitted in default mode
+      ['shelf-t', 1, 0], // also omitted
     ];
     for (const [shelf] of shows) await run(['add', shelf, `a lesson for ${shelf}`]);
     const ids = new Map<string, string>();
@@ -1526,14 +1533,22 @@ describe('runNbCli', () => {
     const lines = s.out.split('\n').filter((l) => l.includes('[browse-without-use]'));
     const hint = " — the notebook's description may over-promise";
     expect(lines).toEqual([
-      `    [browse-without-use] shelf shelf-b: shown in 4 sessions, voted in 0 (0%)${hint}`,
-      `    [browse-without-use] shelf shelf-p: shown in 3 sessions, voted in 0 (0%)${hint}`,
-      `    [browse-without-use] shelf shelf-r: shown in 3 sessions, voted in 0 (0%)${hint}`,
+      `    [browse-without-use] shelf shelf-b: shown in 5 sessions, voted in 0 (0%)${hint}`,
+      `    [browse-without-use] shelf shelf-p: shown in 5 sessions, voted in 0 (0%)${hint}`,
+      `    [browse-without-use] shelf shelf-r: shown in 5 sessions, voted in 0 (0%)${hint}`,
+      '    [browse-without-use] 6 quieter shelves omitted (shown < 5 times or voted >= 25%) — pass `--verbose` to show all (or `--json` for every pair)',
+    ]);
+    const vLines = (await run(['stats', '--verbose'])).out.split('\n').filter((l) => l.includes('[browse-without-use]'));
+    expect(vLines).toEqual([
+      `    [browse-without-use] shelf shelf-b: shown in 5 sessions, voted in 0 (0%)${hint}`,
+      `    [browse-without-use] shelf shelf-p: shown in 5 sessions, voted in 0 (0%)${hint}`,
+      `    [browse-without-use] shelf shelf-r: shown in 5 sessions, voted in 0 (0%)${hint}`,
+      `    [browse-without-use] shelf shelf-s: shown in 2 sessions, voted in 0 (0%)${hint}`,
+      `    [browse-without-use] shelf shelf-t: shown in 1 sessions, voted in 0 (0%)${hint}`,
       '    [browse-without-use] shelf shelf-u: shown in 53 sessions, voted in 13 (25%)',
-      '    [browse-without-use] shelf shelf-q: shown in 4 sessions, voted in 1 (25%)',
+      '    [browse-without-use] shelf shelf-q: shown in 6 sessions, voted in 2 (33%)',
       '    [browse-without-use] shelf shelf-a: shown in 10 sessions, voted in 5 (50%)',
       '    [browse-without-use] shelf shelf-c: shown in 10 sessions, voted in 8 (80%)',
-      '    [browse-without-use] 2 more shelves shown without a vote, each in fewer than 3 sessions — run `nb stats --json` for every pair',
     ]);
     expect(s.out).not.toContain('ghost@proj');
     const rep = JSON.parse((await run(['stats', '--json'])).out);
@@ -2190,7 +2205,7 @@ describe('runNbCli', () => {
     // deterministic default baseline, then restore the environment after. (The
     // outer afterEach only resets a subset; this block touches more of them.)
     const TUNABLES = [
-      'NB_MAX_LINES', 'NB_MAX_CHARS', 'NB_NEAR_DUP', 'NB_USAGE_RING',
+      'NB_MAX_LINES', 'NB_MAX_CHARS', 'NB_MAX_SCORE', 'NB_NEAR_DUP', 'NB_USAGE_RING',
       'NB_STALE_LOCK_MS', 'NB_LOCK_GRACE_MS', 'NB_LOOP_N', 'NB_LOOP_WINDOW_S',
       'NB_SILENT_H', 'NB_ERR_MIN', 'NB_ADD_BURST_N', 'NB_ERR_RATE', 'NB_COVERAGE_HI', 'NB_RECALL_MISS_HI',
     ];
@@ -2217,7 +2232,7 @@ describe('runNbCli', () => {
     // list is the acceptance criterion: cap, char cap, near-dup threshold, usage
     // ring + slack, lock timings, and the stats anomaly/readout thresholds.
     const DEFAULTS: Array<[string, string]> = [
-      ['maxLines', '50'], ['maxChars', '200'], ['nearThreshold', '0.42'],
+      ['maxLines', '50'], ['maxChars', '200'], ['maxScore', '20'], ['nearThreshold', '0.42'],
       ['usageRing', '5000'], ['usageRingSlack', '312'], ['staleLockMs', '10000'],
       ['lockGraceMs', '2000'], ['loopN', '10'], ['loopWindowSec', '120'],
       ['silentHours', '48'], ['errMin', '5'], ['addBurstN', '15'], ['errRate', '0.3'],
@@ -2234,7 +2249,7 @@ describe('runNbCli', () => {
       // The numeric block is exactly one line per tunable, then a blank-line
       // separator and the three string env rows (issue #312) — nothing extra.
       const [numericBlock, envBlock] = r.out.trimEnd().split('\n\n');
-      expect(numericBlock.split('\n')).toHaveLength(DEFAULTS.length);
+      expect(numericBlock.split('\n').map((l) => l.split('=')[0])).toEqual(DEFAULTS.map(([name]) => name));
       expect(envBlock.split('\n').map((l) => l.split('=')[0])).toEqual([
         'NB_DIR',
         'NB_SESSION',
@@ -2446,11 +2461,12 @@ describe('runNbCli', () => {
         // assert the JSON's `value` matches the exported getter's value exactly.
         // A drifted default, clamp bound or parse rule fails here rather than
         // silently printing a value the hot path never uses (the #116 drift).
-        const { maxLines, maxChars, nearThreshold, usageRing, staleLockMs, lockGraceMs,
+        const { maxLines, maxChars, maxScore, nearThreshold, usageRing, staleLockMs, lockGraceMs,
           loopN, loopWindowSec, silentHours, errMin, addBurstN, errRate, coverageHi, recallMissHi } = await import('./notebook.js');
         const cases: Array<[string, () => number, string, string[]]> = [
           ['maxLines', maxLines, 'NB_MAX_LINES', ['3', '999999', '0', 'abc']],
           ['maxChars', maxChars, 'NB_MAX_CHARS', ['50', '999999', '0', 'x']],
+          ['maxScore', maxScore, 'NB_MAX_SCORE', ['0', '50', '999999', '-1', 'abc']],
           ['nearThreshold', nearThreshold, 'NB_NEAR_DUP', ['0.4', '9', '-3', 'no']],
           ['usageRing', usageRing, 'NB_USAGE_RING', ['500', '9999999', '1', 'z']],
           ['staleLockMs', staleLockMs, 'NB_STALE_LOCK_MS', ['5000', '9999999', '1', 'q']],
@@ -2484,6 +2500,7 @@ describe('runNbCli', () => {
         const specs: Array<[string, () => number, IntTunable | RateTunable]> = [
           ['maxLines', nb.maxLines, nb.MAX_LINES],
           ['maxChars', nb.maxChars, nb.MAX_CHARS],
+          ['maxScore', nb.maxScore, nb.MAX_SCORE],
           ['usageRing', nb.usageRing, nb.USAGE_RING],
           ['staleLockMs', nb.staleLockMs, nb.STALE_LOCK_MS],
           ['lockGraceMs', nb.lockGraceMs, nb.LOCK_GRACE_MS],
@@ -6853,5 +6870,118 @@ describe('PR 2: honest duplicate spotting, smart mistake recovery, and automatic
     expect(bothMiss.err).toContain(`found on: \`nb merge both ${idA} ${idB} "merged\\u001b[31mtext"\``);
     expect(bothMiss.err).not.toContain('\x1b');
     expect(bothMiss.err.match(/nb merge both/g)).toHaveLength(1);
+  });
+});
+
+describe('nb move --all (transactional shelf consolidation)', () => {
+  test('supports --dry-run, refuses eviction by default, proceeds with --allow-evict, and caps logged entry ids at 20', async () => {
+    process.env.NB_MAX_LINES = '25';
+    await run(['describe', 'old@app', 'old description']);
+    for (let i = 1; i <= 22; i++) {
+      await run(['add', 'old@app', `old unique lesson ${i}`]);
+    }
+    for (let i = 1; i <= 5; i++) {
+      await run(['add', 'old@acme-app', `target unique lesson ${i}`]);
+    }
+
+    const dry = await run(['move', '--all', '--dry-run', 'old@app', 'old@acme-app']);
+    expect(dry.code).toBe(0);
+    expect(dry.out).toContain('dry run: would move 22 entries');
+    expect(dry.out).toContain('would evict 2 entries');
+    expect(dry.out).toContain('description copied');
+    expect((await run(['show', 'old@app', '--json'])).code).toBe(0);
+    expect(JSON.parse((await run(['show', 'old@app', '--json'])).out).exists).toBe(true);
+
+    const refused = await run(['move', '--all', 'old@app', 'old@acme-app']);
+    expect(refused.code).toBe(1);
+    expect(refused.err).toContain('would evict 2 entries');
+    expect(refused.err).toContain('--allow-evict');
+    expect(JSON.parse((await run(['show', 'old@app', '--json'])).out).exists).toBe(true);
+
+    const refusedJson = await run(['move', '--all', '--json', 'old@app', 'old@acme-app']);
+    expect(refusedJson.code).toBe(1);
+    expect(JSON.parse(refusedJson.out).reason).toBe('evict-refused');
+
+    const ok = await run(['move', '--all', '--allow-evict', 'old@app', 'old@acme-app']);
+    expect(ok.code).toBe(0);
+    expect(ok.out).toContain('moved 22 entries');
+    expect(ok.out).toContain('("old@app" removed)');
+    expect(JSON.parse((await run(['show', 'old@app', '--json'])).out).exists).toBe(false);
+    expect((await run(['describe', 'old@acme-app'])).out.trim()).toBe('old description');
+
+    const moveRow = parseUsage(dir).filter((r) => r.command === 'move').at(-1)!;
+    expect(moveRow.entries).toHaveLength(20);
+    expect(moveRow.outcome).toBe('moved');
+  });
+
+  test('rejects --dry-run and --allow-evict without --all, and duplicate flags', async () => {
+    await run(['add', 'a', 'lesson']);
+    expect((await run(['move', '--dry-run', 'a', 'b', 'lesson'])).code).toBe(1);
+    expect((await run(['move', '--allow-evict', 'a', 'b', 'lesson'])).code).toBe(1);
+    expect((await run(['move', '--all', '--all', 'a', 'b'])).code).toBe(1);
+  });
+
+  test('nb add warns non-blockingly on twin short slug and writeCreatedNote suppresses missing-desc when base has # desc:', async () => {
+    await run(['describe', 'notes', 'general notes']);
+    await run(['add', 'notes@acme-app', 'canonical lesson']);
+
+    const twin = await run(['add', 'notes@app', 'short slug lesson']);
+    expect(twin.code).toBe(0);
+    expect(twin.err).not.toContain('it has no description');
+    expect(twin.err).toContain('note: "notes@acme-app" already exists (longer project name) — add there instead, or combine with: nb move --all notes@app notes@acme-app');
+
+    // Suppressed under --json.
+    const twinJson = await run(['add', '--json', 'notes@short', 'json lesson']);
+    expect(twinJson.code).toBe(0);
+    expect(twinJson.err).toBe('');
+  });
+});
+
+describe('nb stats --verbose and honest output', () => {
+  test('renders plain-English failed + IDs not found, latency line, score>=2 eviction notice, and (max) score ceiling', async () => {
+    // Plain-English error causes + latency line.
+    const now = Date.now();
+    const ts = new Date(now - 1000).toISOString();
+    writeFileSync(
+      join(dir, '.nb-usage.log'),
+      [
+        `${ts}\ts\tvote\terr\t12ms\t\t\t\t\t\t\t\tno_match`,
+        `${ts}\ts\tvote\tok\t8ms\t\t\tup\t\t\t\t\t\t\t\t2`,
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+    const st = await run(['stats']);
+    expect(st.code).toBe(0);
+    expect(st.out).toContain('1 failed + 2 IDs not found');
+    expect(st.out).toContain('latency   last 24h p50');
+
+    // score >= 2 eviction notice on nb add (outside --json).
+    process.env.NB_MAX_LINES = '2';
+    await run(['add', 'evn', 'first voted lesson']);
+    await run(['vote', 'evn', 'first voted', '+1']);
+    await run(['vote', 'evn', 'first voted', '+1']); // +3
+    await run(['add', 'evn', 'second guarded lesson']);
+    await run(['vote', 'evn', 'second guarded', '+1']);
+    await run(['vote', 'evn', 'second guarded', '+1']); // +3
+    await run(['vote', 'evn', 'first voted', '-1']); // +2 (lowest, will evict next)
+    const ev = await run(['add', 'evn', 'third incoming lesson']);
+    expect(ev.code).toBe(0);
+    expect(ev.err).toContain('note: evicted a voted lesson [+2] "first voted lesson" — shelf is full; raise NB_MAX_LINES if needed.');
+
+    // --json stays quiet on stderr for evicted notice.
+    const evJson = await run(['add', '--json', 'evn', 'fourth incoming lesson']);
+    expect(evJson.code).toBe(0);
+    expect(evJson.err).toBe('');
+
+    // NB_MAX_SCORE ceiling renders (max) on nb show and nb vote, and capped: true on --json.
+    process.env.NB_MAX_SCORE = '2';
+    await run(['vote', 'evn', 'fourth incoming', '+1']); // hits ceiling +2
+    const shown = await run(['show', 'evn']);
+    expect(shown.out).toContain('[+2] (max)  fourth incoming lesson');
+    const vMax = await run(['vote', 'evn', 'fourth incoming', '+1']);
+    expect(vMax.code).toBe(0);
+    expect(vMax.out).toContain('(max)');
+    const vMaxJson = await run(['vote', '--json', 'evn', 'fourth incoming', '+1']);
+    expect(JSON.parse(vMaxJson.out)).toMatchObject({ score: 2, capped: true });
   });
 });

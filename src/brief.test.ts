@@ -615,3 +615,25 @@ describe('git spawn memoization on brief and retro hot paths (issue #628)', () =
     expect(spy.calls()).toEqual(['config --type=bool --show-origin --get nb.enabled']);
   });
 });
+
+describe('twin-slug collapse in repo-scoped nb brief only', () => {
+  test('collapses <base>@<short> twins into one footer line in layered nb brief while global nb list keeps both', () => {
+    shelf('code-review@jeanibarz-agent-notebook', 5, 'canonical review notes');
+    shelf('code-review@agent-notebook', 3, 'older short-slug notes');
+    shelf('other@third-repo', 2);
+
+    const b = nb(['brief'], { NB_PROJECT_SLUG: 'jeanibarz-agent-notebook' }, plain);
+    expect(b.code).toBe(0);
+    expect(b.out).toContain('code-review@jeanibarz-agent-notebook');
+    expect(b.out).toContain(
+      '  1 shelf under an older project name — combine with: nb move --all code-review@agent-notebook code-review@jeanibarz-agent-notebook',
+    );
+    expect(b.out).toContain('1 shelf(s) for other projects hidden');
+
+    // Global nb list never hides any shelf.
+    const l = nb(['list'], { NB_PROJECT_SLUG: 'jeanibarz-agent-notebook' }, plain);
+    expect(l.code).toBe(0);
+    expect(l.out).toContain('code-review@jeanibarz-agent-notebook');
+    expect(l.out).toContain('code-review@agent-notebook');
+  });
+});

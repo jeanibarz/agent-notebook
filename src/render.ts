@@ -326,16 +326,18 @@ export function renderConflicts(cmd: string, conflicts: ConflictShelf[]): string
 
 /**
  * browse-without-use text-report thresholds (issue #480). A shelf is rated —
- * printed on its own line, ranked by voted share — only once at least
- * BROWSE_MIN_SESSIONS sessions showed it; below that one unvoted session says
- * little, so those shelves fold into one summary line. A rated shelf voted in
+ * printed on its own line, ranked by voted share — by default only once at
+ * least BROWSE_DEFAULT_MIN_SESSIONS sessions showed it and fewer than
+ * BROWSE_LOW_SHARE voted; pass `--verbose` to show every shelf. Below that
+ * threshold, quieter shelves fold into one summary line. A rated shelf voted in
  * fewer than BROWSE_LOW_SHARE of the sessions that showed it gets the "the
  * notebook's description may over-promise" hint.
  */
-const BROWSE_MIN_SESSIONS = 3;
+const BROWSE_DEFAULT_MIN_SESSIONS = 5;
 const BROWSE_LOW_SHARE = 0.25;
 
-export function renderStats(rep: StatsReport, shelf: string | undefined): string {
+export function renderStats(rep: StatsReport, shelf: string | undefined, opts: { verbose?: boolean } = {}): string {
+  const verbose = opts.verbose === true;
   const lines: string[] = [];
   lines.push(`nb usage — ${shelf ? `shelf ${stripLineControls(shelf)}, ` : ''}window ${rep.window}, ${rep.totalCalls} calls`);
   // Ops-per-day activity sparkline (issue #106): one glyph per rolling-24h
@@ -344,6 +346,14 @@ export function renderStats(rep: StatsReport, shelf: string | undefined): string
   // Glyph ramp is env-selected (issue #136): Unicode blocks by default, the
   // ASCII digit ramp under NB_ASCII or a non-UTF-8 locale. `sparkline` stays pure.
   lines.push(`  activity  ${sparkline(rep.activity, sparkGlyphs())}  (${rep.window}, ${rep.totalCalls} ops)`);
+  if (rep.totalCalls > 0) {
+    const l24 = rep.last24h;
+    const recentPart =
+      l24.calls > 0
+        ? `last 24h p50 ${l24.p50ms}ms / p95 ${l24.p95ms}ms (${l24.calls} calls)`
+        : 'last 24h: no calls';
+    lines.push(`  latency   ${recentPart}  ·  ${rep.window} p50 ${l24.windowP50ms}ms / p95 ${l24.windowP95ms}ms`);
+  }
   if (rep.perCommand.length === 0) {
     lines.push('  (no usage recorded in this window)');
   } else {
@@ -367,7 +377,11 @@ export function renderStats(rep: StatsReport, shelf: string | undefined): string
     for (const e of rep.errorCauses) {
       for (const b of e.breakdown) if (b.cause === 'unclassified') anyUnclassified = true;
       const parts = e.breakdown.map((b) => `${b.cause} ${b.pct}%`).join(', ');
-      lines.push(`    ${e.command.padEnd(8)} ${parts}  (${e.errors} err)`);
+      const countLabel =
+        e.missedIds !== undefined && e.missedIds > 0
+          ? `${e.failed ?? 0} failed + ${e.missedIds} ID${e.missedIds === 1 ? '' : 's'} not found`
+          : `${e.errors} err`;
+      lines.push(`    ${e.command.padEnd(8)} ${parts}  (${countLabel})`);
     }
     if (anyUnclassified)
       lines.push('    (unclassified = log predates error-class recording — upgrade nb to split these by cause)');
@@ -391,8 +405,9 @@ export function renderStats(rep: StatsReport, shelf: string | undefined): string
     // counts — sessions that showed the shelf and sessions that voted in it — and
     // the list is sorted by voted share, lowest first (issue #480): a busy shelf
     // voted in half its sessions is ordinary, a shelf never voted is the one to
-    // read. Shelves shown in fewer than BROWSE_MIN_SESSIONS sessions are too few
-    // to rate and fold into one summary line. `--json` keeps every pair.
+    // read. By default, shelves shown in fewer than BROWSE_DEFAULT_MIN_SESSIONS
+    // sessions or at >= BROWSE_LOW_SHARE fold into one summary line (`--verbose`
+    // prints all shelves; `--json` keeps every pair).
     const browse = new Map<string, { shown: number; voted: number }>();
     for (const s of rep.signals) {
       if (s.kind === 'browse-without-use') {
@@ -405,7 +420,9 @@ export function renderStats(rep: StatsReport, shelf: string | undefined): string
     }
     const share = (t: { shown: number; voted: number }): number => (t.shown > 0 ? t.voted / t.shown : 0);
     const rated = [...browse]
-      .filter(([, t]) => t.shown >= BROWSE_MIN_SESSIONS)
+      .filter(([, t]) =>
+        verbose ? true : t.shown >= BROWSE_DEFAULT_MIN_SESSIONS && Math.round(share(t) * 100) < BROWSE_LOW_SHARE * 100,
+      )
       .sort(
         ([a, ta], [b, tb]) =>
           share(ta) - share(tb) || tb.shown - ta.shown || (a < b ? -1 : a > b ? 1 : 0),
@@ -418,10 +435,10 @@ export function renderStats(rep: StatsReport, shelf: string | undefined): string
         `    [browse-without-use] shelf ${shelf}: shown in ${t.shown} sessions, voted in ${t.voted} (${pctVoted}%)${hint}`,
       );
     }
-    const few = browse.size - rated.length;
-    if (few > 0) {
+    const omitted = browse.size - rated.length;
+    if (!verbose && omitted > 0) {
       lines.push(
-        `    [browse-without-use] ${few} more shel${few === 1 ? 'f' : 'ves'} shown without a vote, each in fewer than ${BROWSE_MIN_SESSIONS} sessions — run \`nb stats --json\` for every pair`,
+        `    [browse-without-use] ${omitted} quieter shel${omitted === 1 ? 'f' : 'ves'} omitted (shown < ${BROWSE_DEFAULT_MIN_SESSIONS} times or voted >= ${BROWSE_LOW_SHARE * 100}%) — pass \`--verbose\` to show all (or \`--json\` for every pair)`,
       );
     }
   } else {

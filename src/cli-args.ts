@@ -84,10 +84,10 @@ export const KNOWN_FLAGS: Record<string, readonly string[]> = {
   merge: ['--reason', '--note'],
   split: ['--reason', '--note'],
   rm: ['--reason', '--note'],
-  move: ['--reason', '--note'],
+  move: ['--reason', '--note', '--all', '--dry-run', '--allow-evict'],
   describe: ['--reason', '--note'],
   search: ['--any', '--limit'],
-  stats: ['--exit-code', '--since'],
+  stats: ['--exit-code', '--since', '--verbose'],
   doctor: ['--exit-code'],
   path: ['--usage'],
   config: [],
@@ -176,7 +176,6 @@ const MAX_ARGS: Record<string, number> = {
   split: 5,
   rm: 3,
   vote: 4,
-  move: 4,
   describe: 3,
 };
 

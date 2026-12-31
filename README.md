@@ -257,10 +257,11 @@ nb merge  <shelf> <idA> <idB> "<merged>" consolidate two entries into one
 nb split  <shelf> <id|query> "<a>" "<b>" cut one overloaded entry into two (reverse of merge)
 nb rm     <shelf> <id|query>             delete an entry
 nb move   <from> <to> <id|query>         move an entry to another shelf, keeping its score (consolidate shelves)
+nb move   --all <from> <to> [--dry-run] [--allow-evict]  move every entry transactionally (dedups keeping max score, refuses evictions by default)
 nb describe <shelf> ["<text>"]           set the notebook's one-line description (no text → print the current one)
 nb describe <shelf> -                    read the description from stdin (one line; multi-line is refused)
 nb search <query> [prefix] [--any] [--limit N]  SECONDARY keyword fallback — scan all notebooks (surfacing is the primary path)
-nb stats  [<shelf>] [--since 7d] [--json] [--exit-code] usage analytics + anomaly & diagnostic-signal flags (--json emits the raw StatsReport)
+nb stats  [<shelf>] [--since 7d] [--verbose] [--json] [--exit-code] usage analytics + anomaly & diagnostic-signal flags (--json emits the raw StatsReport)
 nb doctor [--json] [--exit-code]         read-only check of the notebooks dir for structural problems (conflict markers, lines without a score, control chars, case-colliding shelves, over-cap, 0-byte files, leftover temps, stale lock); --exit-code exits 3 if any are found
 nb path   [<shelf>] [--json]             print the notebooks dir, or a shelf's resolved file path (--json emits a {dir, shelf, path} object)
 nb path   --usage [--json]               print the resolved usage-log path (to tail -F or back it up)
@@ -295,7 +296,7 @@ Every `show` line starts with a short stable id — pass that id (or a unique pr
 
 ### Machine-readable `nb stats`
 
-`nb stats --json` prints the raw report as one JSON object. The shape is the exported `StatsReport` interface (`{ schemaVersion, window, generatedAt, windowStart, totalCalls, perCommand[], errorCauses[], anomalies[], notebooks[], notebookTotals, skipped[], conflicts[], signals[], surfacing, activity[], usageRing, crashRecovery }`): a stable contract that grows additively, with `schemaVersion` going up only on a breaking change. What each field means is in [Operating `nb`](https://github.com/jeanibarz/agent-notebook/blob/main/docs/operating.md#machine-readable-nb-stats).
+`nb stats --json` prints the raw report as one JSON object. The shape is the exported `StatsReport` interface (`{ schemaVersion, window, generatedAt, windowStart, totalCalls, perCommand[], errorCauses[], anomalies[], notebooks[], notebookTotals, skipped[], conflicts[], signals[], surfacing, activity[], usageRing, crashRecovery, last24h }`): a stable contract that grows additively, with `schemaVersion` going up only on a breaking change. What each field means is in [Operating `nb`](https://github.com/jeanibarz/agent-notebook/blob/main/docs/operating.md#machine-readable-nb-stats).
 
 ## Configuration
 
@@ -306,6 +307,7 @@ Every `show` line starts with a short stable id — pass that id (or a unique pr
 | `NB_DIR` | `~/.agent-notebook/notebooks` | where the notebooks and the usage log live; set, it is used for every project, and the project folders under `~/.agent-notebook/projects/` are not used (`nb place`) |
 | <a id="nb-max-lines"></a>`NB_MAX_LINES` | `50` | lines per shelf, the cap (1–5000) |
 | `NB_MAX_CHARS` | `200` | characters per lesson (20–2000); a `maxChars` in `<notebooks folder>/.nb.json` wins over it |
+| `NB_MAX_SCORE` | `20` | maximum score an upvote can raise a lesson to (0–10000; `0` = uncapped) |
 | `NB_NEAR_DUP` | `0.42` | how similar an add must be to an existing lesson to print a merge note; `0` turns it off |
 | `NB_SESSION` | unset | a session id logged with each call; four of the five `nb stats` signals and the surfacing metrics need it |
 | `NB_ENABLED` | unset | `0`/`false`/`no`/`off` switches the agent loop off for one process, over `git config nb.enabled` |

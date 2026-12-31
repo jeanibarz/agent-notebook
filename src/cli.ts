@@ -12,11 +12,12 @@
 //   nb split  <shelf> <id|query> "<a>" "<b>"   cut one overloaded entry into two
 //   nb rm     <shelf> <id|query>            delete an entry judged useless
 //   nb move   <from> <to> <id|query>        relocate an entry across shelves, score intact
+//   nb move   --all <from> <to> [--dry-run] [--allow-evict]  move every entry transactionally
 //   (add/vote/rm/merge/move take --json: one structured result object on stdout)
 //   nb describe <shelf> ["<text>"]          set the notebook's one-line description (or print it)
 //   nb describe <shelf> -                   read the one-line description from stdin (multi-line refused)
 //   nb search <query> [prefix] [--any] [--limit N]  SECONDARY keyword fallback: scan all notebooks (surfacing is primary)
-//   nb stats  [<shelf>] [--since 7d] [--json] [--exit-code]  usage analytics + anomaly & diagnostic-signal flags (--json = raw StatsReport; --exit-code = exit 3 when anomalies present)
+//   nb stats  [<shelf>] [--since 7d] [--verbose] [--json] [--exit-code]  usage analytics + anomaly & diagnostic-signal flags (--json = raw StatsReport; --exit-code = exit 3 when anomalies present)
 //   nb doctor [--json] [--exit-code]        read-only structural check of the notebooks dir (conflict markers, bad lines, control chars, case collisions, over-cap, 0-byte, temps, stale lock; --exit-code = exit 3 when any found)
 //   nb path   [<shelf> | --usage] [--json]   print the notebooks dir, a shelf's file path, or the usage-log path (--json = {dir, shelf, path} object)
 //   nb config [--json]                      print the effective (post-clamp) NB_* tunables + the NB_DIR/NB_SESSION/NB_ASCII string env vars as name=value (--json = object keyed by name, string vars under `environment`)
@@ -269,7 +270,15 @@ export async function runNbCli(
         `could not tell which notebook this project uses (${place.reason}); your lessons are untouched and nothing was read or written. If it persists, set NB_PROJECT_SLUG or NB_DIR (see \`nb place\`).`,
       );
     }
-    const refusal = place === null ? null : sharedWriteRefusal(place, [cmd, ...args.slice(1)]);
+    const guardArgs =
+      cmd === 'move'
+        ? [
+            cmd,
+            ...flagArgs.slice(1).filter((t) => t !== '--all' && t !== '--dry-run' && t !== '--allow-evict'),
+            ...operands,
+          ]
+        : [cmd, ...args.slice(1)];
+    const refusal = place === null ? null : sharedWriteRefusal(place, guardArgs);
     if (refusal !== null) throw new NbError('bad_args', refusal);
     // Asked again under the shared notebook's lock (issue #548): `nb place own` creates
     // the project folder while holding that lock, so a write that resolved the shared
@@ -278,7 +287,7 @@ export async function runNbCli(
       const p = place;
       setCallLockCheck((locked) => {
         if (locked !== p.shared) return;
-        const late = sharedWriteRefusal({ ...p, folders: presentFolders(p) }, [cmd, ...args.slice(1)]);
+        const late = sharedWriteRefusal({ ...p, folders: presentFolders(p) }, guardArgs);
         if (late !== null) throw new NbError('bad_args', late);
       });
     }

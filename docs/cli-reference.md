@@ -48,7 +48,7 @@ $ nb vote reviewer acf179 +1
 
 ```
 $ nb merge reviewer acf179 "linter first" "run lint before every commit"
-merged two entries into one — 1 line
+merged two entries into one (acf179 [+2], dce866 [+1] → 8ddce2) — 1 line
 
 $ nb show reviewer
 8ddce2  [+2]  run lint before every commit
@@ -59,7 +59,7 @@ $ nb show reviewer
 
 ```
 $ nb rm reviewer "lint before every commit"
-removed — [+2] run lint before every commit
+removed — 8ddce2 [+2] 'run lint before every commit'
 ```
 
 `rm` takes effect immediately and there is **no in-tool undo** — the line is gone from the notebook. Because a notebook is just a plain text file, though, a deleted lesson is recoverable with `git checkout`/`git revert` when the notebooks directory is under git (the [per-change git-versioning hook](harness-setup.md#git-versioning) sets that up).
@@ -74,7 +74,7 @@ added — 1 line
 note: created new shelf "build-and-test"; it has no description, so the index shows its top lesson. Say when to open the shelf: nb describe build-and-test "<when to open this shelf>"
 
 $ nb split build-and-test build "run the build first" "run vitest after the build" --reason overloaded
-split one entry into two — 2 lines
+split one entry into two (replaced 16305a [+1] → 900971, 66e1b2) — 2 lines
 ```
 
 ## Reason codes
@@ -131,7 +131,7 @@ Why: the order is the recency signal eviction needs, carried in line position at
 
 ## Where the files live — `nb path`
 
-`NB_DIR` overrides the storage directory (default `~/.agent-notebook/notebooks`); a leading `~` (or `~/…`) in `NB_DIR` is expanded by `nb` itself to your home directory — so `NB_DIR=~/notes` works even when the value comes from a source with no shell (`settings.json` `env`, systemd, cron, `.env`). `~user/…`, absolute and relative paths are used verbatim (pass an absolute path if you want no ambiguity). `NB_MAX_LINES` and `NB_MAX_CHARS` override the caps, if you need something other than the 50-line / 200-char defaults (see the [configuration table](https://github.com/jeanibarz/agent-notebook/blob/main/README.md#configuration)).
+`NB_DIR` overrides the storage directory (default `~/.agent-notebook/notebooks`); a leading `~` (or `~/…`) in `NB_DIR` is expanded by `nb` itself to your home directory — so `NB_DIR=~/notes` works even when the value comes from a source with no shell (`settings.json` `env`, systemd, cron, `.env`). `~user/…`, absolute and relative paths are used verbatim (pass an absolute path if you want no ambiguity). `NB_MAX_LINES`, `NB_MAX_CHARS`, and `NB_MAX_SCORE` override the caps, if you need something other than the 50-line / 200-char / +20-score defaults (`NB_MAX_SCORE=0` uncaps scores; see the [configuration table](https://github.com/jeanibarz/agent-notebook/blob/main/README.md#configuration)).
 
 You never have to reconstruct that layout by hand — `nb path` prints the notebooks directory, `nb path <shelf>` the resolved file, and `nb path --usage` the usage-log path (its older rows are in the same path plus `.1`), so `cat "$(nb path reviewer)"`, `git diff "$(nb path reviewer)"`, or `tail -F "$(nb path --usage)"` just works. (Use `tail -F`, not `-f`: when the usage log fills, it is renamed to `.nb-usage.log.1` and a new file starts, so a `-f` tail following the old inode would silently go stale.) The usage-log filename may change, so resolve it through `nb path --usage` rather than hard-coding it.
 

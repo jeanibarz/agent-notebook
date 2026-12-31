@@ -890,4 +890,40 @@ describe('issue #706 CLI regressions (case-clash hint, non-file isNbOwnFile left
     expect(b.stdout).not.toContain('\nFORGED_LINE');
     expect(b.stdout).toContain('home\\u000aFORGED_LINE');
   });
+
+  test('nb move --all strips boolean flags before sharedWriteRefusal (no bypass or false refusal)', () => {
+    mkdirSync(shared, { recursive: true });
+    mkdirSync(join(projects, 'own-proj'), { recursive: true });
+    writeFileSync(join(shared, 'notes@other.md'), '+1\tsource lesson\n');
+    writeFileSync(join(shared, 'notes@own-proj.md'), '+1\tstranded lesson\n');
+
+    // Moving INTO a project that has its own folder must be refused with --all and --allow-evict.
+    const bypass1 = spawnSync(process.execPath, [CLI, 'move', '--all', 'notes@other', 'notes@own-proj'], {
+      cwd: tmp,
+      env: childEnv({ NB_PROJECT_SLUG: 'other' }),
+      encoding: 'utf-8',
+      timeout: 20_000,
+    });
+    expect(bypass1.status).toBe(1);
+    expect(bypass1.stderr).toContain('own-proj');
+
+    const bypass2 = spawnSync(process.execPath, [CLI, 'move', '--all', '--allow-evict', 'notes@other', 'notes@own-proj'], {
+      cwd: tmp,
+      env: childEnv({ NB_PROJECT_SLUG: 'other' }),
+      encoding: 'utf-8',
+      timeout: 20_000,
+    });
+    expect(bypass2.status).toBe(1);
+    expect(bypass2.stderr).toContain('own-proj');
+
+    // Moving a stranded shelf OUT of own-proj into shared must succeed (source is not guarded).
+    const rescue = spawnSync(process.execPath, [CLI, 'move', '--all', 'notes@own-proj', 'notes@other'], {
+      cwd: tmp,
+      env: childEnv({ NB_PROJECT_SLUG: 'other' }),
+      encoding: 'utf-8',
+      timeout: 20_000,
+    });
+    expect(rescue.status).toBe(0);
+    expect(rescue.stdout).toContain('moved 1 entry from "notes@own-proj" to "notes@other"');
+  });
 });

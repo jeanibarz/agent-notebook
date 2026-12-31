@@ -47,6 +47,7 @@ export interface RateTunable {
 
 export const MAX_LINES: IntTunable = { env: 'NB_MAX_LINES', dflt: 50, lo: 1, hi: 5000 };
 export const MAX_CHARS: IntTunable = { env: 'NB_MAX_CHARS', dflt: 200, lo: 20, hi: 2000 };
+export const MAX_SCORE: IntTunable = { env: 'NB_MAX_SCORE', dflt: 20, lo: 0, hi: 10000 };
 export const NEAR_DUP: RateTunable = { env: 'NB_NEAR_DUP', dflt: 0.42 };
 export const USAGE_RING: IntTunable = { env: 'NB_USAGE_RING', dflt: 5000, lo: 100, hi: 100000 };
 export const STALE_LOCK_MS: IntTunable = { env: 'NB_STALE_LOCK_MS', dflt: 10_000, lo: 100, hi: 600_000 };
@@ -194,6 +195,10 @@ export function maxLines(): number {
 }
 export function maxChars(): number {
   return resolveIntTunable(MAX_CHARS);
+}
+/** Maximum score an upvote can raise an entry to (`0` = uncapped). Legacy entries above the ceiling keep their score until aged/downvoted. */
+export function maxScore(): number {
+  return resolveIntTunable(MAX_SCORE);
 }
 /**
  * Trigram-Jaccard similarity at/above which an *accepted* add also emits a
@@ -2211,6 +2216,8 @@ function selectIndex(entries: Entry[], selector: string, ids?: readonly string[]
 export interface VoteResult {
   text: string;
   score: number;
+  /** True when an upvote did not raise the score because it was already at or above `NB_MAX_SCORE` (`> 0`). */
+  capped?: boolean;
 }
 
 export function vote(dir: string, shelf: string, selector: string, delta: number): Promise<VoteResult> {
@@ -2222,7 +2229,17 @@ export function vote(dir: string, shelf: string, selector: string, delta: number
     assertNotConflicted(shelf, conflict);
     if (entries.length === 0) throw new NbError('no_match', `notebook for shelf "${shelf}" is empty`);
     const idx = selectIndex(entries, selector, undefined, shelf);
-    entries[idx].score = clampScore(entries[idx].score + delta);
+    const ceiling = maxScore();
+    let capped = false;
+    if (ceiling > 0 && delta > 0) {
+      if (entries[idx].score >= ceiling) {
+        capped = true;
+      } else {
+        entries[idx].score = clampScore(Math.min(entries[idx].score + delta, ceiling));
+      }
+    } else {
+      entries[idx].score = clampScore(entries[idx].score + delta);
+    }
     // A vote is a touch: move the entry to the fresh END so storage stays in
     // recency order (least-recently-touched-or-docked first). Both signs count — a
     // downvote is engagement too. Score is the PRIMARY eviction key, so a low
@@ -2233,7 +2250,7 @@ export function vote(dir: string, shelf: string, selector: string, delta: number
     const [touched] = entries.splice(idx, 1);
     entries.push(touched);
     writeEntries(dir, shelf, entries, metaLines);
-    return { text: touched.text, score: touched.score };
+    return capped ? { text: touched.text, score: touched.score, capped: true } : { text: touched.text, score: touched.score };
   });
 }
 
@@ -2247,6 +2264,8 @@ export interface VoteManyItem {
   text?: string;
   /** The entry's score AFTER the vote; absent on a failed selector. */
   score?: number;
+  /** True when an upvote did not raise the score because it was already at or above `NB_MAX_SCORE` (`> 0`). */
+  capped?: boolean;
   /** The failure message when this selector did not resolve to exactly one entry; absent on success. */
   error?: string;
 }
@@ -2300,7 +2319,21 @@ export function voteMany(dir: string, shelf: string, selectors: string[], delta:
     // invariant `vote` maintains, extended to a batch. A selector repeated in the
     // batch votes its entry again (score moves per occurrence) but the row is
     // moved to the end ONCE, so the file never gains a duplicate line.
-    for (const { idx } of hits) entries[idx].score = clampScore(entries[idx].score + delta);
+    const ceiling = maxScore();
+    const cappedFlags: boolean[] = [];
+    for (const { idx } of hits) {
+      if (ceiling > 0 && delta > 0) {
+        if (entries[idx].score >= ceiling) {
+          cappedFlags.push(true);
+        } else {
+          entries[idx].score = clampScore(Math.min(entries[idx].score + delta, ceiling));
+          cappedFlags.push(false);
+        }
+      } else {
+        entries[idx].score = clampScore(entries[idx].score + delta);
+        cappedFlags.push(false);
+      }
+    }
     const seen = new Set<number>();
     const touchedOrder: number[] = [];
     for (const { idx } of hits) {
@@ -2312,9 +2345,10 @@ export function voteMany(dir: string, shelf: string, selectors: string[], delta:
     const rest = entries.filter((_, i) => !seen.has(i));
     const reordered = [...rest, ...touchedOrder.map((i) => entries[i])];
     writeEntries(dir, shelf, reordered, metaLines);
-    for (const { idx, selector } of hits) {
+    for (let i = 0; i < hits.length; i++) {
+      const { idx, selector } = hits[i];
       const e = entries[idx];
-      results.push({ selector, id: ids[idx], text: e.text, score: e.score });
+      results.push({ selector, id: ids[idx], text: e.text, score: e.score, ...(cappedFlags[i] ? { capped: true } : {}) });
     }
     return results;
   });
@@ -2574,6 +2608,178 @@ export function move(dir: string, fromShelf: string, toShelf: string, selector: 
   });
 }
 
+export interface MoveAllOptions {
+  /** Preview the move without writing or unlinking anything. */
+  dryRun?: boolean;
+  /** Proceed even when inserting into the target would evict entries to honor `NB_MAX_LINES`. */
+  allowEvict?: boolean;
+}
+
+export interface MoveAllResult {
+  reason: 'moved' | 'dry-run' | 'evict-refused';
+  from: string;
+  to: string;
+  /** Distinct entries moved from `from` into `to`. */
+  moved: number;
+  /** Stable ids of the moved entries (in source order). */
+  movedIds: string[];
+  /** Exact duplicates skipped (kept in `to` with `max(score)`). */
+  duplicates: number;
+  /** Duplicates whose target score was raised by the source copy's higher score. */
+  duplicateScoresRaised: number;
+  /** Entries that would be evicted (populated on `dry-run` and `evict-refused`). */
+  wouldEvict: Entry[];
+  /** Entries actually evicted (populated on `moved` when `allowEvict` is true). */
+  evicted: Entry[];
+  /** Entry docked by the aging step (populated on `moved` when over cap). */
+  decayed: Entry | null;
+  /** True when `from`'s `# desc:` was copied to `to` (only when `to` had none). */
+  descCopied: boolean;
+  /** Source entry count after the call (0 when moved and unlinked). */
+  fromSize: number;
+  /** Target entry count after the call. */
+  toSize: number;
+  /** True when `<from>.md` was unlinked because 0 entries remained. */
+  sourceRemoved: boolean;
+  created?: true;
+  similarShelves?: string[];
+}
+
+/**
+ * Transactionally move every entry from `fromShelf` into `toShelf` under a single lock.
+ * Exact-duplicate collisions keep the target entry with `Math.max(target.score, source.score)`.
+ * Copies `fromShelf`'s `# desc:` to `toShelf` only when `toShelf` has none. Refuses ANY eviction
+ * unless `opts.allowEvict` is true (leaving both shelves untouched). Persists `toShelf` before
+ * unlinking `fromShelf.md` so an interruption never loses a lesson.
+ */
+export function moveAll(
+  dir: string,
+  fromShelf: string,
+  toShelf: string,
+  opts: MoveAllOptions = {},
+): Promise<MoveAllResult> {
+  return withLock(dir, () => {
+    assertSafeShelf(fromShelf);
+    assertSafeShelf(toShelf);
+    if (fromShelf === toShelf) {
+      throw new NbError('bad_args', `move needs two different shelves (source and target are both "${fromShelf}")`);
+    }
+    const sourceRead = readShelf(dir, fromShelf);
+    assertNotConflicted(fromShelf, sourceRead.conflict);
+    const source = sourceRead.entries;
+    if (source.length === 0) throw new NbError('no_match', `notebook for shelf "${fromShelf}" is empty`);
+    assertNoCaseVariant(dir, toShelf);
+    const targetRead = readShelf(dir, toShelf);
+    assertNotConflicted(toShelf, targetRead.conflict);
+    const created = !notebookExists(dir, toShelf);
+    const similar = created ? overlappingShelves(dir, toShelf) : [];
+
+    const rawSrcDesc = getMetaValue(sourceRead.metaLines, DESC_KEY);
+    const srcDesc = stripControlCharsNullable(rawSrcDesc);
+    const dstDesc = stripControlCharsNullable(getMetaValue(targetRead.metaLines, DESC_KEY));
+    const descCopied = dstDesc === null && srcDesc !== null;
+    const nextTargetMeta = descCopied ? setMetaValue(targetRead.metaLines, DESC_KEY, stripTrailingCr(rawSrcDesc!)) : targetRead.metaLines;
+
+    const target: Entry[] = targetRead.entries.map((e) => ({ score: e.score, text: e.text }));
+    const targetByKey = new Map<string, Entry>();
+    for (const e of target) {
+      const k = dedupKey(e.text);
+      if (!targetByKey.has(k)) targetByKey.set(k, e);
+    }
+
+    let duplicates = 0;
+    let duplicateScoresRaised = 0;
+    const movedIds: string[] = [];
+    let addedCount = 0;
+    for (const e of source) {
+      const k = dedupKey(e.text);
+      const existing = targetByKey.get(k);
+      if (existing) {
+        duplicates++;
+        if (e.score > existing.score) {
+          existing.score = e.score;
+          duplicateScoresRaised++;
+        }
+      } else {
+        const copy: Entry = { score: e.score, text: e.text };
+        target.push(copy);
+        targetByKey.set(k, copy);
+        movedIds.push(entryId(copy.text));
+        addedCount++;
+      }
+    }
+
+    const capRes = addedCount > 0 ? enforceCap(target, addedCount) : { kept: target, evicted: [], decayed: null };
+    if (opts.dryRun) {
+      return {
+        reason: 'dry-run',
+        from: fromShelf,
+        to: toShelf,
+        moved: addedCount,
+        movedIds,
+        duplicates,
+        duplicateScoresRaised,
+        wouldEvict: capRes.evicted,
+        evicted: [],
+        decayed: null,
+        descCopied,
+        fromSize: source.length,
+        toSize: targetRead.entries.length,
+        sourceRemoved: false,
+        ...(created ? { created: true as const } : {}),
+        ...(similar.length > 0 ? { similarShelves: similar } : {}),
+      };
+    }
+    if (capRes.evicted.length > 0 && !opts.allowEvict) {
+      return {
+        reason: 'evict-refused',
+        from: fromShelf,
+        to: toShelf,
+        moved: addedCount,
+        movedIds,
+        duplicates,
+        duplicateScoresRaised,
+        wouldEvict: capRes.evicted,
+        evicted: [],
+        decayed: null,
+        descCopied: false,
+        fromSize: source.length,
+        toSize: targetRead.entries.length,
+        sourceRemoved: false,
+      };
+    }
+
+    // Write the target first (crash-safe: duplicate before loss), then unlink the emptied source.
+    writeEntries(dir, toShelf, capRes.kept, nextTargetMeta);
+    let sourceRemoved = false;
+    try {
+      unlinkSync(shelfFile(dir, fromShelf));
+      sourceRemoved = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') sourceRemoved = true;
+      else throw err;
+    }
+    return {
+      reason: 'moved',
+      from: fromShelf,
+      to: toShelf,
+      moved: addedCount,
+      movedIds,
+      duplicates,
+      duplicateScoresRaised,
+      wouldEvict: [],
+      evicted: capRes.evicted,
+      decayed: capRes.decayed,
+      descCopied,
+      fromSize: 0,
+      toSize: capRes.kept.length,
+      sourceRemoved,
+      ...(created ? { created: true as const } : {}),
+      ...(similar.length > 0 ? { similarShelves: similar } : {}),
+    };
+  });
+}
+
 /** The `desc` metadata key: a notebook's optional one-line description/trigger. */
 export const DESC_KEY = 'desc';
 
@@ -2805,10 +3011,12 @@ export function render(dir: string, shelf: string): string {
 export function renderEntries(shelf: string, entries: Entry[]): string {
   const ord = ordered(entries);
   if (ord.length === 0) return `(notebook for shelf "${shelf}" is empty)`;
+  const ceiling = maxScore();
   return ord
     .map((x) => {
       const s = x.e.score >= 0 ? `+${x.e.score}` : `${x.e.score}`;
-      return `${entryId(x.e.text)}  [${s}]  ${stripControlChars(x.e.text)}`;
+      const atMax = ceiling > 0 && x.e.score >= ceiling ? ' (max)' : '';
+      return `${entryId(x.e.text)}  [${s}]${atMax}  ${stripControlChars(x.e.text)}`;
     })
     .join('\n');
 }
