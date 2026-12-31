@@ -910,10 +910,14 @@ const curation = { windowUpvotes: upvotes, windowDownvotes: downvotes, floorScor
 //    top lesson) is the likeliest over-promiser. Rank undescribed shelves by that
 //    count so the noisiest get a real trigger first. Needs NB_SESSION (same gate
 //    as co-access): the unit is the (session, shelf) pair.
+const sessionTask = (s) => {
+  const slash = s.indexOf('/');
+  return slash > 0 ? s.slice(0, slash) : s;
+};
 const bwuByShelf = new Map();
 let undescribedComputed = false;
 {
-  const seen = new Map(); // session\tshelf → { shown, voted }
+  const seen = new Map(); // task\tshelf → { shown, voted }
   for (const r of usage) {
     if (!Number.isFinite(r.t) || now - r.t > DAYS * 86400000) continue;
     if (r.session === '' || r.shelf === '' || r.shelf === '-') continue;
@@ -921,7 +925,7 @@ let undescribedComputed = false;
     const isVote = r.command === 'vote' && r.ok && (r.outcome === 'up' || r.outcome === 'down');
     if (!isShow && !isVote) continue;
     undescribedComputed = true;
-    const k = `${r.session}\t${r.shelf}`;
+    const k = `${sessionTask(r.session)}\t${r.shelf}`;
     const cur = seen.get(k) ?? { shown: false, voted: false };
     if (isShow) cur.shown = true;
     else cur.voted = true;

@@ -307,41 +307,32 @@ export function parseVoteIdList(selector: string): string[] | null {
 }
 
 /**
- * Pull a `--flag <value>` pair out of an argv slice, returning the value (if the
- * flag was present) and the remaining args with the pair removed. A flag at the
- * very end with no following token throws, so a missing value is a loud error
- * rather than a silently dropped reason (DP-5: never silently mislead).
- */
-function extractOption(args: string[], flag: string): { value?: string; rest: string[] } {
-  const i = args.indexOf(flag);
-  if (i === -1) return { rest: args };
-  if (i + 1 >= args.length) throw new NbError('bad_args', `${flag} needs a value`);
-  return { value: args[i + 1], rest: args.slice(0, i).concat(args.slice(i + 2)) };
-}
-
-/**
- * Extract a group of single-use value flags in two phases: remove ALL flags in
- * `flags` first (in order), and only afterwards reject any flag name that still
- * remains in `rest`. The two-phase check preserves exit 0 when a later flag's
- * value happens to equal an earlier flag's name (e.g. `--reason other --note
- * --reason`), while still rejecting genuine duplicates (`--limit 1 --limit 2`).
+ * Pull a group of single-use value flags left-to-right so flag parsing matches
+ * `assertKnownFlags` and `examples/nb-git-wrapper.mjs` `cliPositionals()`.
+ * A flag's value is consumed immediately even when it equals another flag name
+ * (e.g. `--desc --reason` or `--note --reason`), while a second occurrence of
+ * the same flag outside a value slot is rejected with `bad_args`.
  */
 export function extractSingleOptions<const F extends readonly string[]>(
   args: string[],
   flags: F,
   cmd: string,
 ): { values: Record<F[number], string | undefined>; rest: string[] } {
-  let rest = args;
+  const flagSet = new Set<string>(flags);
   const values = {} as Record<F[number], string | undefined>;
-  for (const flag of flags) {
-    const extracted = extractOption(rest, flag);
-    values[flag as F[number]] = extracted.value;
-    rest = extracted.rest;
-  }
-  for (const flag of flags) {
-    if (rest.includes(flag)) {
-      throw new NbError('bad_args', `${flag} given more than once for \`nb ${cmd}\` — pass it once`);
+  const rest: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i];
+    if (flagSet.has(tok)) {
+      if (Object.hasOwn(values, tok)) {
+        throw new NbError('bad_args', `${tok} given more than once for \`nb ${cmd}\` — pass it once`);
+      }
+      if (i + 1 >= args.length) throw new NbError('bad_args', `${tok} needs a value`);
+      values[tok as F[number]] = args[i + 1];
+      i++;
+      continue;
     }
+    rest.push(tok);
   }
   return { values, rest };
 }

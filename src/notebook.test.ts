@@ -7881,6 +7881,14 @@ describe('moveAll (transactional nb move --all)', () => {
     expect(existsSync(join(dir, 'src.md'))).toBe(false);
     expect(readEntries(dir, 'dup')[0]!.score).toBe(5);
   });
+
+  test('excludes fromShelf from similarShelves when creating a new target shelf', async () => {
+    await addEntry(dir, 'build-and-test@app', 'run build first');
+    const r = await moveAll(dir, 'build-and-test@app', 'build-and-test@acme-app');
+    expect(r.reason).toBe('moved');
+    expect(r.created).toBe(true);
+    expect(r.similarShelves ?? []).not.toContain('build-and-test@app');
+  });
 });
 
 describe('stats honesty fixes (readout, failed-search, vote-reversal, sessionTask, last24h)', () => {
