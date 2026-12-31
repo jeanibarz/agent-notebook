@@ -2742,7 +2742,7 @@ export function moveAll(
         wouldEvict: capRes.evicted,
         evicted: [],
         decayed: null,
-        descCopied,
+        descCopied: false,
         fromSize: source.length,
         toSize: targetRead.entries.length,
         sourceRemoved: false,

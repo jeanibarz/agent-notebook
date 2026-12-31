@@ -846,7 +846,7 @@ function diagnosticSignals(recent: UsageRow[], existingShelves: ReadonlySet<stri
   //     gap the notebook lacked, labelled by the agent's own query (issue #82 —
   //     the gap-sensor the demoted `nb search` fallback unlocks). Needs a session
   //     on both rows; `recent` is not guaranteed ts-sorted, so order within a
-  //     session before pairing. One signal per (session, added-entry) pair.
+  //     session before pairing. One signal per (session, query) pair.
   {
     const bySession = new Map<string, UsageRow[]>();
     for (const r of recent) {
@@ -1226,7 +1226,7 @@ export function stats(
     const recallHigh = recallMiss >= recallMissHiThr;
     const novelPace = accepted / (addAttempts + votesActedOn);
     readout = coverageHigh
-      ? (recallHigh ? 'churny' : novelPace < coverageHiThr ? 'healthy' : 'coverage-building')
+      ? (recallHigh ? 'churny' : rejectedFull === 0 && novelPace < coverageHiThr ? 'healthy' : 'coverage-building')
       : (recallHigh ? 'surfacing-failure' : 'healthy');
   }
   const window =

@@ -163,7 +163,15 @@ export function effectiveConfig(): ConfigRow[] {
   });
   // Keep the DERIVED row in its historical position (after `usageRing`, before
   // `staleLockMs`) so a clean render stays byte-identical to the pre-#336 output.
-  rows.splice(4, 0, { name: 'usageRingSlack', value: usageRingSlack(), env: null, status: null, rawValue: null, kind: 'int' });
+  const ringIdx = rows.findIndex((r) => r.name === 'usageRing');
+  rows.splice(ringIdx === -1 ? rows.length : ringIdx + 1, 0, {
+    name: 'usageRingSlack',
+    value: usageRingSlack(),
+    env: null,
+    status: null,
+    rawValue: null,
+    kind: 'int',
+  });
   return rows;
 }
 

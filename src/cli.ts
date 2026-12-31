@@ -270,7 +270,15 @@ export async function runNbCli(
         `could not tell which notebook this project uses (${place.reason}); your lessons are untouched and nothing was read or written. If it persists, set NB_PROJECT_SLUG or NB_DIR (see \`nb place\`).`,
       );
     }
-    const refusal = place === null ? null : sharedWriteRefusal(place, [cmd, ...args.slice(1)]);
+    const guardArgs =
+      cmd === 'move'
+        ? [
+            cmd,
+            ...flagArgs.slice(1).filter((t) => t !== '--all' && t !== '--dry-run' && t !== '--allow-evict'),
+            ...operands,
+          ]
+        : [cmd, ...args.slice(1)];
+    const refusal = place === null ? null : sharedWriteRefusal(place, guardArgs);
     if (refusal !== null) throw new NbError('bad_args', refusal);
     // Asked again under the shared notebook's lock (issue #548): `nb place own` creates
     // the project folder while holding that lock, so a write that resolved the shared
@@ -279,7 +287,7 @@ export async function runNbCli(
       const p = place;
       setCallLockCheck((locked) => {
         if (locked !== p.shared) return;
-        const late = sharedWriteRefusal({ ...p, folders: presentFolders(p) }, [cmd, ...args.slice(1)]);
+        const late = sharedWriteRefusal({ ...p, folders: presentFolders(p) }, guardArgs);
         if (late !== null) throw new NbError('bad_args', late);
       });
     }

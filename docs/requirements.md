@@ -1229,8 +1229,8 @@ then not computed; a `retro` row holds its cleaned `--session` instead, see [FR-
 `outcome` is `accepted`/`dedup-blocked`/`empty`/`too-long` for `add` (plus
 `rejected-full` in logs predating the always-admit policy; `add` no longer emits it),
 `up`/`down` for `vote`, `removed` for `rm`, `merged` for `merge`, `split` for `split`,
-`moved`/`move-blocked` for `move` (the latter when the target already held an
-exact duplicate, or when `nb move --all` refused an eviction), `no-shelf` for a `show` of a shelf with no notebook file (issue #480;
+`moved`/`move-blocked`/`dry-run` for `move` (`move-blocked` when the target already held an
+exact duplicate, or when `nb move --all` refused an eviction; `dry-run` for `nb move --all --dry-run`), `no-shelf` for a `show` of a shelf with no notebook file (issue #480;
 for `nb show a b` the row names the first shelf, so the outcome is about that one), `off` for a
 text `nb list` that printed the switched-off line ([FR-ENABLED-004](#fr-enabled-004)),
 `nudge`/`off`/`off-work-dir`/`deferred` for `retro` ([FR-RETRO-001](#fr-retro-001)), `index`/`layered`/`empty`/`broken`/`off`

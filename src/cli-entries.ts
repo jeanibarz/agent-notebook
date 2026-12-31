@@ -209,7 +209,13 @@ function findLongerSlugTwin(dir: string, shelf: string): string | null {
   const base = shelf.slice(0, at);
   const shortSlug = shelf.slice(at + 1).toLowerCase();
   const suffix = `-${shortSlug}`;
-  for (const s of listShelves(dir)) {
+  let shelves: string[];
+  try {
+    shelves = listShelves(dir);
+  } catch {
+    return null;
+  }
+  for (const s of shelves) {
     if (s === shelf) continue;
     const sat = s.lastIndexOf('@');
     if (sat <= 0 || sat >= s.length - 1) continue;

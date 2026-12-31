@@ -2249,7 +2249,7 @@ describe('runNbCli', () => {
       // The numeric block is exactly one line per tunable, then a blank-line
       // separator and the three string env rows (issue #312) — nothing extra.
       const [numericBlock, envBlock] = r.out.trimEnd().split('\n\n');
-      expect(numericBlock.split('\n')).toHaveLength(DEFAULTS.length);
+      expect(numericBlock.split('\n').map((l) => l.split('=')[0])).toEqual(DEFAULTS.map(([name]) => name));
       expect(envBlock.split('\n').map((l) => l.split('=')[0])).toEqual([
         'NB_DIR',
         'NB_SESSION',

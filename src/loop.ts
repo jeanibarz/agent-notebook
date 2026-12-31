@@ -509,14 +509,13 @@ function layeredBody(
   const listing = listNotebooks(dir, { limit: LAYERED_LIMIT });
   const err = renderSkipped('brief', listing.skipped) + renderConflicts('brief', listing.conflicts);
   const slugKey = slug.toLowerCase();
-  const projectShelfKeys = new Set(
-    listing.rows
-      .filter((r) => {
-        const at = r.shelf.lastIndexOf('@');
-        return at > 0 && r.shelf.slice(at + 1).toLowerCase() === slugKey;
-      })
-      .map((r) => r.shelf.slice(0, r.shelf.lastIndexOf('@'))),
-  );
+  const projectShelfMap = new Map<string, string>();
+  for (const r of listing.rows) {
+    const at = r.shelf.lastIndexOf('@');
+    if (at > 0 && r.shelf.slice(at + 1).toLowerCase() === slugKey) {
+      projectShelfMap.set(r.shelf.slice(0, at), r.shelf);
+    }
+  }
   const layerOf = (r: NotebookSummary): 'project' | 'domain' | 'global' | 'twin' | 'hidden' => {
     const at = r.shelf.lastIndexOf('@');
     if (at >= 0) {
@@ -524,7 +523,7 @@ function layeredBody(
       if (sSlug === slugKey) return 'project';
       const base = r.shelf.slice(0, at);
       const suffix = `-${sSlug}`;
-      if (at > 0 && slugKey.length > suffix.length && slugKey.endsWith(suffix) && projectShelfKeys.has(base)) {
+      if (at > 0 && slugKey.length > suffix.length && slugKey.endsWith(suffix) && projectShelfMap.has(base)) {
         return 'twin';
       }
       return 'hidden';
@@ -546,7 +545,7 @@ function layeredBody(
     }
     if (layer === 'twin') {
       const base = r.shelf.slice(0, r.shelf.lastIndexOf('@'));
-      twins.push({ from: r.shelf, to: `${base}@${slug}` });
+      twins.push({ from: r.shelf, to: projectShelfMap.get(base) ?? `${base}@${slug}` });
       continue;
     }
     if (layer === 'project') hadProject = true;
@@ -557,7 +556,7 @@ function layeredBody(
     const rawDesc = String(r.desc || r.inheritedDesc || r.auto || '');
     const cps = [...rawDesc];
     const shortDesc = cps.length > 100 ? cps.slice(0, 100).join('') : rawDesc;
-    const tag = r.desc ? '' : r.inheritedDesc !== undefined ? '  (inherited)' : r.auto ? '  (auto)' : '';
+    const tag = r.desc ? '' : r.inheritedDesc ? '  (inherited)' : r.auto ? '  (auto)' : '';
     const text = '  ' + clean(r.shelf) + '  ' + r.lessons + '  ' + clean(shortDesc) + tag;
     prepared.push({ layer, text, len: text.length + 1 });
   }
