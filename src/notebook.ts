@@ -2562,7 +2562,7 @@ export function move(dir: string, fromShelf: string, toShelf: string, selector: 
     // Creating the target is the outcome of `move` the caller is not otherwise
     // told about (issue #404). Decide before the write, which creates the file.
     const created = !notebookExists(dir, toShelf);
-    const similar = created ? overlappingShelves(dir, toShelf) : [];
+    const similar = created ? overlappingShelves(dir, toShelf).filter((o) => o !== fromShelf) : [];
     const key = dedupKey(moving.text);
     const collider = target.find((e) => dedupKey(e.text) === key);
     if (collider) {
@@ -2672,7 +2672,7 @@ export function moveAll(
     const targetRead = readShelf(dir, toShelf);
     assertNotConflicted(toShelf, targetRead.conflict);
     const created = !notebookExists(dir, toShelf);
-    const similar = created ? overlappingShelves(dir, toShelf) : [];
+    const similar = created ? overlappingShelves(dir, toShelf).filter((o) => o !== fromShelf) : [];
 
     const rawSrcDesc = getMetaValue(sourceRead.metaLines, DESC_KEY);
     const srcDesc = stripControlCharsNullable(rawSrcDesc);

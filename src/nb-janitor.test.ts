@@ -467,6 +467,12 @@ describe('nb-janitor section 7 — undescribed shelves ranked by browse-without-
     expect(json().undescribed.shelves).toEqual([{ shelf: 'alpha', browseWithoutUse: 0 }]);
   });
 
+  test('browse-without-use groups <task>/<actor> sessions by task prefix (parity with nb stats)', () => {
+    mkShelf('alpha');
+    seed([row('alpha', 'show', 'task-1/worker-a'), voteRow('alpha', 'task-1/worker-b')]);
+    expect(json().undescribed.shelves).toEqual([{ shelf: 'alpha', browseWithoutUse: 0 }]);
+  });
+
   test('every shelf described → section 7 reports the all-clear', () => {
     mkShelf('alpha', 'trigger a');
     seed([row('alpha', 'show', 's1')]);

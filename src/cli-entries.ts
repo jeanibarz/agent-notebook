@@ -921,7 +921,7 @@ export async function handleMove(call: EntryCall): Promise<CommandOutcome> {
       process.stdout.write(JSON.stringify(r) + '\n');
     } else {
       process.stderr.write(
-        `nb move: refused — moving "${escapeDiskName(from)}" into "${escapeDiskName(to)}" would evict ${entriesCount(r.wouldEvict.length)} from "${escapeDiskName(to)}" (pass --allow-evict to proceed, or raise NB_MAX_LINES); nothing was written.\n`,
+        `nb move: refused — moving "${escapeDiskName(from)}" into "${escapeDiskName(to)}" would evict ${entriesCount(r.wouldEvict.length)} (pass --allow-evict to proceed, or raise NB_MAX_LINES); nothing was written.\n`,
       );
     }
     return { code: 1, ok: false };
@@ -939,7 +939,7 @@ export async function handleMove(call: EntryCall): Promise<CommandOutcome> {
   if (r.reason === 'dry-run') {
     const evNote =
       r.wouldEvict.length > 0
-        ? `, would evict ${entriesCount(r.wouldEvict.length)} from "${to}"`
+        ? `, would evict ${entriesCount(r.wouldEvict.length)}`
         : '';
     process.stdout.write(
       `dry run: would move ${entriesCount(r.moved)} from "${from}" to "${to}"${dupNote}${descNote}${evNote}\n`,

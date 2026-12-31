@@ -6978,6 +6978,15 @@ describe('nb stats --verbose and honest output', () => {
     await run(['vote', 'evn', 'fourth incoming', '+1']); // hits ceiling +2
     const shown = await run(['show', 'evn']);
     expect(shown.out).toContain('[+2] (max)  fourth incoming lesson');
+
+    // extractSingleOptions scans left-to-right so --desc --reason does not steal --reason.
+    const ltrDesc = await run(['add', '--desc', '--reason', 'ltr-shelf', 'left to right desc']);
+    expect(ltrDesc.code).toBe(0);
+    const ltrShown = await run(['describe', 'ltr-shelf']);
+    expect(ltrShown.out).toContain('--reason');
+    const ltrDup = await run(['add', '--desc', 'a', '--desc', 'b', 'ltr-shelf', 'second']);
+    expect(ltrDup.code).toBe(1);
+    expect(ltrDup.err).toContain('given more than once');
     const vMax = await run(['vote', 'evn', 'fourth incoming', '+1']);
     expect(vMax.code).toBe(0);
     expect(vMax.out).toContain('(max)');
