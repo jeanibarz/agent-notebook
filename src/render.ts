@@ -326,9 +326,10 @@ export function renderConflicts(cmd: string, conflicts: ConflictShelf[]): string
 
 /**
  * browse-without-use text-report thresholds (issue #480). A shelf is rated —
- * printed on its own line, ranked by voted share — only once at least
- * BROWSE_MIN_SESSIONS sessions showed it; below that one unvoted session says
- * little, so those shelves fold into one summary line. A rated shelf voted in
+ * printed on its own line, ranked by voted share — by default only once at
+ * least BROWSE_DEFAULT_MIN_SESSIONS sessions showed it and fewer than
+ * BROWSE_LOW_SHARE voted; pass `--verbose` to show every shelf. Below that
+ * threshold, quieter shelves fold into one summary line. A rated shelf voted in
  * fewer than BROWSE_LOW_SHARE of the sessions that showed it gets the "the
  * notebook's description may over-promise" hint.
  */
@@ -404,8 +405,9 @@ export function renderStats(rep: StatsReport, shelf: string | undefined, opts: {
     // counts — sessions that showed the shelf and sessions that voted in it — and
     // the list is sorted by voted share, lowest first (issue #480): a busy shelf
     // voted in half its sessions is ordinary, a shelf never voted is the one to
-    // read. Shelves shown in fewer than BROWSE_MIN_SESSIONS sessions are too few
-    // to rate and fold into one summary line. `--json` keeps every pair.
+    // read. By default, shelves shown in fewer than BROWSE_DEFAULT_MIN_SESSIONS
+    // sessions or at >= BROWSE_LOW_SHARE fold into one summary line (`--verbose`
+    // prints all shelves; `--json` keeps every pair).
     const browse = new Map<string, { shown: number; voted: number }>();
     for (const s of rep.signals) {
       if (s.kind === 'browse-without-use') {
