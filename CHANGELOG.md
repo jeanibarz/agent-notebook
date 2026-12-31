@@ -9,6 +9,8 @@ versions are listed plainly.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-31
+
 ### Added
 
 - **Score ceiling (`NB_MAX_SCORE`, default `20`; `0` = uncapped).** Upvotes in `vote` and `voteMany` stop raising scores at `NB_MAX_SCORE`, leave legacy entries above the ceiling intact until normal aging docks them, still refresh recency, log `outcome: 'up'`, return optional `capped: true` (emitted on `--json`), and show `(max)` in `nb show` / `nb vote`. Exported `MAX_SCORE` and `maxScore`, registered in `nb config`.
@@ -26,6 +28,7 @@ versions are listed plainly.
 
 - **`nb stats` honesty fixes.** Made `surfacing.readout = 'healthy'` reachable in steady state (`rejectedFull === 0 && !recallHigh && accepted / (addAttempts + votesActedOn) < coverageHi`), capped `failed-search` to 1 signal per `(session, query)`, collapsed same-session votes to net sign (`ups - downs`) for `vote-reversal`, and grouped optional `<task>/<actor>` `NB_SESSION` values by `<task>` for engagement, `searchedBySession`, and `browse-without-use` while keeping `loop`, `failed-search`, and `vote-reversal` on the full session string.
 - **PR #727 follow-ups.** Updated `AGENTS.md` (`note: looks similar to …`), `docs/requirements.md` `FR-USAGE-002` (`exact duplicate` for `move-blocked`), `src/cli-help.ts` (`(inherited)` beside `(auto)`), `docs/cli-reference.md` (`merge`/`rm`/`split` return-slip examples), and `writeCreatedNote` in `src/cli-entries.ts` (suppresses `"it has no description"` when creating `<base>@<slug>` whose bare `<base>` already has `# desc:`).
+- **Pre-0.14.0 review polish (#730).** Filtered `fromShelf` out of `overlappingShelves(dir, toShelf)` in `move` and `moveAll`, aligned `examples/nb-janitor.mjs` `browse-without-use` (§7) with `sessionTask(r.session)`, switched `extractSingleOptions` in `src/cli-args.ts` to left-to-right scanning, and dropped `from "<to>"` from `handleMove --all` eviction notices.
 - **CLI diagnostic polish.** Warn on stderr in `handleVote` when a comma-separated batch selector repeats an ID (leaving `voteMany()` library behavior intact); redirect `nb show --limit` to `nb stale <shelf> --limit N` / `nb search --limit N`; fix `handleMove` collision prose from `"a near-duplicate"` to `"an exact duplicate"`; and fill in `<shelf>` in `listHint`'s `nb show <shelf>` pointer.
 
 - **Show full `nb vote` usage on missing or invalid direction, and flag shelf-less `nb vote <id> +1|-1` (`src/cli.ts`, #635).** Missing `<+1|-1>` and invalid vote-direction errors now include `usage: nb vote <shelf> <id[,id...]|query> +1|-1`, and 2-argument calls whose first operand is a 6-character hex id and second parses as a delta explicitly note that `<shelf>` must come first (keeping exit code `1` and `errorClass: 'bad_args'`, without scanning shelves).
@@ -1071,7 +1074,8 @@ The full list follows.
 ### Added
 - Initial release: a bounded, voted, plain-text memory for AI agents. Commands: `nb add`, `show`, `vote`, `merge`, `rm`, `stats`. Each role's notebook holds at most 200 lines, each at most 200 characters, and the lowest-scored line is evicted first when full. The library has zero runtime dependencies.
 
-[Unreleased]: https://github.com/jeanibarz/agent-notebook/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/jeanibarz/agent-notebook/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/jeanibarz/agent-notebook/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/jeanibarz/agent-notebook/compare/v0.13.0-beta.3...v0.13.0
 [0.13.0-beta.3]: https://github.com/jeanibarz/agent-notebook/compare/v0.13.0-beta.2...v0.13.0-beta.3
 [0.13.0-beta.2]: https://github.com/jeanibarz/agent-notebook/compare/v0.13.0-beta.1...v0.13.0-beta.2
